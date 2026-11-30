@@ -32,6 +32,7 @@ interface CliOpts {
   configPath?: string;
   refresh: boolean;
   statusOnly: boolean;
+  regrade: boolean;
   maxHours: number;
   notify: boolean;
   dbPath: string;
@@ -62,6 +63,7 @@ function parseCliArgs(argv: string[]): CliOpts {
   let configPath: string | undefined;
   let refresh = false;
   let statusOnly = false;
+  let regrade = false;
   let maxHours = 72;
   let notify = false;
   let dbPath = "data/benchmarks/hard-suite/hard-bench.db";
@@ -77,6 +79,7 @@ function parseCliArgs(argv: string[]): CliOpts {
     if (a === "--config" && argv[i + 1]) configPath = argv[++i];
     else if (a === "--refresh") refresh = true;
     else if (a === "--status") statusOnly = true;
+    else if (a === "--regrade") regrade = true;
     else if (a === "--notify") notify = true;
     else if (a === "--max-hours" && argv[i + 1]) {
       maxHours = Math.max(0.01, Number(argv[++i]) || 72);
@@ -100,6 +103,7 @@ function parseCliArgs(argv: string[]): CliOpts {
     configPath,
     refresh,
     statusOnly,
+    regrade,
     maxHours,
     notify,
     dbPath,
@@ -440,8 +444,7 @@ async function main(): Promise<void> {
   process.on("SIGINT", handleSig);
   process.on("SIGTERM", handleSig);
 
-  if (opts.statusOnly) {
-    const data = flushReportFiles(db, pool, config, tasks, opts.reportPath, opts);
+  const printStatusSummary = (data: HardBenchmarkReportData): void => {
     console.log(
       `[HardBench Status] decision=${data.decisionCompleted}/${data.totalTasks} light=${data.lightCompleted}/${data.totalTasks} high=${data.highCompleted}/${data.totalTasks} paired=${data.pairedCompleted}/${data.totalTasks}`,
     );
@@ -452,6 +455,51 @@ async function main(): Promise<void> {
         );
       }
     }
+  };
+
+  if (opts.statusOnly) {
+    printStatusSummary(flushReportFiles(db, pool, config, tasks, opts.reportPath, opts));
+    db.close();
+    return;
+  }
+
+  if (opts.regrade) {
+    const taskById = new Map(tasks.map((t) => [t.id, t]));
+    const rows = db
+      .prepare(`SELECT task_id, model_role, response_json, passed, grade_detail FROM live_responses`)
+      .all() as Array<Record<string, unknown>>;
+    const updateStmt = db.prepare(
+      `UPDATE live_responses SET passed = ?, grade_detail = ? WHERE task_id = ? AND model_role = ?`,
+    );
+    let regraded = 0;
+    let flipped = 0;
+    for (const r of rows) {
+      const taskId = String(r.task_id);
+      const role = String(r.model_role);
+      const task = taskById.get(taskId);
+      if (!task || task.grader.kind === "simpleqa" || task.grader.kind === "multichallenge") {
+        continue;
+      }
+      const payload = JSON.parse(String(r.response_json)) as {
+        text?: string;
+        toolCalls?: HardBenchToolCall[];
+      };
+      const prevPassed = Number(r.passed) === 1;
+      const prevDetail = String(r.grade_detail);
+      const g = await gradeHardTaskResponse(task, payload.text ?? "", payload.toolCalls ?? []);
+      regraded++;
+      if (g.passed !== prevPassed || g.detail !== prevDetail) {
+        updateStmt.run(g.passed ? 1 : 0, g.detail, taskId, role);
+        if (g.passed !== prevPassed) {
+          flipped++;
+          console.log(
+            `[HardBench Regrade] ${taskId} (${role}) ${prevPassed ? "PASS" : "FAIL"} -> ${g.passed ? "PASS" : "FAIL"}: ${g.detail}`,
+          );
+        }
+      }
+    }
+    console.log(`[HardBench Regrade] Re-graded ${regraded} deterministic rows (${flipped} flipped).`);
+    printStatusSummary(flushReportFiles(db, pool, config, tasks, opts.reportPath, opts));
     db.close();
     return;
   }
@@ -652,7 +700,7 @@ async function main(): Promise<void> {
       const res = await pool.callGenerateContent(
         chosen.model,
         chosen.task,
-        180_000,
+        300_000,
         chosen.thinkingLevel,
       );
       if (res.ok) {
@@ -687,7 +735,7 @@ async function main(): Promise<void> {
           Date.now(),
         );
         console.log(
-          `[${chosen.kind}${chosen.thinkingLevel ? `:${chosen.thinkingLevel}` : ""}] ${chosen.task.id} key#${res.keyIdx + 1} ${graded.passed ? "PASS" : "FAIL"} (${res.output.latencyMs}ms, out=${res.output.outputTokens}, think=${res.output.thinkingTokens}) ${graded.detail.slice(0, 70)}`,
+          `[${chosen.kind}${chosen.thinkingLevel ? `:${chosen.thinkingLevel}` : ""}] ${chosen.task.id} key#${res.keyIdx + 1} ${graded.passed ? "PASS" : "FAIL"} (${res.output.latencyMs}ms, fin=${res.output.finishReason}, out=${res.output.outputTokens}, think=${res.output.thinkingTokens}) ${graded.detail.slice(0, 70)}`,
         );
         completedSinceFlush++;
       } else {

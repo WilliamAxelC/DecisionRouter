@@ -155,6 +155,12 @@ function stripSolutionTags(s: string): string {
   return s.replace(/<\/?solution>/gi, "").trim();
 }
 
+function stripAnswerPrefix(s: string): string {
+  return stripSolutionTags(s)
+    .replace(/^\*{0,2}(?:final\s+)?(?:answer|output|result)\s*[:=]\*{0,2}\s*/i, "")
+    .trim();
+}
+
 function normalizeTokenText(s: string): string {
   return stripSolutionTags(s)
     .replace(/\*\*/g, "")
@@ -194,6 +200,11 @@ export function gradeLiveBenchExact(
   for (const m of trimmed.matchAll(/\*\*([^*\n]{1,120})\*\*/g)) {
     candidates.push(m[1]);
   }
+  for (const m of trimmed.matchAll(
+    /^\*{0,2}(?:final\s+)?(?:answer|output|result)\s*[:=]\*{0,2}\s*(.+)$/gim,
+  )) {
+    candidates.push(m[1].trim());
+  }
   const lines = trimmed
     .split("\n")
     .map((l) => l.trim())
@@ -201,19 +212,25 @@ export function gradeLiveBenchExact(
   if (lines.length > 0) candidates.push(lines[lines.length - 1]);
   candidates.push(trimmed);
 
-  for (const cand of candidates) {
-    if (normalizeTokenText(cand) === expNorm) {
-      return { passed: true, detail: `matched exact '${expectedAnswer}'` };
-    }
-    if (expectedAnswer.includes(",") && normalizeTupleCsv(cand) === expCsv) {
-      return { passed: true, detail: `matched csv '${expCsv}'` };
-    }
-    // Check standalone number match inside candidate line
-    const numExp = expectedAnswer.replace(/,/g, "").trim();
-    if (/^-?\d+(?:\.\d+)?$/.test(numExp)) {
-      const m = cand.replace(/,/g, "").match(/(?:^|\s|=)(-?\d+(?:\.\d+)?)(?:\s|$|\.)/);
-      if (m && Number(m[1]) === Number(numExp)) {
-        return { passed: true, detail: `matched numeric ${numExp}` };
+  for (const rawCand of candidates) {
+    const variants = [rawCand];
+    const stripped = stripAnswerPrefix(rawCand);
+    if (stripped && stripped !== rawCand) variants.push(stripped);
+
+    for (const cand of variants) {
+      if (normalizeTokenText(cand) === expNorm) {
+        return { passed: true, detail: `matched exact '${expectedAnswer}'` };
+      }
+      if (expectedAnswer.includes(",") && normalizeTupleCsv(cand) === expCsv) {
+        return { passed: true, detail: `matched csv '${expCsv}'` };
+      }
+      // Check standalone number match inside candidate line
+      const numExp = expectedAnswer.replace(/,/g, "").trim();
+      if (/^-?\d+(?:\.\d+)?$/.test(numExp)) {
+        const m = cand.replace(/,/g, "").match(/(?:^|\s|=)(-?\d+(?:\.\d+)?)(?:\s|$|\.)/);
+        if (m && Number(m[1]) === Number(numExp)) {
+          return { passed: true, detail: `matched numeric ${numExp}` };
+        }
       }
     }
   }

@@ -166,7 +166,7 @@ export function buildCanonicalRequestForTask(
       description: t.description,
       inputSchema: t.parameters,
     })),
-    maxTokens: 8192,
+    // Gemini counts thinking tokens inside maxOutputTokens; omit the 8192 cap so XHIGH reasoning isn't truncated before emitting text.
     temperature: 0,
     ...(thinkingLevel ? { thinkingLevel } : {}),
     stream,

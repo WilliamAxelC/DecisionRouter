@@ -15,10 +15,12 @@ import {
   renderHardBenchmarkReport,
 } from "../bench/hard/report.js";
 import {
+  buildCanonicalRequestForTask,
   computeBackoffTransition,
   ResilientGeminiPool,
 } from "../bench/hard/resilient-client.js";
 import type { HardBenchTask, LiveModelResponse } from "../bench/hard/types.js";
+import { toGeminiRequestBody } from "../src/providers/gemini-adapter.js";
 
 describe("Hard benchmark programmatic graders", () => {
   it("executes real Python unittest suite via BigCodeBench-Hard grader", () => {
@@ -60,6 +62,24 @@ class TestCases(unittest.TestCase):
       gradeLiveBenchExact(
         "<solution>1, filmmaking, police-officer, journalist</solution>",
         "1, filmmaking, police-officer, journalist",
+      ).passed,
+    ).toBe(true);
+    expect(
+      gradeLiveBenchExact(
+        "Workings...\nAnswer: 1, 6, 7, 2, 3, 4, 5",
+        "1,6,7,2,3,4,5",
+      ).passed,
+    ).toBe(true);
+    expect(
+      gradeLiveBenchExact(
+        "Final Answer: 16, 20, 3, 7, 21",
+        "16,20,3,7,21",
+      ).passed,
+    ).toBe(true);
+    expect(
+      gradeLiveBenchExact(
+        "**Answer:** 1, 6, 7",
+        "1,6,7",
       ).passed,
     ).toBe(true);
 
@@ -310,5 +330,24 @@ describe("ResilientGeminiPool backoff & state persistence", () => {
     expect(quality.bonusCount).toBe(1);
     const md = renderHardBenchmarkReport(data);
     expect(md).toContain("Oracle Router (Ceiling)");
+  });
+
+  it("omits maxOutputTokens when building Gemini hard-bench requests while preserving thinkingLevel", () => {
+    const task: HardBenchTask = {
+      id: "t-xhigh",
+      family: "aime25",
+      sourceDataset: "math-ai/aime25",
+      sourceId: "1",
+      messages: [{ role: "user", content: "Solve the problem." }],
+      grader: { kind: "aime25", expectedAnswer: "42" },
+    };
+
+    const req = buildCanonicalRequestForTask(task, "gemini-4-hydrogen", true, "XHIGH");
+    expect(req.maxTokens).toBeUndefined();
+
+    const body = toGeminiRequestBody(req);
+    const genCfg = body.generationConfig as Record<string, unknown>;
+    expect(genCfg.maxOutputTokens).toBeUndefined();
+    expect(genCfg.thinkingConfig).toEqual({ thinkingLevel: "XHIGH" });
   });
 });

@@ -25,3 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - 21-task unseen held-out validation set (`bench/industry/heldout.ts`) and Pareto calibration runner (`pnpm bench:pareto`).
 - Hard Real-World Live Benchmark Suite (`bench/hard/`, `pnpm bench:hard`): 80 unsaturated tasks across 9 public datasets (`bigcode/bigcodebench-hard` executed in `.venv-bench` Python sandbox, `math-ai/aime25`, `livebench/reasoning|math|data_analysis`, `google/simpleqa-verified`, `google/IFEval`, `BFCL_v4_live_multiple`, `ScaleAI/MultiChallenge`) backed by `ResilientGeminiPool` SQLite backoff/quarantine state and generating `HARD_BENCHMARK_REPORT.md`.
 - First-class Gemini reasoning-effort routing (`thinkingLevel: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH"`) on tier candidates (`src/config/schema.ts`, `src/providers/gemini-adapter.ts`, `src/router/engine.ts`, `X-Router-Thinking-Level` header), plus `pnpm bench:hard:effort` (`gemini-4-hydrogen@LOW` vs `gemini-4-hydrogen@XHIGH`) with round-robin 9-family interleaving and cached decision seeding.
+
+### Fixed
+- Removed hardcoded `8192` `maxTokens` cap in `bench/hard/resilient-client.ts` (and raised generation timeout to `300s`) so Gemini `@XHIGH` reasoning isn't truncated with `MAX_TOKENS` before emitting output text.
+- Fixed `gradeLiveBenchExact` in `bench/hard/graders.ts` to strip leading `Answer:` / `Final Answer:` prefixes, logged `finishReason` in `bench/hard/run.ts`, and added `--regrade` support for deterministic hard-suite tasks.
