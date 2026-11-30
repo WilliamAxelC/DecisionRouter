@@ -8,8 +8,10 @@ import { ProviderConfigSchema, RouterConfigSchema } from "../src/config/schema.j
 import {
   AcpAdapter,
   AcpError,
+  detectAcpBannerError,
   formatCanonicalRequestAsAcpPrompt,
   parseAcpToolCallsFromText,
+  resolveAcpBinary,
   resolveAcpModelId,
   runAcpPrompt,
 } from "../src/providers/acp-adapter.js";
@@ -18,7 +20,7 @@ import type { CanonicalRequest, CanonicalStreamEvent } from "../src/types/ir.js"
 
 const tempDirs: string[] = [];
 
-function createFakeAcpScript(mode: "ok" | "capacity_error"): {
+function createFakeAcpScript(mode: "ok" | "capacity_error" | "quota_banner"): {
   scriptPath: string;
   cwd: string;
 } {
@@ -43,6 +45,31 @@ rl.on("line", (line) => {
   } else if (m.method === "session/prompt") {
     if (${JSON.stringify(mode)} === "capacity_error") {
       send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "No capacity available for model" } });
+      return;
+    }
+    if (${JSON.stringify(mode)} === "quota_banner") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sess-123",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 64h47m45s.",
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: m.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 100, outputTokens: 0, thoughtTokens: 0 },
+        },
+      });
       return;
     }
     send({
@@ -275,5 +302,55 @@ describe("Antigravity ACP adapter and helpers", () => {
         usage: { inputTokens: 100, outputTokens: 150 },
       });
     }
+  });
+
+  it("detects inline ACP quota banners, normalizes nested profile HOME, and rejects quota-banner runs with 429", async () => {
+    const expectedMs = (64 * 3600 + 47 * 60 + 45) * 1000;
+    const detected = detectAcpBannerError(
+      "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 64h47m45s.",
+      0,
+      0,
+    );
+    expect(detected).toMatchObject({
+      status: 429,
+      retryAfterMs: expectedMs,
+    });
+    expect(detectAcpBannerError("42", 12, 100)).toBeNull();
+
+    const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dr-acp-home-"));
+    tempDirs.push(fakeRoot);
+    const binDir = path.join(fakeRoot, "bin");
+    const agy2Profile = path.join(fakeRoot, ".gemini", "profiles", "agy2");
+    const agy4Profile = path.join(fakeRoot, ".gemini", "profiles", "agy4");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(agy2Profile, { recursive: true });
+    fs.mkdirSync(agy4Profile, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "agy"), "");
+    fs.writeFileSync(path.join(binDir, "agy2.bin"), "");
+
+    const resolvedAgy = resolveAcpBinary("agy", binDir, agy4Profile);
+    expect(resolvedAgy.command).toBe(path.join(binDir, "agy"));
+    expect(resolvedAgy.env.HOME).toBe(fakeRoot);
+
+    const resolvedAgy2 = resolveAcpBinary("agy2", binDir, agy4Profile);
+    expect(resolvedAgy2.command).toBe(path.join(binDir, "agy2.bin"));
+    expect(resolvedAgy2.env.HOME).toBe(agy2Profile);
+
+    const quotaCase = createFakeAcpScript("quota_banner");
+    await expect(
+      runAcpPrompt({
+        profile: "agy2",
+        modelId: "gemini-4-hydrogen-xhigh",
+        prompt: "Answer 42",
+        timeoutMs: 10_000,
+        cwd: quotaCase.cwd,
+        commandOverride: process.execPath,
+        argsOverride: [quotaCase.scriptPath],
+      }),
+    ).rejects.toMatchObject({
+      name: "AcpError",
+      status: 429,
+      retryAfterMs: expectedMs,
+    } satisfies Partial<AcpError>);
   });
 });

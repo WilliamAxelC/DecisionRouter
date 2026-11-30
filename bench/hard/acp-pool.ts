@@ -137,6 +137,7 @@ export class ResilientAcpPool {
     model: string,
     status: number,
     message: string,
+    retryAfterMs?: number,
   ): number {
     const nextErr = (this.consecutiveErrors.get(profile) ?? 0) + 1;
     this.consecutiveErrors.set(profile, nextErr);
@@ -155,10 +156,15 @@ export class ResilientAcpPool {
       return delayMs;
     }
 
-    // Exponential backoff: 30s -> 60s -> 120s -> 300s (+ up to 5s jitter)
-    const baseMs = Math.min(300_000, 30_000 * Math.pow(2, Math.min(nextErr - 1, 3)));
-    const jitterMs = Math.floor(Math.random() * 5_000);
-    const delayMs = baseMs + jitterMs;
+    let delayMs: number;
+    if (status === 429 && retryAfterMs && retryAfterMs > 0) {
+      delayMs = Math.max(60_000, Math.min(retryAfterMs, 12 * 3_600_000));
+    } else {
+      // Exponential backoff: 30s -> 60s -> 120s -> 300s (+ up to 5s jitter)
+      const baseMs = Math.min(300_000, 30_000 * Math.pow(2, Math.min(nextErr - 1, 3)));
+      const jitterMs = Math.floor(Math.random() * 5_000);
+      delayMs = baseMs + jitterMs;
+    }
     this.cooldownUntilMs.set(profile, Date.now() + delayMs);
     const eventType =
       status === 429
@@ -271,8 +277,9 @@ export class ResilientAcpPool {
       };
     } catch (err) {
       const status = err instanceof AcpError ? err.status : 500;
+      const retryAfterMs = err instanceof AcpError ? err.retryAfterMs : undefined;
       const msg = err instanceof Error ? err.message : String(err);
-      const delayMs = this.markFailure(profile, keyIdx, model, status, msg);
+      const delayMs = this.markFailure(profile, keyIdx, model, status, msg, retryAfterMs);
       return {
         ok: false,
         keyIdx,

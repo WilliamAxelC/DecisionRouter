@@ -55,11 +55,13 @@ export interface AcpRunResult {
 
 export class AcpError extends Error {
   readonly status: number;
+  readonly retryAfterMs?: number;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, retryAfterMs?: number) {
     super(message);
     this.name = "AcpError";
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -86,15 +88,29 @@ export function resolveAcpModelId(
   return `${trimmed}-${THINKING_SUFFIX_MAP[thinkingLevel]}`;
 }
 
+function normalizeBaseHome(rawHome: string): string {
+  return rawHome.replace(/[/\\]\.gemini[/\\]profiles[/\\][^/\\]+[/\\]?$/, "");
+}
+
+function getDefaultBaseHome(): string {
+  let raw = "";
+  try {
+    raw = os.userInfo().homedir;
+  } catch {
+    raw = "";
+  }
+  return normalizeBaseHome(raw || os.homedir());
+}
+
 /**
  * Resolves a profile name (e.g. `agy`, `agy2`) to an executable command and isolated `HOME`.
- * Uses `<binDir>/<profile>.bin` + `HOME=<homeDir>/.gemini/profiles/<profile>` when available
+ * Uses `<binDir>/<profile>.bin` + `HOME=<baseHome>/.gemini/profiles/<profile>` when available
  * so wrapper scripts do not force-inject `--dangerously-skip-permissions`.
  */
 export function resolveAcpBinary(
   profile: string,
   binDir = DEFAULT_ACP_BIN_DIR,
-  homeDir = os.homedir(),
+  homeDir = getDefaultBaseHome(),
 ): { command: string; env: NodeJS.ProcessEnv; profileName: string } {
   if (profile.includes("/")) {
     return {
@@ -104,8 +120,9 @@ export function resolveAcpBinary(
     };
   }
 
+  const baseHome = normalizeBaseHome(homeDir);
   const profileBin = path.join(binDir, `${profile}.bin`);
-  const profileHome = path.join(homeDir, ".gemini", "profiles", profile);
+  const profileHome = path.join(baseHome, ".gemini", "profiles", profile);
   if (fs.existsSync(profileBin) && fs.existsSync(profileHome)) {
     return {
       command: profileBin,
@@ -118,7 +135,7 @@ export function resolveAcpBinary(
   if (fs.existsSync(directBin)) {
     return {
       command: directBin,
-      env: { ...process.env, HOME: homeDir },
+      env: { ...process.env, HOME: baseHome },
       profileName: profile,
     };
   }
@@ -307,6 +324,63 @@ function classifyAcpErrorStatus(message: string): number {
   return 500;
 }
 
+/**
+ * Detects quota, capacity, auth, or empty banners returned inline as ACP `agent_message_chunk`
+ * text with `stopReason: "end_turn"` rather than JSON-RPC errors.
+ */
+export function detectAcpBannerError(
+  text: string,
+  outputTokens: number,
+  thinkingTokens: number,
+): { status: number; message: string; retryAfterMs?: number } | null {
+  const trimmed = text.trim();
+  if (!trimmed && outputTokens === 0 && thinkingTokens === 0) {
+    return { status: 503, message: "ACP returned empty response with 0 tokens" };
+  }
+
+  if (
+    trimmed.length < 400 &&
+    ((outputTokens === 0 && thinkingTokens === 0) || /^⚠/.test(trimmed))
+  ) {
+    if (
+      /(?:individual quota reached|quota exceeded|rate limit(?:ed)?|usage limit reached|too many requests|out of quota|model capacity exhausted|no capacity available)/i.test(
+        trimmed,
+      )
+    ) {
+      let retryAfterMs: number | undefined;
+      const resetMatch = trimmed.match(
+        /resets?\s+in\s+(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i,
+      );
+      if (resetMatch) {
+        const days = Number(resetMatch[1] ?? 0);
+        const hours = Number(resetMatch[2] ?? 0);
+        const mins = Number(resetMatch[3] ?? 0);
+        const secs = Number(resetMatch[4] ?? 0);
+        const totalMs = (days * 86_400 + hours * 3_600 + mins * 60 + secs) * 1000;
+        if (totalMs > 0) retryAfterMs = totalMs;
+      }
+      return {
+        status: /capacity/i.test(trimmed) ? 503 : 429,
+        message: trimmed.slice(0, 240),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      };
+    }
+
+    if (
+      /(?:please log in|not logged in|authentication required|unauthorized|session expired)/i.test(
+        trimmed,
+      )
+    ) {
+      return {
+        status: 401,
+        message: trimmed.slice(0, 240),
+      };
+    }
+  }
+
+  return null;
+}
+
 function pickAllowOptionId(params: unknown): string | undefined {
   if (!params || typeof params !== "object") return undefined;
   const options = (params as { options?: unknown }).options;
@@ -398,11 +472,11 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
       killProcessGroup(child.pid);
     };
 
-    const fail = (status: number, message: string) => {
+    const fail = (status: number, message: string, retryAfterMs?: number) => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new AcpError(status, message));
+      reject(new AcpError(status, message, retryAfterMs));
     };
 
     const finishSuccess = (result: AcpRunResult) => {
@@ -524,6 +598,17 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
         const totalOut = Number(u.outputTokens ?? 0);
         // ACP usage.outputTokens includes thoughtTokens; subtract to avoid double counting.
         const outputTokens = Math.max(0, totalOut - thinkingTokens);
+        const bannerErr = detectAcpBannerError(text, outputTokens, thinkingTokens);
+        if (bannerErr) {
+          send({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "session/close",
+            params: { sessionId },
+          });
+          fail(bannerErr.status, bannerErr.message, bannerErr.retryAfterMs);
+          return;
+        }
         promptDoneResult = {
           text: text.trim(),
           thinkingText: thinkingText.trim(),

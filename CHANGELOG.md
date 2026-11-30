@@ -30,3 +30,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 - Removed hardcoded `8192` `maxTokens` cap in `bench/hard/resilient-client.ts` (and raised generation timeout to `300s`) so Gemini `@XHIGH` reasoning isn't truncated with `MAX_TOKENS` before emitting output text.
 - Fixed `gradeLiveBenchExact` in `bench/hard/graders.ts` to strip leading `Answer:` / `Final Answer:` prefixes, logged `finishReason` in `bench/hard/run.ts`, and added `--regrade` support for deterministic hard-suite tasks.
+- Fixed `resolveAcpBinary` base-home normalization (stripping nested `/.gemini/profiles/<name>` via `os.userInfo().homedir`) so `<profile>.bin` executes directly without wrapper-injected `--dangerously-skip-permissions`, and added inline ACP quota/auth/empty banner detection (`detectAcpBannerError`, `AcpError.retryAfterMs`) so `Resets in ...` responses trigger 429 cooldowns instead of saving false `FAIL` grades.
