@@ -24,7 +24,8 @@
     "bench:industry:live": "tsx bench/industry/run.ts --mode live --config config.yaml --sample 6",
     "bench:pareto": "tsx bench/industry/pareto.ts --config config.yaml",
     "bench:hard": "tsx bench/hard/run.ts --config config.yaml",
-    "bench:hard:effort": "tsx bench/hard/run.ts --config config.yaml --light-model gemini-4-hydrogen --light-thinking LOW --high-model gemini-4-hydrogen --high-thinking XHIGH --db data/benchmarks/hard-suite/effort-bench.db --seed-decisions data/benchmarks/hard-suite/hard-bench.db --max-hours 72"
+    "bench:hard:effort": "tsx bench/hard/run.ts --config config.yaml --light-model gemini-4-hydrogen --light-thinking LOW --high-model gemini-4-hydrogen --high-thinking XHIGH --db data/benchmarks/hard-suite/effort-bench.db --seed-decisions data/benchmarks/hard-suite/hard-bench.db --max-hours 72",
+    "bench:hard:effort:acp": "tsx bench/hard/run.ts --config config.yaml --backend acp --acp-profiles agy,agy2,agy3,agy5 --acp-concurrency 4 --light-model gemini-4-hydrogen --light-thinking LOW --high-model gemini-4-hydrogen --high-thinking XHIGH --db data/benchmarks/hard-suite/effort-acp.db --seed-decisions data/benchmarks/hard-suite/hard-bench.db --max-hours 12"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.7",

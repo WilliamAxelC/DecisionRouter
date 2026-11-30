@@ -21,13 +21,17 @@ export const ModelConfigSchema = z.object({
 });
 
 export const ProviderConfigSchema = z.object({
-  type: z.enum(["openai", "anthropic", "gemini"]),
-  baseUrl: z.string().min(1),
+  type: z.enum(["openai", "anthropic", "gemini", "acp"]),
+  baseUrl: z.string().default(""),
   apiKey: z.string().default(""),
   apiKeys: z.array(z.string()).default([]),
   timeoutMs: z.number().int().positive().default(60000),
   headers: z.record(z.string()).default({}),
   models: z.record(ModelConfigSchema).default({}),
+  acpProfiles: z.array(z.string()).default([]),
+  acpCwd: z.string().optional(),
+  acpBinDir: z.string().optional(),
+  acpDangerouslySkipPermissions: z.boolean().default(false),
 });
 
 export const ThinkingLevelSchema = z.enum([

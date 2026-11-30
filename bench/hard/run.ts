@@ -8,6 +8,7 @@ import type { RouterConfig } from "../../src/config/schema.js";
 import { verifyResponseStructurally } from "../../src/router/cascade.js";
 import type { ClassifierDecision } from "../../src/router/gemini-classifier.js";
 import type { CanonicalResponse, ThinkingLevel } from "../../src/types/ir.js";
+import { ResilientAcpPool } from "./acp-pool.js";
 import { fetchHardBenchTasks } from "./fetch.js";
 import { gradeHardTaskResponse, type DecisionNoulJudgeFn } from "./graders.js";
 import {
@@ -17,6 +18,7 @@ import {
 } from "./report.js";
 import {
   buildCanonicalRequestForTask,
+  type LiveGenerationOutput,
   ResilientGeminiPool,
 } from "./resilient-client.js";
 import type {
@@ -37,6 +39,9 @@ interface CliOpts {
   notify: boolean;
   dbPath: string;
   reportPath: string;
+  backend: "gemini" | "acp";
+  acpProfiles: string[];
+  acpConcurrency: number;
   lightModel?: string;
   lightThinking?: ThinkingLevel;
   highModel?: string;
@@ -68,6 +73,9 @@ function parseCliArgs(argv: string[]): CliOpts {
   let notify = false;
   let dbPath = "data/benchmarks/hard-suite/hard-bench.db";
   let reportPath = "HARD_BENCHMARK_REPORT.md";
+  let backend: "gemini" | "acp" = "gemini";
+  let acpProfiles = ["agy", "agy2", "agy3", "agy5"];
+  let acpConcurrency = 4;
   let lightModel: string | undefined;
   let lightThinking: ThinkingLevel | undefined;
   let highModel: string | undefined;
@@ -87,6 +95,18 @@ function parseCliArgs(argv: string[]): CliOpts {
       dbPath = argv[++i];
     } else if (a === "--report" && argv[i + 1]) {
       reportPath = argv[++i];
+    } else if (a === "--backend" && argv[i + 1]) {
+      const b = argv[++i].trim().toLowerCase();
+      backend = b === "acp" ? "acp" : "gemini";
+    } else if (a === "--acp-profiles" && argv[i + 1]) {
+      const parsed = argv[++i]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parsed.length > 0) acpProfiles = parsed;
+    } else if (a === "--acp-concurrency" && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isFinite(n)) acpConcurrency = Math.max(1, Math.min(4, Math.floor(n)));
     } else if (a === "--light-model" && argv[i + 1]) {
       lightModel = argv[++i];
     } else if (a === "--light-thinking" && argv[i + 1]) {
@@ -108,6 +128,9 @@ function parseCliArgs(argv: string[]): CliOpts {
     notify,
     dbPath,
     reportPath,
+    backend,
+    acpProfiles,
+    acpConcurrency,
     lightModel,
     lightThinking,
     highModel,
@@ -345,6 +368,10 @@ function flushReportFiles(
   const { decisions, lightResponses, highResponses, selfGrades, cascadeChecks } =
     loadCachedState(db);
   const { decisionModel, lightLabel, highLabel } = getTargetModels(config, opts);
+  const backendLabel =
+    opts?.backend === "acp"
+      ? `acp (${opts.acpProfiles.join(",")}, concurrency=${opts.acpConcurrency})`
+      : undefined;
   const reportData = buildHardBenchmarkReportData({
     config,
     tasks,
@@ -357,6 +384,7 @@ function flushReportFiles(
     lightModel: lightLabel,
     highModel: highLabel,
     decisionModel,
+    backend: backendLabel,
   });
 
   const absReport = path.resolve(reportPath);
@@ -415,7 +443,7 @@ async function main(): Promise<void> {
   } = getTargetModels(config, opts);
 
   console.log(
-    `[HardBench] Mode: Light=${lightLabel} vs Smart=${highLabel} (Classifier=${decisionModel})`,
+    `[HardBench] Mode: Light=${lightLabel} vs Smart=${highLabel} (Classifier=${decisionModel}, Backend=${opts.backend === "acp" ? `acp[${opts.acpProfiles.join(",")}]x${opts.acpConcurrency}` : "gemini"})`,
   );
   const rawTasks = await fetchHardBenchTasks({ refresh: opts.refresh });
   const tasks = stratifyRoundRobin(rawTasks);
@@ -508,23 +536,52 @@ async function main(): Promise<void> {
     return await pool.callDecisionNoulJudge(input, instruction);
   };
 
-  const deadlineMs = Date.now() + opts.maxHours * 3_600_000;
-  let completedSinceFlush = 0;
-  let lastWaitLogMs = 0;
+  const persistAndLogGeneration = async (params: {
+    task: HardBenchTask;
+    role: "light" | "high";
+    thinkingLevel?: ThinkingLevel;
+    label: string;
+    sourceTag: string;
+    output: LiveGenerationOutput;
+  }): Promise<void> => {
+    const graded = await gradeHardTaskResponse(
+      params.task,
+      params.output.text,
+      params.output.toolCalls,
+      judgeFn,
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO live_responses (
+        task_id, model_role, model_name, response_json, latency_ms,
+        prompt_tokens, output_tokens, thinking_tokens, passed, grade_detail, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      params.task.id,
+      params.role,
+      params.label,
+      JSON.stringify({
+        text: params.output.text,
+        thinkingText: params.output.thinkingText,
+        toolCalls: params.output.toolCalls,
+        finishReason: params.output.finishReason,
+        httpStatus: params.output.httpStatus,
+      }),
+      params.output.latencyMs,
+      params.output.promptTokens,
+      params.output.outputTokens,
+      params.output.thinkingTokens,
+      graded.passed ? 1 : 0,
+      graded.detail,
+      Date.now(),
+    );
+    console.log(
+      `[${params.role}${params.thinkingLevel ? `:${params.thinkingLevel}` : ""}|${params.sourceTag}] ${params.task.id} ${graded.passed ? "PASS" : "FAIL"} (${params.output.latencyMs}ms, fin=${params.output.finishReason}, out=${params.output.outputTokens}, think=${params.output.thinkingTokens}) ${graded.detail.slice(0, 70)}`,
+    );
+  };
 
-  while (!stopRequested) {
-    const nowMs = Date.now();
-    if (nowMs >= deadlineMs) {
-      console.log(`[HardBench] Reached --max-hours=${opts.maxHours}; saving report and exiting.`);
-      break;
-    }
-
-    const state = loadCachedState(db);
-    const pendingDecision = tasks.filter((t) => !state.decisions.has(t.id));
-    const pendingLight = tasks.filter((t) => !state.lightResponses.has(t.id));
-    const pendingHigh = tasks.filter((t) => !state.highResponses.has(t.id));
-
-    // Grade any newly completed self-answers if decision_cache has directAnswer not yet in self_grades
+  const syncSelfAndCascadeChecks = async (
+    state: ReturnType<typeof loadCachedState>,
+  ): Promise<void> => {
     for (const t of tasks) {
       const probe = state.decisions.get(t.id);
       if (probe?.rawDecision.directAnswer && !state.selfGrades.has(`${t.id}:auto:quality`)) {
@@ -579,175 +636,312 @@ async function main(): Promise<void> {
         );
       }
     }
+  };
 
-    if (
-      pendingDecision.length === 0 &&
-      pendingLight.length === 0 &&
-      pendingHigh.length === 0
-    ) {
-      console.log(`[HardBench] All ${tasks.length} tasks completed across Decision, Light, and Smart!`);
-      break;
-    }
+  const deadlineMs = Date.now() + opts.maxHours * 3_600_000;
+  let completedSinceFlush = 0;
+  let lastWaitLogMs = 0;
 
-    type BucketWork = {
-      kind: "decision" | "light" | "high";
-      model: string;
-      thinkingLevel?: ThinkingLevel;
-      label: string;
-      task: HardBenchTask;
-      readyAtMs: number;
-      allQuarantined: boolean;
-    };
+  if (opts.backend === "acp") {
+    const acpPool = new ResilientAcpPool(db, opts.acpProfiles, opts.acpConcurrency);
+    const inFlight = new Set<string>();
+    const activePromises = new Set<Promise<void>>();
 
-    const candidateBuckets: BucketWork[] = [];
-    if (pendingDecision.length > 0) {
-      const r = pool.getNextReadyAtMs(decisionModel, nowMs);
-      candidateBuckets.push({
-        kind: "decision",
-        model: decisionModel,
-        label: decisionModel,
-        task: pendingDecision[0],
-        readyAtMs: r.readyAtMs,
-        allQuarantined: r.allQuarantined,
-      });
-    }
-    if (pendingLight.length > 0) {
-      const r = pool.getNextReadyAtMs(lightModel, nowMs);
-      candidateBuckets.push({
-        kind: "light",
-        model: lightModel,
-        thinkingLevel: lightThinking,
-        label: lightLabel,
-        task: pendingLight[0],
-        readyAtMs: r.readyAtMs,
-        allQuarantined: r.allQuarantined,
-      });
-    }
-    if (pendingHigh.length > 0) {
-      const r = pool.getNextReadyAtMs(highModel, nowMs);
-      candidateBuckets.push({
-        kind: "high",
-        model: highModel,
-        thinkingLevel: highThinking,
-        label: highLabel,
-        task: pendingHigh[0],
-        readyAtMs: r.readyAtMs,
-        allQuarantined: r.allQuarantined,
-      });
-    }
-
-    if (candidateBuckets.every((b) => b.allQuarantined)) {
-      console.error(`[HardBench] All keys permanently quarantined across remaining buckets; stopping.`);
-      if (opts.notify) {
-        const finalData = flushReportFiles(db, pool, config, tasks, opts.reportPath, opts);
-        sendWorkerPing(finalData, "blocked", "All Gemini keys quarantined (401/403).");
+    while (!stopRequested) {
+      const nowMs = Date.now();
+      if (nowMs >= deadlineMs) {
+        console.log(`[HardBench] Reached --max-hours=${opts.maxHours}; saving report and exiting.`);
+        break;
       }
-      break;
-    }
 
-    // Non-head-of-line-blocking: pick earliest ready bucket; when multiple are ready now,
-    // finish decision probes first, then keep light & high advancing 1:1 so paired metrics grow steadily.
-    const completedCountMap = {
-      decision: state.decisions.size,
-      light: state.lightResponses.size,
-      high: state.highResponses.size,
-    };
-    candidateBuckets.sort((a, b) => {
-      const aReady = a.readyAtMs <= nowMs;
-      const bReady = b.readyAtMs <= nowMs;
-      if (aReady && bReady) {
-        if (a.kind === "decision" && b.kind !== "decision") return -1;
-        if (b.kind === "decision" && a.kind !== "decision") return 1;
-        return completedCountMap[a.kind] - completedCountMap[b.kind];
+      const state = loadCachedState(db);
+      await syncSelfAndCascadeChecks(state);
+
+      const pendingDecision = tasks.filter((t) => !state.decisions.has(t.id));
+      const pendingLight = tasks.filter((t) => !state.lightResponses.has(t.id));
+      const pendingHigh = tasks.filter((t) => !state.highResponses.has(t.id));
+
+      if (
+        pendingDecision.length === 0 &&
+        pendingLight.length === 0 &&
+        pendingHigh.length === 0 &&
+        activePromises.size === 0
+      ) {
+        console.log(`[HardBench] All ${tasks.length} tasks completed across Decision, Light, and Smart!`);
+        break;
       }
-      return a.readyAtMs - b.readyAtMs;
-    });
-    const chosen = candidateBuckets[0];
 
-    if (chosen.readyAtMs > nowMs) {
-      const waitMs = Math.min(chosen.readyAtMs - nowMs, deadlineMs - nowMs);
-      if (nowMs - lastWaitLogMs >= 20_000 || waitMs >= 10_000) {
-        lastWaitLogMs = nowMs;
-        console.log(
-          `[HardBench] progress dec=${state.decisions.size}/${tasks.length} light=${state.lightResponses.size}/${tasks.length} high=${state.highResponses.size}/${tasks.length} | backing off cleanly for ${Math.ceil(waitMs / 1000)}s (next=${chosen.label})`,
-        );
+      if (pendingDecision.length > 0) {
+        const decReady = pool.getNextReadyAtMs(decisionModel, nowMs);
+        if (decReady.readyAtMs <= nowMs && !decReady.allQuarantined) {
+          const t = pendingDecision[0];
+          const res = await pool.callDecisionMultiProbe(t);
+          if (res.ok) {
+            db.prepare(
+              `INSERT OR REPLACE INTO decision_cache (task_id, classification_json, latency_ms, updated_at_ms) VALUES (?, ?, ?, ?)`,
+            ).run(t.id, JSON.stringify(res.decision), res.latencyMs, Date.now());
+            console.log(`[decision] ${t.id} key#${res.keyIdx + 1} (${res.latencyMs}ms) -> ${res.decision.reason}`);
+            completedSinceFlush++;
+          } else {
+            console.warn(
+              `[decision] ${t.id} key#${res.keyIdx + 1} HTTP ${res.status} -> ${res.transition.eventType}`,
+            );
+          }
+          continue;
+        }
       }
-      await new Promise((r) => setTimeout(r, Math.max(100, Math.min(waitMs, 5000))));
-      continue;
-    }
 
-    if (chosen.kind === "decision") {
-      const res = await pool.callDecisionMultiProbe(chosen.task);
-      if (res.ok) {
-        db.prepare(
-          `INSERT OR REPLACE INTO decision_cache (task_id, classification_json, latency_ms, updated_at_ms) VALUES (?, ?, ?, ?)`,
-        ).run(
-          chosen.task.id,
-          JSON.stringify(res.decision),
-          res.latencyMs,
-          Date.now(),
+      while (!stopRequested && activePromises.size < acpPool.maxConcurrency) {
+        const avail = acpPool.getAvailableProfile(Date.now());
+        if (avail.allQuarantined || !avail.profile) break;
+
+        const availLight = pendingLight.filter((t) => !inFlight.has(`light:${t.id}`));
+        const availHigh = pendingHigh.filter((t) => !inFlight.has(`high:${t.id}`));
+        if (availLight.length === 0 && availHigh.length === 0) break;
+
+        const inFlightLight = [...inFlight].filter((k) => k.startsWith("light:")).length;
+        const inFlightHigh = [...inFlight].filter((k) => k.startsWith("high:")).length;
+        const lightTotal = state.lightResponses.size + inFlightLight;
+        const highTotal = state.highResponses.size + inFlightHigh;
+
+        const role: "light" | "high" =
+          availLight.length > 0 && (availHigh.length === 0 || lightTotal <= highTotal)
+            ? "light"
+            : "high";
+        const task = role === "light" ? availLight[0] : availHigh[0];
+        const model = role === "light" ? lightModel : highModel;
+        const thinkingLevel = role === "light" ? lightThinking : highThinking;
+        const label = role === "light" ? lightLabel : highLabel;
+        const flightKey = `${role}:${task.id}`;
+        inFlight.add(flightKey);
+
+        const callPromise = acpPool.callGenerateContent(
+          model,
+          task,
+          300_000,
+          thinkingLevel,
+          avail.profile,
         );
-        console.log(
-          `[decision] ${chosen.task.id} key#${res.keyIdx + 1} (${res.latencyMs}ms) -> ${res.decision.reason}`,
-        );
-        completedSinceFlush++;
+
+        let worker!: Promise<void>;
+        worker = (async () => {
+          try {
+            const res = await callPromise;
+            if (res.ok) {
+              await persistAndLogGeneration({
+                task,
+                role,
+                thinkingLevel,
+                label,
+                sourceTag: `acp:${res.profile}`,
+                output: res.output,
+              });
+              completedSinceFlush++;
+              if (completedSinceFlush >= 5) {
+                completedSinceFlush = 0;
+                flushReportFiles(db, pool, config, tasks, opts.reportPath, opts);
+              }
+            } else {
+              console.warn(
+                `[${role}|acp:${res.profile}] ${task.id} status=${res.status} (wait ${Math.round(res.delayMs / 1000)}s): ${res.errorMessage.slice(0, 120)}`,
+              );
+            }
+          } finally {
+            inFlight.delete(flightKey);
+            activePromises.delete(worker);
+          }
+        })();
+        activePromises.add(worker);
+      }
+
+      if (activePromises.size > 0) {
+        await Promise.race([
+          ...activePromises,
+          new Promise<void>((r) => setTimeout(r, 5000)),
+        ]);
       } else {
-        console.warn(
-          `[decision] ${chosen.task.id} key#${res.keyIdx + 1} HTTP ${res.status} -> ${res.transition.eventType} (${Math.round(res.transition.delayMs / 1000)}s cooldown)`,
-        );
+        const avail = acpPool.getAvailableProfile(Date.now());
+        if (avail.allQuarantined && (pendingLight.length > 0 || pendingHigh.length > 0)) {
+          console.error(`[HardBench] All ACP profiles quarantined due to auth failures; stopping.`);
+          if (opts.notify) {
+            const finalData = flushReportFiles(db, pool, config, tasks, opts.reportPath, opts);
+            sendWorkerPing(finalData, "blocked", "All Antigravity ACP profiles quarantined (auth required).");
+          }
+          break;
+        }
+        const waitMs = Math.max(100, Math.min(avail.nextReadyAtMs - Date.now(), deadlineMs - Date.now()));
+        if (Date.now() - lastWaitLogMs >= 20_000 || waitMs >= 10_000) {
+          lastWaitLogMs = Date.now();
+          console.log(
+            `[HardBench] progress dec=${state.decisions.size}/${tasks.length} light=${state.lightResponses.size}/${tasks.length} high=${state.highResponses.size}/${tasks.length} | ACP backoff ${Math.ceil(waitMs / 1000)}s`,
+          );
+        }
+        await new Promise((r) => setTimeout(r, Math.min(waitMs, 5000)));
       }
-    } else {
-      const res = await pool.callGenerateContent(
-        chosen.model,
-        chosen.task,
-        300_000,
-        chosen.thinkingLevel,
-      );
-      if (res.ok) {
-        const graded = await gradeHardTaskResponse(
+    }
+
+    if (activePromises.size > 0) {
+      await Promise.allSettled(activePromises);
+    }
+  } else {
+    while (!stopRequested) {
+      const nowMs = Date.now();
+      if (nowMs >= deadlineMs) {
+        console.log(`[HardBench] Reached --max-hours=${opts.maxHours}; saving report and exiting.`);
+        break;
+      }
+
+      const state = loadCachedState(db);
+      const pendingDecision = tasks.filter((t) => !state.decisions.has(t.id));
+      const pendingLight = tasks.filter((t) => !state.lightResponses.has(t.id));
+      const pendingHigh = tasks.filter((t) => !state.highResponses.has(t.id));
+
+      await syncSelfAndCascadeChecks(state);
+
+      if (
+        pendingDecision.length === 0 &&
+        pendingLight.length === 0 &&
+        pendingHigh.length === 0
+      ) {
+        console.log(`[HardBench] All ${tasks.length} tasks completed across Decision, Light, and Smart!`);
+        break;
+      }
+
+      type BucketWork = {
+        kind: "decision" | "light" | "high";
+        model: string;
+        thinkingLevel?: ThinkingLevel;
+        label: string;
+        task: HardBenchTask;
+        readyAtMs: number;
+        allQuarantined: boolean;
+      };
+
+      const candidateBuckets: BucketWork[] = [];
+      if (pendingDecision.length > 0) {
+        const r = pool.getNextReadyAtMs(decisionModel, nowMs);
+        candidateBuckets.push({
+          kind: "decision",
+          model: decisionModel,
+          label: decisionModel,
+          task: pendingDecision[0],
+          readyAtMs: r.readyAtMs,
+          allQuarantined: r.allQuarantined,
+        });
+      }
+      if (pendingLight.length > 0) {
+        const r = pool.getNextReadyAtMs(lightModel, nowMs);
+        candidateBuckets.push({
+          kind: "light",
+          model: lightModel,
+          thinkingLevel: lightThinking,
+          label: lightLabel,
+          task: pendingLight[0],
+          readyAtMs: r.readyAtMs,
+          allQuarantined: r.allQuarantined,
+        });
+      }
+      if (pendingHigh.length > 0) {
+        const r = pool.getNextReadyAtMs(highModel, nowMs);
+        candidateBuckets.push({
+          kind: "high",
+          model: highModel,
+          thinkingLevel: highThinking,
+          label: highLabel,
+          task: pendingHigh[0],
+          readyAtMs: r.readyAtMs,
+          allQuarantined: r.allQuarantined,
+        });
+      }
+
+      if (candidateBuckets.every((b) => b.allQuarantined)) {
+        console.error(`[HardBench] All keys permanently quarantined across remaining buckets; stopping.`);
+        if (opts.notify) {
+          const finalData = flushReportFiles(db, pool, config, tasks, opts.reportPath, opts);
+          sendWorkerPing(finalData, "blocked", "All Gemini keys quarantined (401/403).");
+        }
+        break;
+      }
+
+      // Non-head-of-line-blocking: pick earliest ready bucket; when multiple are ready now,
+      // finish decision probes first, then keep light & high advancing 1:1 so paired metrics grow steadily.
+      const completedCountMap = {
+        decision: state.decisions.size,
+        light: state.lightResponses.size,
+        high: state.highResponses.size,
+      };
+      candidateBuckets.sort((a, b) => {
+        const aReady = a.readyAtMs <= nowMs;
+        const bReady = b.readyAtMs <= nowMs;
+        if (aReady && bReady) {
+          if (a.kind === "decision" && b.kind !== "decision") return -1;
+          if (b.kind === "decision" && a.kind !== "decision") return 1;
+          return completedCountMap[a.kind] - completedCountMap[b.kind];
+        }
+        return a.readyAtMs - b.readyAtMs;
+      });
+      const chosen = candidateBuckets[0];
+
+      if (chosen.readyAtMs > nowMs) {
+        const waitMs = Math.min(chosen.readyAtMs - nowMs, deadlineMs - nowMs);
+        if (nowMs - lastWaitLogMs >= 20_000 || waitMs >= 10_000) {
+          lastWaitLogMs = nowMs;
+          console.log(
+            `[HardBench] progress dec=${state.decisions.size}/${tasks.length} light=${state.lightResponses.size}/${tasks.length} high=${state.highResponses.size}/${tasks.length} | backing off cleanly for ${Math.ceil(waitMs / 1000)}s (next=${chosen.label})`,
+          );
+        }
+        await new Promise((r) => setTimeout(r, Math.max(100, Math.min(waitMs, 5000))));
+        continue;
+      }
+
+      if (chosen.kind === "decision") {
+        const res = await pool.callDecisionMultiProbe(chosen.task);
+        if (res.ok) {
+          db.prepare(
+            `INSERT OR REPLACE INTO decision_cache (task_id, classification_json, latency_ms, updated_at_ms) VALUES (?, ?, ?, ?)`,
+          ).run(
+            chosen.task.id,
+            JSON.stringify(res.decision),
+            res.latencyMs,
+            Date.now(),
+          );
+          console.log(
+            `[decision] ${chosen.task.id} key#${res.keyIdx + 1} (${res.latencyMs}ms) -> ${res.decision.reason}`,
+          );
+          completedSinceFlush++;
+        } else {
+          console.warn(
+            `[decision] ${chosen.task.id} key#${res.keyIdx + 1} HTTP ${res.status} -> ${res.transition.eventType} (${Math.round(res.transition.delayMs / 1000)}s cooldown)`,
+          );
+        }
+      } else {
+        const res = await pool.callGenerateContent(
+          chosen.model,
           chosen.task,
-          res.output.text,
-          res.output.toolCalls,
-          judgeFn,
+          300_000,
+          chosen.thinkingLevel,
         );
-        db.prepare(
-          `INSERT OR REPLACE INTO live_responses (
-            task_id, model_role, model_name, response_json, latency_ms,
-            prompt_tokens, output_tokens, thinking_tokens, passed, grade_detail, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          chosen.task.id,
-          chosen.kind,
-          chosen.label,
-          JSON.stringify({
-            text: res.output.text,
-            thinkingText: res.output.thinkingText,
-            toolCalls: res.output.toolCalls,
-            finishReason: res.output.finishReason,
-            httpStatus: res.output.httpStatus,
-          }),
-          res.output.latencyMs,
-          res.output.promptTokens,
-          res.output.outputTokens,
-          res.output.thinkingTokens,
-          graded.passed ? 1 : 0,
-          graded.detail,
-          Date.now(),
-        );
-        console.log(
-          `[${chosen.kind}${chosen.thinkingLevel ? `:${chosen.thinkingLevel}` : ""}] ${chosen.task.id} key#${res.keyIdx + 1} ${graded.passed ? "PASS" : "FAIL"} (${res.output.latencyMs}ms, fin=${res.output.finishReason}, out=${res.output.outputTokens}, think=${res.output.thinkingTokens}) ${graded.detail.slice(0, 70)}`,
-        );
-        completedSinceFlush++;
-      } else {
-        console.warn(
-          `[${chosen.kind}] ${chosen.task.id} key#${res.keyIdx + 1} HTTP ${res.status} -> ${res.transition.eventType} (wait ${Math.round(res.transition.delayMs / 1000)}s): ${res.errorMessage.slice(0, 100)}`,
-        );
+        if (res.ok) {
+          await persistAndLogGeneration({
+            task: chosen.task,
+            role: chosen.kind,
+            thinkingLevel: chosen.thinkingLevel,
+            label: chosen.label,
+            sourceTag: `key#${res.keyIdx + 1}`,
+            output: res.output,
+          });
+          completedSinceFlush++;
+        } else {
+          console.warn(
+            `[${chosen.kind}] ${chosen.task.id} key#${res.keyIdx + 1} HTTP ${res.status} -> ${res.transition.eventType} (wait ${Math.round(res.transition.delayMs / 1000)}s): ${res.errorMessage.slice(0, 100)}`,
+          );
+        }
       }
-    }
 
-    if (completedSinceFlush >= 5) {
-      completedSinceFlush = 0;
-      flushReportFiles(db, pool, config, tasks, opts.reportPath, opts);
+      if (completedSinceFlush >= 5) {
+        completedSinceFlush = 0;
+        flushReportFiles(db, pool, config, tasks, opts.reportPath, opts);
+      }
     }
   }
 

@@ -64,6 +64,7 @@ export interface HardBenchmarkReportData {
   lightModel: string;
   highModel: string;
   decisionModel: string;
+  backend?: string;
   arms: ArmMetricsRow[];
   familyBreakdown: FamilyBreakdownRow[];
   apiTelemetry: ApiTelemetryRow[];
@@ -149,6 +150,7 @@ export function buildHardBenchmarkReportData(params: {
   lightModel: string;
   highModel: string;
   decisionModel: string;
+  backend?: string;
 }): HardBenchmarkReportData {
   const {
     config,
@@ -162,6 +164,7 @@ export function buildHardBenchmarkReportData(params: {
     lightModel,
     highModel,
     decisionModel,
+    backend,
   } = params;
 
   const pairedTasks = tasks.filter(
@@ -478,6 +481,7 @@ export function buildHardBenchmarkReportData(params: {
     lightModel,
     highModel,
     decisionModel,
+    ...(backend ? { backend } : {}),
     arms,
     familyBreakdown,
     apiTelemetry,
@@ -497,6 +501,7 @@ export function renderHardBenchmarkReport(data: HardBenchmarkReportData): string
     `- **Generated:** ${data.generatedAt}`,
     `- **Dataset Scope:** ${data.totalTasks} real unsaturated tasks across 9 public benchmarks (\`BigCodeBench-Hard\`, \`AIME 2025\`, \`LiveBench Reasoning/Math/Data\`, \`SimpleQA Verified\`, \`IFEval\`, \`BFCL v4\`, \`MultiChallenge\`)`,
     `- **Live Models:** Classifier \`${data.decisionModel}\` (\`POST /v1beta/decisions\`) | Light \`${data.lightModel}\` | Smart \`${data.highModel}\``,
+    ...(data.backend ? [`- **Backend:** \`${data.backend}\``] : []),
     `- **Live Completion Status:** Decision \`${data.decisionCompleted}/${data.totalTasks}\` | Light \`${data.lightCompleted}/${data.totalTasks}\` | Smart \`${data.highCompleted}/${data.totalTasks}\` | **Paired Graded Pairs:** \`${data.pairedCompleted}/${data.totalTasks} (${pctDone}%)\``,
     ``,
   ];

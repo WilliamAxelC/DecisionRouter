@@ -1,4 +1,4 @@
-export type ProviderType = "openai" | "anthropic" | "gemini";
+export type ProviderType = "openai" | "anthropic" | "gemini" | "acp";
 
 export type ThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
 

@@ -163,6 +163,22 @@ providers:
   #   baseUrl: "https://api.deepseek.com/v1"
   #   apiKey: "${DEEPSEEK_API_KEY:-}"
   #   models:
+
+  # Example local Antigravity ACP provider (drives <profile> acp JSON-RPC stdio):
+  # antigravity_acp:
+  #   type: "acp"
+  #   acpProfiles: ["agy", "agy2", "agy3", "agy5"]
+  #   timeoutMs: 300000
+  #   acpDangerouslySkipPermissions: false
+  #   models:
+  #     gemini-3.8-flash:
+  #       contextWindow: 1048576
+  #       supportsVision: false
+  #       supportsTools: true
+  #     gemini-4-hydrogen:
+  #       contextWindow: 1048576
+  #       supportsVision: false
+  #       supportsTools: true
   #     deepseek-chat:
   #       contextWindow: 128000
   #       supportsVision: false
