@@ -58,6 +58,21 @@ export interface RouterStatsSummary {
   byModel: ModelBreakdownRow[];
 }
 
+export interface CalibrationRecord {
+  pairKey: string;
+  profile: string;
+  lightKey: string;
+  smartKey: string;
+  baseThreshold: number;
+  priorThreshold: number;
+  effectiveThreshold: number;
+  targetFailureRate: number;
+  ewmaFailureRate: number;
+  lightSamples: number;
+  lightFailures: number;
+  updatedAtMs: number;
+}
+
 export class DecisionStore {
   readonly db: DatabaseSync;
 
@@ -94,6 +109,20 @@ export class DecisionStore {
         status_code INTEGER NOT NULL DEFAULT 200
       );
       CREATE INDEX IF NOT EXISTS idx_decisions_created_at ON decisions(created_at_ms DESC);
+      CREATE TABLE IF NOT EXISTS calibration_state (
+        pair_key TEXT PRIMARY KEY,
+        profile TEXT NOT NULL,
+        light_key TEXT NOT NULL,
+        smart_key TEXT NOT NULL,
+        base_threshold REAL NOT NULL,
+        prior_threshold REAL NOT NULL,
+        effective_threshold REAL NOT NULL,
+        target_failure_rate REAL NOT NULL,
+        ewma_failure_rate REAL NOT NULL,
+        light_samples INTEGER NOT NULL DEFAULT 0,
+        light_failures INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
+      );
     `);
     try {
       this.db.exec(
@@ -251,6 +280,61 @@ export class DecisionStore {
         avgMs: Number(r.avg_ms),
       })),
     };
+  }
+
+  loadCalibrationStates(): CalibrationRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM calibration_state ORDER BY updated_at_ms DESC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      pairKey: String(r.pair_key),
+      profile: String(r.profile),
+      lightKey: String(r.light_key),
+      smartKey: String(r.smart_key),
+      baseThreshold: Number(r.base_threshold),
+      priorThreshold: Number(r.prior_threshold),
+      effectiveThreshold: Number(r.effective_threshold),
+      targetFailureRate: Number(r.target_failure_rate),
+      ewmaFailureRate: Number(r.ewma_failure_rate),
+      lightSamples: Number(r.light_samples),
+      lightFailures: Number(r.light_failures),
+      updatedAtMs: Number(r.updated_at_ms),
+    }));
+  }
+
+  upsertCalibrationState(rec: CalibrationRecord): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO calibration_state (
+          pair_key, profile, light_key, smart_key,
+          base_threshold, prior_threshold, effective_threshold,
+          target_failure_rate, ewma_failure_rate,
+          light_samples, light_failures, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.pairKey,
+        rec.profile,
+        rec.lightKey,
+        rec.smartKey,
+        rec.baseThreshold,
+        rec.priorThreshold,
+        rec.effectiveThreshold,
+        rec.targetFailureRate,
+        rec.ewmaFailureRate,
+        rec.lightSamples,
+        rec.lightFailures,
+        rec.updatedAtMs,
+      );
+  }
+
+  resetCalibrationStates(profile?: string): number {
+    const info = profile
+      ? this.db
+          .prepare(`DELETE FROM calibration_state WHERE profile = ?`)
+          .run(profile)
+      : this.db.prepare(`DELETE FROM calibration_state`).run();
+    return Number(info.changes ?? 0);
   }
 
   close(): void {

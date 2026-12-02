@@ -91,6 +91,10 @@ export const ProfileConfigSchema = z.object({
   cascadeDecisionVerify: z.boolean().default(false),
   escalationLockTurns: z.number().int().nonnegative().default(2),
   contextInertiaEnabled: z.boolean().default(true),
+  autoCalibrate: z.boolean().default(true),
+  autoCalibrateTargetFailureRate: z.number().min(0.005).max(0.5).optional(),
+  autoCalibrateMinThreshold: z.number().min(0).max(1).default(0.15),
+  autoCalibrateMaxThreshold: z.number().min(0).max(1).default(0.85),
   baselineModel: z.string().default("anthropic/claude-opus-4-6"),
 });
 
@@ -149,6 +153,9 @@ export const RouterConfigSchema = z.object({
       cascadeDecisionVerify: false,
       escalationLockTurns: 2,
       contextInertiaEnabled: true,
+      autoCalibrate: true,
+      autoCalibrateMinThreshold: 0.15,
+      autoCalibrateMaxThreshold: 0.85,
       baselineModel: "anthropic/claude-opus-4-6",
     },
   }),

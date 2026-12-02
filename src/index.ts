@@ -8,8 +8,9 @@ import { DecisionStore } from "./storage/db.js";
 export * from "./types/ir.js";
 export * from "./config/schema.js";
 export * from "./config/loader.js";
+export { AutoCalibrator } from "./router/auto-calibrator.js";
 export { DecisionEngine } from "./router/engine.js";
-export { DecisionStore } from "./storage/db.js";
+export { DecisionStore, type CalibrationRecord } from "./storage/db.js";
 export { createApp } from "./server.js";
 
 export function startRouterServer(overrides?: {
@@ -35,7 +36,7 @@ export function startRouterServer(overrides?: {
   }
 
   const store = new DecisionStore(config.server.dbPath);
-  const engine = new DecisionEngine(config);
+  const engine = new DecisionEngine(config, store);
   const app = createApp({ config, engine, store });
 
   const server = serve(

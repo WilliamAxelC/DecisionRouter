@@ -3,6 +3,7 @@ import type { UpstreamResult } from "../providers/base.js";
 import { UpstreamError } from "../providers/base.js";
 import { CircuitBreaker } from "../providers/circuit-breaker.js";
 import { getUpstreamAdapter } from "../providers/registry.js";
+import type { DecisionStore } from "../storage/db.js";
 import type {
   BaseTier,
   CandidateRef,
@@ -13,6 +14,7 @@ import type {
   SpecialistKind,
   ThinkingLevel,
 } from "../types/ir.js";
+import { AutoCalibrator } from "./auto-calibrator.js";
 import { verifyResponseStructurally } from "./cascade.js";
 import { extractFeatures, type RequestFeatures } from "./features.js";
 import {
@@ -81,11 +83,12 @@ function bumpTierUp(
 
 function mapRiskScoreToTier(
   riskScore: number,
-  profile: ProfileConfig,
+  highThreshold: number,
+  frontierThreshold: number,
 ): BaseTier {
-  if (riskScore >= profile.frontierRiskThreshold) return "frontier";
-  if (riskScore >= profile.highRiskThreshold) return "complex";
-  if (riskScore >= profile.highRiskThreshold * 0.55) return "standard";
+  if (riskScore >= frontierThreshold) return "frontier";
+  if (riskScore >= highThreshold) return "complex";
+  if (riskScore >= highThreshold * 0.55) return "standard";
   return "trivial";
 }
 
@@ -129,13 +132,15 @@ export class DecisionEngine {
   readonly sessions = new SessionStore();
   readonly classifier = new GeminiDecisionClassifier();
   readonly breaker: CircuitBreaker;
+  readonly calibrator: AutoCalibrator;
   private readonly decisionCache = new Map<string, CachedDecisionEntry>();
 
-  constructor(private readonly config: RouterConfig) {
+  constructor(private readonly config: RouterConfig, store?: DecisionStore) {
     this.breaker = new CircuitBreaker(
       config.circuitBreaker.failureThreshold,
       config.circuitBreaker.cooldownSec,
     );
+    this.calibrator = new AutoCalibrator(config, store);
   }
 
   private resolveProfile(requestedModel: string): {
@@ -345,6 +350,24 @@ export class DecisionEngine {
 
     const profile = resolved.profile;
     const session = this.sessions.get(sessionId, profile.cacheTtlSec);
+    const cal = this.calibrator.getEffectiveThresholds(resolved.profileName, profile);
+
+    const recordPrevLightSession = (failed: boolean): void => {
+      if (
+        session &&
+        (session.lastTier === "trivial" || session.lastTier === "standard") &&
+        !session.lastLightOutcomeRecorded
+      ) {
+        this.calibrator.recordLightOutcome({
+          profileName: session.lastProfile ?? resolved.profileName,
+          profile,
+          riskScore: session.lastRiskScore,
+          failed,
+          weight: 1.0,
+        });
+        session.lastLightOutcomeRecorded = true;
+      }
+    };
 
     // Header override: X-Router-Tier
     const headerTier = req.headers["x-router-tier"]?.toLowerCase();
@@ -389,6 +412,7 @@ export class DecisionEngine {
         features.userCorrectionSignal);
 
     if (shouldEscalate) {
+      recordPrevLightSession(true);
       const baseTier = session?.lastTier ?? profile.defaultTier;
       const escalatedTier = bumpTierUp(
         baseTier,
@@ -637,6 +661,7 @@ export class DecisionEngine {
       signals?.userIsCorrecting !== undefined &&
       signals.userIsCorrecting >= 0.65
     ) {
+      recordPrevLightSession(true);
       const baseTier = session?.lastTier ?? profile.defaultTier;
       chosenTier = bumpTierUp(baseTier, profile.maxTier, "complex");
       escalated = true;
@@ -654,11 +679,19 @@ export class DecisionEngine {
         source = "self_answer";
         reason = `${classifierModel ?? "gemini-decision-1"}: self (risk=${riskScore.toFixed(2)}, ansConf=${Math.round((signals.selfAnswerConfidence ?? 0) * 100)}%)`;
       } else {
-        chosenTier = mapRiskScoreToTier(riskScore, profile);
+        chosenTier = mapRiskScoreToTier(
+          riskScore,
+          cal.highRiskThreshold,
+          cal.frontierRiskThreshold,
+        );
         directAnswer = undefined;
       }
     } else if (chosenTier === "self" && directAnswer && canSelfAnswer) {
       source = "self_answer";
+    }
+
+    if (!escalated) {
+      recordPrevLightSession(false);
     }
 
     // Inline self-answer short-circuit (0 upstream hops)
@@ -775,6 +808,7 @@ export class DecisionEngine {
         cacheSticky,
         escalated,
         riskScore,
+        effectiveRiskThreshold: cal.highRiskThreshold,
         selfHandled: false,
         failovers: 0,
         selectedProvider: primary.provider,
@@ -860,6 +894,7 @@ export class DecisionEngine {
     features: RequestFeatures,
     profile: ProfileConfig,
     prevSession?: SessionState,
+    lightOutcomeRecorded = false,
   ): void {
     const prevPeak = prevSession?.peakTaskTier ?? decision.tier;
     const peakTaskTier = maxTierByRank(prevPeak, decision.tier);
@@ -898,6 +933,9 @@ export class DecisionEngine {
       consecutiveCleanToolSteps,
       lastUpdatedAt: Date.now(),
       estimatedCachedTokens: features.estimatedTotalTokens,
+      lastRiskScore: decision.riskScore,
+      lastProfile: decision.profile,
+      lastLightOutcomeRecorded: lightOutcomeRecorded,
     });
   }
 
@@ -907,7 +945,7 @@ export class DecisionEngine {
 
     if (decision.selfHandled && decision.selfAnswer !== undefined) {
       const outTokens = Math.max(1, Math.ceil(decision.selfAnswer.length / 4));
-      this.updateSessionState(decision, features, profile, session);
+      this.updateSessionState(decision, features, profile, session, true);
 
       if (req.stream) {
         return {
@@ -951,6 +989,7 @@ export class DecisionEngine {
       failovers: firstPass.failovers,
     };
     let finalResult = firstPass.result;
+    let lightOutcomeRecorded = false;
 
     // Non-streaming Cascade Verification Retry when a light-tier model outputs malformed/truncated/empty response
     if (
@@ -980,6 +1019,15 @@ export class DecisionEngine {
       }
 
       if (cascadeReason) {
+        this.calibrator.recordLightOutcome({
+          profileName: decision.profile,
+          profile,
+          riskScore: decision.riskScore,
+          failed: true,
+          weight: 1.0,
+        });
+        lightOutcomeRecorded = true;
+
         const upgradeTier = bumpTierUp(decision.tier, profile.maxTier, "complex");
         const upgradeCandidates = this.getTierCandidates(
           upgradeTier,
@@ -1014,10 +1062,24 @@ export class DecisionEngine {
             // Keep firstPass response if upgrade upstream fails
           }
         }
+      } else if (decision.riskScore !== undefined) {
+        this.calibrator.recordLightOutcome({
+          profileName: decision.profile,
+          profile,
+          riskScore: decision.riskScore,
+          failed: false,
+          weight: 0.5,
+        });
       }
     }
 
-    this.updateSessionState(finalDecision, features, profile, session);
+    this.updateSessionState(
+      finalDecision,
+      features,
+      profile,
+      session,
+      lightOutcomeRecorded,
+    );
     return { decision: finalDecision, result: finalResult };
   }
 }

@@ -60,6 +60,9 @@ function buildRouterHeaders(decision: RoutingDecision): Record<string, string> {
     ...(decision.riskScore !== undefined
       ? { "X-Router-Risk-Score": String(decision.riskScore) }
       : {}),
+    ...(decision.effectiveRiskThreshold !== undefined
+      ? { "X-Router-Risk-Threshold": String(decision.effectiveRiskThreshold) }
+      : {}),
     "X-Router-Failovers": String(decision.failovers),
   };
 }
@@ -319,6 +322,7 @@ export function createApp(deps: AppDependencies): Hono {
       return c.json({
         geminiQuota: engine.classifier.getQuotaStatus(config.decisionModel),
         circuitBreakers: engine.breaker.getSnapshot(),
+        calibration: engine.calibrator.getSnapshot(),
       });
     });
   }

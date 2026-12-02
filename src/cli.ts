@@ -69,7 +69,8 @@ async function main() {
     const store = new DecisionStore(dbPath);
     try {
       const stats = store.getStats(Number.isFinite(hours) ? hours : 24);
-      console.log(JSON.stringify(stats, null, 2));
+      const calibration = store.loadCalibrationStates();
+      console.log(JSON.stringify({ ...stats, calibration }, null, 2));
     } finally {
       store.close();
     }

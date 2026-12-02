@@ -14,6 +14,9 @@ export interface SessionState {
   consecutiveCleanToolSteps: number;
   lastUpdatedAt: number;
   estimatedCachedTokens: number;
+  lastRiskScore?: number;
+  lastProfile?: string;
+  lastLightOutcomeRecorded?: boolean;
 }
 
 const TIER_RANK: Record<BaseTier, number> = {

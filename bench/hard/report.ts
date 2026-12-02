@@ -1,6 +1,8 @@
 import { getModelPricing } from "../../src/config/loader.js";
 import type { ProfileConfig, RouterConfig } from "../../src/config/schema.js";
+import { AutoCalibrator } from "../../src/router/auto-calibrator.js";
 import type { ClassifierDecision } from "../../src/router/gemini-classifier.js";
+import type { CandidateRef } from "../../src/types/ir.js";
 import {
   HARD_BENCHMARK_FAMILIES,
   type CascadeCheckRecord,
@@ -87,6 +89,23 @@ function percentile(values: number[], p: number): number {
     Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
   );
   return Number(sorted[idx].toFixed(1));
+}
+
+function parseLabelToCandidate(label: string): CandidateRef {
+  const [modelPart, thinkingPart] = label.split("@");
+  const validLevel =
+    thinkingPart === "MINIMAL" ||
+    thinkingPart === "LOW" ||
+    thinkingPart === "MEDIUM" ||
+    thinkingPart === "HIGH" ||
+    thinkingPart === "XHIGH"
+      ? thinkingPart
+      : undefined;
+  return {
+    provider: "gemini",
+    model: modelPart || label,
+    ...(validLevel ? { thinkingLevel: validLevel } : {}),
+  };
 }
 
 function costForResponse(
@@ -285,11 +304,23 @@ export function buildHardBenchmarkReportData(params: {
     };
   };
 
-  const evaluateProfileArm = (profileName: string, label: string): ArmMetricsRow => {
+  const evaluateProfileArm = (
+    profileName: string,
+    label: string,
+    useAutoCalibrator = false,
+  ): ArmMetricsRow => {
     const profile =
       config.profiles[profileName] ??
       config.profiles.auto ??
       Object.values(config.profiles)[0];
+
+    const calibrator = useAutoCalibrator ? new AutoCalibrator(config) : undefined;
+    const calPair = useAutoCalibrator
+      ? {
+          lightCand: parseLabelToCandidate(lightModel),
+          smartCand: parseLabelToCandidate(highModel),
+        }
+      : undefined;
 
     let passed = 0;
     let regret = 0;
@@ -306,7 +337,17 @@ export function buildHardBenchmarkReportData(params: {
       const probe = decisions.get(t.id)!;
       const light = lightResponses.get(t.id)!;
       const high = highResponses.get(t.id)!;
-      const route = routeWithCachedSignals(t, probe, profile);
+      const effectiveProfile = calibrator
+        ? (() => {
+            const cal = calibrator.getEffectiveThresholds(profileName, profile, calPair);
+            return {
+              ...profile,
+              highRiskThreshold: cal.highRiskThreshold,
+              frontierRiskThreshold: cal.frontierRiskThreshold,
+            };
+          })()
+        : profile;
+      const route = routeWithCachedSignals(t, probe, effectiveProfile);
 
       let taskPassed = false;
       let taskLat = probe.latencyMs;
@@ -347,6 +388,14 @@ export function buildHardBenchmarkReportData(params: {
           taskCost += costForResponse(config, lightModel, light);
           lats.push(taskLat);
         }
+
+        calibrator?.recordLightOutcome({
+          profileName,
+          profile,
+          riskScore: route.riskScore,
+          failed: !light.passed && high.passed,
+          overridePair: calPair,
+        });
       }
 
       if (taskPassed) passed++;
@@ -388,6 +437,7 @@ export function buildHardBenchmarkReportData(params: {
     evaluateProfileArm("auto:quality", "DecisionRouter v2 (auto:quality)"),
     evaluateProfileArm("auto:balanced", "DecisionRouter v2 (auto:balanced)"),
     evaluateProfileArm("auto:eco", "DecisionRouter v2 (auto:eco)"),
+    evaluateProfileArm("auto:quality", "DecisionRouter v2 (auto:calibrated)", true),
   ];
 
   const qProfile = config.profiles["auto:quality"] ?? config.profiles.auto;

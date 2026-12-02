@@ -268,6 +268,7 @@ profiles:
     cascadeVerifyEnabled: true
     escalationLockTurns: 2
     contextInertiaEnabled: true
+    autoCalibrate: true
     baselineModel: "anthropic/claude-opus-4-6"
 
   "auto:quality":
@@ -285,6 +286,7 @@ profiles:
     cascadeVerifyEnabled: true
     escalationLockTurns: 2
     contextInertiaEnabled: true
+    autoCalibrate: true
     baselineModel: "anthropic/claude-opus-4-6"
 
   "auto:balanced":
@@ -302,6 +304,7 @@ profiles:
     cascadeVerifyEnabled: true
     escalationLockTurns: 2
     contextInertiaEnabled: true
+    autoCalibrate: true
     baselineModel: "anthropic/claude-opus-4-6"
 
   "auto:eco":
