@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "../../src/config/loader.js";
@@ -462,7 +463,10 @@ function flushReportFiles(
 }
 
 function sendWorkerPing(reportData: HardBenchmarkReportData, status: "done" | "blocked", detail: string): void {
-  const script = "/home/agent/.agents/skills/worker-ping/scripts/worker_ping.py";
+  const baseHome = os.homedir().replace(/[/\\]\.gemini[/\\]profiles[/\\][^/\\]+[/\\]?$/, "");
+  const script =
+    process.env.WORKER_PING_SCRIPT ||
+    path.join(baseHome, ".agents", "skills", "worker-ping", "scripts", "worker_ping.py");
   if (!fs.existsSync(script)) return;
   const qArm = reportData.arms.find((a) => a.label.includes("auto:quality"));
   const hArm = reportData.arms.find((a) => a.label.startsWith("Smart-Only"));

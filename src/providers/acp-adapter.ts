@@ -21,7 +21,21 @@ import {
 } from "./base.js";
 
 const DEFAULT_ACP_SANDBOX_DIR = "/tmp/dr-acp-sandbox";
-const DEFAULT_ACP_BIN_DIR = "/home/agent/.local/bin";
+const SECRET_ENV_KEY_RE =
+  /^(?:GEMINI_API_KEY(?:_\d+)?|ANTHROPIC_API_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|ROUTER_AUTH_TOKEN|GH_TOKEN|GITHUB_TOKEN)$/i;
+
+function sanitizeAcpEnv(homeOverride?: string): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !SECRET_ENV_KEY_RE.test(k)) {
+      clean[k] = v;
+    }
+  }
+  if (homeOverride) {
+    clean.HOME = homeOverride;
+  }
+  return clean;
+}
 
 export interface ParsedAcpToolCall {
   name: string;
@@ -118,6 +132,10 @@ function getDefaultBaseHome(): string {
   return normalizeBaseHome(raw || os.homedir());
 }
 
+function getDefaultAcpBinDir(): string {
+  return path.join(getDefaultBaseHome(), ".local", "bin");
+}
+
 /**
  * Resolves a profile name (e.g. `agy`, `agy2`) to an executable command and isolated `HOME`.
  * Uses `<binDir>/<profile>.bin` + `HOME=<baseHome>/.gemini/profiles/<profile>` when available
@@ -125,14 +143,23 @@ function getDefaultBaseHome(): string {
  */
 export function resolveAcpBinary(
   profile: string,
-  binDir = DEFAULT_ACP_BIN_DIR,
+  binDir = getDefaultAcpBinDir(),
   homeDir = getDefaultBaseHome(),
 ): { command: string; env: NodeJS.ProcessEnv; profileName: string } {
   if (profile.includes("/")) {
     return {
       command: profile,
-      env: { ...process.env },
+      env: sanitizeAcpEnv(),
       profileName: path.basename(profile),
+    };
+  }
+
+  if (!profile || profile.includes("..") || path.basename(profile) !== profile) {
+    const safeName = path.basename(profile || "agy");
+    return {
+      command: safeName,
+      env: sanitizeAcpEnv(),
+      profileName: safeName,
     };
   }
 
@@ -142,7 +169,7 @@ export function resolveAcpBinary(
   if (fs.existsSync(profileBin) && fs.existsSync(profileHome)) {
     return {
       command: profileBin,
-      env: { ...process.env, HOME: profileHome },
+      env: sanitizeAcpEnv(profileHome),
       profileName: profile,
     };
   }
@@ -151,14 +178,14 @@ export function resolveAcpBinary(
   if (fs.existsSync(directBin)) {
     return {
       command: directBin,
-      env: { ...process.env, HOME: baseHome },
+      env: sanitizeAcpEnv(baseHome),
       profileName: profile,
     };
   }
 
   return {
     command: profile,
-    env: { ...process.env },
+    env: sanitizeAcpEnv(),
     profileName: profile,
   };
 }

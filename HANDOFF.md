@@ -3,7 +3,7 @@
 ## Last updated
 - Date: 2026-12-03
 - Agent/model: Antigravity (Gemini 4 Neon High)
-- Branch @ commit: `main` (added production technical whitepaper `WHITEPAPER.md` and linked it from `README.md`)
+- Branch @ commit: `main` (applied security-audit hardening: BigCodeBench env allowlist, ACP secret env scrubbing, timing-safe auth token comparison, portable path resolution; pushing `main` to `origin/main`)
 
 ## Current state
 - **DecisionRouter v2 + Hybrid 3-Tier, Specialist & Warm ACP Routing** implemented in TypeScript (Node 22 + Hono + `node:sqlite`) and documented in [WHITEPAPER.md](WHITEPAPER.md), [README.md](README.md), [DESIGN.md](DESIGN.md), [CHANGELOG.md](CHANGELOG.md), and [LADDER_BENCHMARK_REPORT.md](LADDER_BENCHMARK_REPORT.md):
@@ -14,7 +14,7 @@
   - **Updated 3-Rung Ladder Benchmark (`LADDER_BENCHMARK_REPORT.md`, 80/80)**: With tuned frontier prior, `3-Rung AutoCalibrator` improved to **56/80 (70.0%, 96.6% retained, 2.22x faster, 55.9% saved)** on `3.5-flash-lite`→`hydrogen@MEDIUM`→`neon@HIGH` (`livebench-math` `25% -> 37.5%`) and **57/80 (71.3%, 98.3% retained, 2.88x faster, 63.2% saved)** on the ACP ladder.
 - **Verified checks passing (post-final code edit):**
   - `pnpm typecheck` and `pnpm build`: exit code 0.
-  - `pnpm test` (`vitest run`): **10 test files passed, 47 tests passed** (including new tests in `tests/router.test.ts`, `tests/acp-adapter.test.ts`, `tests/auto-calibrator.test.ts`, and `tests/setup-tui.test.ts`).
+  - `pnpm test` (`vitest run`): **10 test files passed, 49 tests passed** (including ACP env-scrubbing and timing-safe auth regression tests in `tests/acp-adapter.test.ts` and `tests/integration.test.ts`).
 - Local gitignored `config.yaml` is now configured for the **3-tier hybrid + coding specialist ladder**: `gemini/gemini-3.5-flash-lite` -> `acp/gemini-4-hydrogen@LOW` -> `acp/gemini-4-neon@HIGH`, with `acp/claude-opus-5-5@HIGH` as `specialists.coding` across `agy..agy5`.
 
 ## In progress
@@ -22,7 +22,6 @@
 
 ## Next steps
 - Optional: fix strict `livebench-math` formatting comparisons (`4i\sqrt{5}` vs `4 i \sqrt{5}`, 5x repeated choice letters) in `bench/hard/graders.ts` and regrade offline via `--regrade`.
-- Push local `main` commits when ready.
 
 ## Waiting on the user
 - None.
@@ -38,5 +37,5 @@
 - `estimateModelStrength` uses `\b` word boundaries (`(?<!o4-)\bmini\b`) so `gemini-*` names without `outputPer1M` are never misclassified as `mini`.
 - `bench/hard/run.ts` falls back to `tiers.standard[0].thinkingLevel` when `--light-thinking` is omitted.
 - ACP `session/prompt` returns `usage.outputTokens` inclusive of `thoughtTokens`; [acp-adapter.ts](src/providers/acp-adapter.ts) subtracts `thoughtTokens` before returning `outputTokens`.
-- Wrapper scripts like `/home/agent/.local/bin/agy2` force `--dangerously-skip-permissions`; `resolveAcpBinary` executes `<profile>.bin` directly with `HOME=~/.gemini/profiles/<profile>` (`agy` uses `/home/agent/.local/bin/agy` directly).
+- Wrapper scripts like `~/.local/bin/agy2` force `--dangerously-skip-permissions`; `resolveAcpBinary` executes `<profile>.bin` directly with `HOME=~/.gemini/profiles/<profile>` (`agy` uses `~/.local/bin/agy` directly).
 - Uses Node 22 built-in `node:sqlite` (`DatabaseSync`), which emits a harmless experimental warning on startup.

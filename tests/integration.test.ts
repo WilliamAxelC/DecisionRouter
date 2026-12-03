@@ -430,4 +430,48 @@ describe("DecisionRouter end-to-end proxy integration", () => {
     const html = await dashRes.text();
     expect(html).toContain("DecisionRouter");
   });
+
+  it("enforces server.authToken on protected endpoints while keeping /health exempt", async () => {
+    const config = RouterConfigSchema.parse({
+      server: { authToken: "super-secret-router-token-123" },
+      providers: {},
+      tiers: {},
+    });
+    const store = new DecisionStore(":memory:");
+    storesToClose.push(store);
+    const engine = new DecisionEngine(config, store);
+    const app = createApp({ config, engine, store });
+
+    // /health stays unauthenticated
+    const healthRes = await app.request("/health");
+    expect(healthRes.status).toBe(200);
+
+    // Missing, wrong, or prefix tokens fail with 401
+    expect((await app.request("/v1/models")).status).toBe(401);
+    expect(
+      (
+        await app.request("/_router/api/status", {
+          headers: { authorization: "Bearer super-secret-router-token" },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request("/v1/models", {
+          headers: { "x-api-key": "wrong-token" },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Exact Bearer or x-api-key succeeds
+    const bearerRes = await app.request("/v1/models", {
+      headers: { authorization: "Bearer super-secret-router-token-123" },
+    });
+    expect(bearerRes.status).toBe(200);
+
+    const apiKeyRes = await app.request("/_router/api/status", {
+      headers: { "x-api-key": "super-secret-router-token-123" },
+    });
+    expect(apiKeyRes.status).toBe(200);
+  });
 });

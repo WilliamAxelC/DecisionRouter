@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Hono, type Context } from "hono";
 import { estimateCostUsd, parseModelRef } from "./config/loader.js";
 import type { RouterConfig } from "./config/schema.js";
@@ -159,6 +160,13 @@ async function* tapStreamUsage(
   }
 }
 
+function timingSafeTokenEqual(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = crypto.createHash("sha256").update(provided).digest();
+  const b = crypto.createHash("sha256").update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 export function createApp(deps: AppDependencies): Hono {
   const { config, engine, store } = deps;
   const app = new Hono();
@@ -173,7 +181,10 @@ export function createApp(deps: AppDependencies): Hono {
     const bearer = authHeader.toLowerCase().startsWith("bearer ")
       ? authHeader.slice(7).trim()
       : "";
-    if (bearer === config.server.authToken || apiKeyHeader === config.server.authToken) {
+    if (
+      timingSafeTokenEqual(bearer, config.server.authToken) ||
+      timingSafeTokenEqual(apiKeyHeader, config.server.authToken)
+    ) {
       return next();
     }
     return c.json({ error: { message: "Unauthorized", type: "auth_error" } }, 401);

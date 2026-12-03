@@ -63,10 +63,13 @@ export function gradeBigCodeBenchHard(
       timeout: 15_000,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
-        ...process.env,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: tmpDir,
+        TMPDIR: tmpDir,
         MPLBACKEND: "Agg",
         PYTHONDONTWRITEBYTECODE: "1",
         PYTHONIOENCODING: "utf-8",
+        LANG: "C.UTF-8",
       },
     });
     return { passed: true, detail: `pytest/unittest passed (${grader.entryPoint})` };

@@ -534,4 +534,42 @@ describe("Antigravity ACP adapter and helpers", () => {
     expect(quotaStat?.consecutiveErrors).toBe(1);
     expect(warmStat?.warmPid).toBeTypeOf("number");
   });
+
+  it("scrubs secret API and auth env vars from resolved ACP child environments", () => {
+    const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dr-acp-scrub-"));
+    tempDirs.push(fakeRoot);
+    const binDir = path.join(fakeRoot, "bin");
+    const agy2Home = path.join(fakeRoot, ".gemini", "profiles", "agy2");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(agy2Home, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "agy2.bin"), "");
+
+    const secretKeys = [
+      "GEMINI_API_KEY",
+      "GEMINI_API_KEY_2",
+      "ANTHROPIC_API_KEY",
+      "OPENAI_API_KEY",
+      "ROUTER_AUTH_TOKEN",
+      "GH_TOKEN",
+    ] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const k of secretKeys) {
+      saved.set(k, process.env[k]);
+      process.env[k] = `dummy-secret-${k}`;
+    }
+
+    try {
+      const resolved = resolveAcpBinary("agy2", binDir, fakeRoot);
+      expect(resolved.env.HOME).toBe(agy2Home);
+      expect(resolved.env.PATH).toBe(process.env.PATH);
+      for (const k of secretKeys) {
+        expect(resolved.env[k]).toBeUndefined();
+      }
+    } finally {
+      for (const [k, v] of saved.entries()) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });
