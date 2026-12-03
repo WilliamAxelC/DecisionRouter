@@ -12,7 +12,9 @@ import {
   formatOpenAIStream,
   parseOpenAIRequest,
 } from "./protocols/openai.js";
+import { AcpAdapter } from "./providers/acp-adapter.js";
 import { UpstreamError } from "./providers/base.js";
+import { getUpstreamAdapter } from "./providers/registry.js";
 import { DecisionEngine } from "./router/engine.js";
 import type { DecisionStore } from "./storage/db.js";
 import type {
@@ -322,10 +324,13 @@ export function createApp(deps: AppDependencies): Hono {
     });
 
     app.get("/_router/api/status", (c) => {
+      const acpAdapter = getUpstreamAdapter("acp");
       return c.json({
         geminiQuota: engine.classifier.getQuotaStatus(config.decisionModel),
         circuitBreakers: engine.breaker.getSnapshot(),
         calibration: engine.calibrator.getSnapshot(),
+        acpProfiles:
+          acpAdapter instanceof AcpAdapter ? acpAdapter.getProfileStatus() : [],
       });
     });
   }

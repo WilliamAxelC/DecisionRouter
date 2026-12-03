@@ -10,6 +10,8 @@ export interface DecisionSignals {
   riskScore: number;
   userIsCorrecting?: number;
   selfAnswerConfidence?: number;
+  domain?: SpecialistKind;
+  domainConfidence?: number;
 }
 
 export interface ClassifierDecision {
@@ -274,6 +276,15 @@ export class GeminiDecisionClassifier {
         instructions: "Rate the task reasoning difficulty from level 0 (trivial) to level 4 (frontier).",
         criteria: DIFFICULTY_LEVELS,
       },
+      domain: {
+        type: "choice",
+        instructions: "Classify the primary domain of this request.",
+        criteria: {
+          coding: "Writing, debugging, refactoring, testing, or reviewing source code, scripts, SQL, or shell commands.",
+          math_reasoning: "Multi-step mathematical proofs, competition math, formal logic, or algorithmic puzzles.",
+          general: "General Q&A, writing, summarization, tool lookup, or everyday chat.",
+        },
+      },
     };
 
     if (features.messageCount >= 3 && !features.isToolLoopContinuation) {
@@ -331,6 +342,7 @@ export class GeminiDecisionClassifier {
         error_risk?: { noul?: number; confidence?: number };
         needs_reasoning?: { noul?: number; confidence?: number };
         difficulty?: { score?: number; confidence?: number };
+        domain?: { choice?: string; confidence?: number };
         user_is_correcting?: { noul?: number; confidence?: number };
         self_answer?: { choice?: string; confidence?: number };
         route?: { choice?: string; confidence?: number };
@@ -399,6 +411,19 @@ export class GeminiDecisionClassifier {
           : selfAns.choice
         : undefined;
 
+    const domainAns = answers.domain;
+    const domainConf =
+      domainAns?.confidence !== undefined ? Number(domainAns.confidence) : undefined;
+    let domain: SpecialistKind | undefined;
+    if (domainAns?.choice === "coding" && (domainConf ?? 0) >= 0.65) {
+      domain = "coding";
+    } else if (
+      domainAns?.choice === "math_reasoning" &&
+      (domainConf ?? 0) >= 0.65
+    ) {
+      domain = "reasoning";
+    }
+
     const preliminaryTier: RoutingTier =
       riskScore >= 0.78
         ? "frontier"
@@ -410,8 +435,9 @@ export class GeminiDecisionClassifier {
 
     return {
       tier: preliminaryTier,
+      ...(domain ? { specialist: domain } : {}),
       confidence: Math.min(1, Math.max(0, 1 - Math.abs(riskScore - 0.5))),
-      reason: `risk=${riskScore.toFixed(2)} (err=${errorRisk.toFixed(2)}, reas=${needsReasoning.toFixed(2)}, diff=${difficultyScore.toFixed(1)})`,
+      reason: `risk=${riskScore.toFixed(2)} (err=${errorRisk.toFixed(2)}, reas=${needsReasoning.toFixed(2)}, diff=${difficultyScore.toFixed(1)}${domain ? `, dom=${domain}` : ""})`,
       classifierModel: modelEntry.id,
       riskScore,
       signals: {
@@ -421,6 +447,8 @@ export class GeminiDecisionClassifier {
         riskScore,
         ...(userIsCorrecting !== undefined ? { userIsCorrecting } : {}),
         ...(selfConf !== undefined ? { selfAnswerConfidence: selfConf } : {}),
+        ...(domain ? { domain } : {}),
+        ...(domainConf !== undefined ? { domainConfidence: domainConf } : {}),
       },
       ...(directAnswer !== undefined ? { directAnswer } : {}),
     };

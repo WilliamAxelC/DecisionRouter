@@ -370,6 +370,7 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     const init = engine.calibrator.getEffectiveThresholds("auto", config3.profiles.auto);
     expect(init.standardState).toBeUndefined();
     expect(init.frontierState).toBeDefined();
+    expect(init.frontierRiskThreshold).toBe(config3.profiles.auto.frontierRiskThreshold);
     expect(init.frontierRiskThreshold).toBeGreaterThanOrEqual(init.highRiskThreshold + 0.08);
     const initHigh = init.highRiskThreshold;
     const initFrontier = init.frontierRiskThreshold;

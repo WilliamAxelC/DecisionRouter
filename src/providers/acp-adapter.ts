@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -51,6 +51,22 @@ export interface AcpRunResult {
   promptTokens: number;
   outputTokens: number;
   thinkingTokens: number;
+}
+
+export interface AcpProfileStatus {
+  provider: string;
+  profile: string;
+  busy: boolean;
+  warmPid: number | null;
+  cooldownUntilMs: number | null;
+  consecutiveErrors: number;
+  quarantined: boolean;
+  lastError?: string;
+}
+
+export interface AcpAdapterOptions {
+  idleTimeoutMs?: number;
+  maxBusyWaitMs?: number;
 }
 
 export class AcpError extends Error {
@@ -705,20 +721,680 @@ function buildCanonicalResponseFromAcp(
   };
 }
 
+interface ActiveWorkerSession {
+  modelId: string;
+  prompt: string;
+  cwd: string;
+  dangerouslySkipPermissions: boolean;
+  sessionNewId: number;
+  setModelId: number;
+  promptId: number;
+  closeId?: number;
+  sessionId: string;
+  text: string;
+  thinkingText: string;
+  t0: number;
+  promptDoneResult?: AcpRunResult;
+  onTextDelta?: (text: string) => void;
+  onThoughtDelta?: (thinking: string) => void;
+  timeoutTimer: ReturnType<typeof setTimeout>;
+  closeTimer?: ReturnType<typeof setTimeout>;
+  resolve: (res: AcpRunResult) => void;
+  reject: (err: Error) => void;
+  settled: boolean;
+}
+
+interface WorkerSpawnConfig {
+  profile: string;
+  cwd: string;
+  binDir?: string;
+  dangerouslySkipPermissions?: boolean;
+  idleTimeoutMs: number;
+  commandOverride?: string;
+  argsOverride?: string[];
+  envOverride?: NodeJS.ProcessEnv;
+}
+
+class WarmAcpWorker {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private rl: readline.Interface | null = null;
+  private stderrTail = "";
+  private nextId = 1;
+  private initialized = false;
+  private dead = false;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private initWaiter:
+    | { id: number; resolve: () => void; reject: (err: Error) => void }
+    | null = null;
+  private activeSession: ActiveWorkerSession | null = null;
+
+  constructor(private readonly cfg: WorkerSpawnConfig) {}
+
+  get pid(): number | null {
+    return this.child && !this.dead && this.child.exitCode === null
+      ? (this.child.pid ?? null)
+      : null;
+  }
+
+  matchesConfig(cfg: Pick<WorkerSpawnConfig, "cwd" | "binDir" | "dangerouslySkipPermissions">): boolean {
+    return (
+      this.cfg.cwd === cfg.cwd &&
+      this.cfg.binDir === cfg.binDir &&
+      Boolean(this.cfg.dangerouslySkipPermissions) === Boolean(cfg.dangerouslySkipPermissions)
+    );
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private armIdleTimer(): void {
+    this.clearIdleTimer();
+    if (this.cfg.idleTimeoutMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.shutdown();
+    }, this.cfg.idleTimeoutMs);
+    this.idleTimer.unref();
+  }
+
+  private send(msg: Record<string, unknown>): void {
+    const stdin = this.child?.stdin;
+    if (stdin && !stdin.destroyed && stdin.writable) {
+      stdin.write(JSON.stringify(msg) + "\n");
+    }
+  }
+
+  private settleSessionSuccess(sess: ActiveWorkerSession, result: AcpRunResult): void {
+    if (sess.settled) return;
+    sess.settled = true;
+    clearTimeout(sess.timeoutTimer);
+    if (sess.closeTimer) clearTimeout(sess.closeTimer);
+    if (this.activeSession === sess) this.activeSession = null;
+    if (!this.dead) this.armIdleTimer();
+    sess.resolve(result);
+  }
+
+  private settleSessionFailure(
+    sess: ActiveWorkerSession,
+    status: number,
+    message: string,
+    retryAfterMs?: number,
+    killProcess = true,
+  ): void {
+    if (sess.settled) return;
+    sess.settled = true;
+    clearTimeout(sess.timeoutTimer);
+    if (sess.closeTimer) clearTimeout(sess.closeTimer);
+    if (this.activeSession === sess) this.activeSession = null;
+    if (killProcess) {
+      this.shutdown();
+    } else if (!this.dead) {
+      this.armIdleTimer();
+    }
+    sess.reject(new AcpError(status, message, retryAfterMs));
+  }
+
+  private async ensureReady(timeoutMs: number): Promise<void> {
+    this.clearIdleTimer();
+    if (this.child && !this.dead && this.child.exitCode === null && this.initialized) {
+      return;
+    }
+
+    this.shutdown();
+    this.dead = false;
+    this.initialized = false;
+    this.nextId = 1;
+    this.stderrTail = "";
+
+    fs.mkdirSync(this.cfg.cwd, { recursive: true });
+    const resolved = resolveAcpBinary(this.cfg.profile, this.cfg.binDir);
+    const command = this.cfg.commandOverride ?? resolved.command;
+    const args = this.cfg.argsOverride ?? [
+      "acp",
+      "--include-default-customizations=false",
+      "--disable-telemetry",
+      ...(this.cfg.dangerouslySkipPermissions ? ["--dangerously-skip-permissions"] : []),
+    ];
+    const env = this.cfg.envOverride ?? resolved.env;
+
+    const child = spawn(command, args, {
+      cwd: this.cfg.cwd,
+      env,
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.child = child;
+    const rl = readline.createInterface({ input: child.stdout });
+    this.rl = rl;
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-800);
+    });
+
+    child.on("error", (err) => {
+      this.dead = true;
+      const msg = `Failed to spawn ACP process (${command}): ${err.message}`;
+      if (this.initWaiter) {
+        const w = this.initWaiter;
+        this.initWaiter = null;
+        w.reject(new AcpError(500, msg));
+      }
+      if (this.activeSession) {
+        this.settleSessionFailure(this.activeSession, 500, msg);
+      }
+    });
+
+    child.on("exit", (code, signal) => {
+      this.dead = true;
+      this.initialized = false;
+      const detail =
+        this.stderrTail.trim() || `exit code=${code ?? "null"} signal=${signal ?? "none"}`;
+      if (this.initWaiter) {
+        const w = this.initWaiter;
+        this.initWaiter = null;
+        w.reject(
+          new AcpError(classifyAcpErrorStatus(detail), `ACP process exited unexpectedly: ${detail}`),
+        );
+      }
+      const sess = this.activeSession;
+      if (sess && !sess.settled) {
+        if (sess.promptDoneResult) {
+          this.settleSessionSuccess(sess, sess.promptDoneResult);
+        } else {
+          this.settleSessionFailure(
+            sess,
+            classifyAcpErrorStatus(detail),
+            `ACP process exited unexpectedly: ${detail}`,
+          );
+        }
+      }
+    });
+
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const sess = this.activeSession;
+      if (msg.method === "session/update") {
+        if (!sess || sess.settled) return;
+        const params = msg.params as { update?: Record<string, unknown> } | undefined;
+        const update = params?.update;
+        if (!update) return;
+        const kind = update.sessionUpdate;
+        const content = update.content as { text?: unknown } | undefined;
+        const delta = typeof content?.text === "string" ? content.text : "";
+        if (!delta) return;
+        if (kind === "agent_message_chunk") {
+          sess.text += delta;
+          sess.onTextDelta?.(delta);
+        } else if (kind === "agent_thought_chunk") {
+          sess.thinkingText += delta;
+          sess.onThoughtDelta?.(delta);
+        }
+        return;
+      }
+
+      if (msg.method === "session/request_permission" && msg.id !== undefined) {
+        const allowId = sess?.dangerouslySkipPermissions
+          ? pickAllowOptionId(msg.params)
+          : undefined;
+        this.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            outcome: allowId
+              ? { outcome: "selected", optionId: allowId }
+              : { outcome: "cancelled" },
+          },
+        });
+        return;
+      }
+
+      if (msg.error && typeof msg.error === "object") {
+        const errObj = msg.error as { message?: unknown; code?: unknown };
+        const msgText = String(
+          errObj.message ?? this.stderrTail.trim() ?? `ACP JSON-RPC error ${errObj.code ?? ""}`,
+        );
+        const status = classifyAcpErrorStatus(msgText);
+        if (this.initWaiter && msg.id === this.initWaiter.id) {
+          const w = this.initWaiter;
+          this.initWaiter = null;
+          this.shutdown();
+          w.reject(new AcpError(status, msgText));
+          return;
+        }
+        if (sess && !sess.settled) {
+          this.settleSessionFailure(sess, status, msgText, undefined, true);
+        }
+        return;
+      }
+
+      if (this.initWaiter && msg.id === this.initWaiter.id) {
+        this.initialized = true;
+        const w = this.initWaiter;
+        this.initWaiter = null;
+        w.resolve();
+        return;
+      }
+
+      if (!sess || sess.settled) return;
+
+      if (msg.id === sess.sessionNewId) {
+        const res = (msg.result ?? {}) as { sessionId?: unknown };
+        const sessionId = typeof res.sessionId === "string" ? res.sessionId : "";
+        if (!sessionId) {
+          this.settleSessionFailure(sess, 500, "ACP session/new returned missing sessionId");
+          return;
+        }
+        sess.sessionId = sessionId;
+        this.send({
+          jsonrpc: "2.0",
+          id: sess.setModelId,
+          method: "session/set_model",
+          params: { sessionId, modelId: sess.modelId },
+        });
+      } else if (msg.id === sess.setModelId) {
+        this.send({
+          jsonrpc: "2.0",
+          id: sess.promptId,
+          method: "session/prompt",
+          params: {
+            sessionId: sess.sessionId,
+            prompt: [{ type: "text", text: sess.prompt }],
+          },
+        });
+      } else if (msg.id === sess.promptId) {
+        const res = (msg.result ?? {}) as {
+          stopReason?: unknown;
+          usage?: Record<string, unknown>;
+        };
+        const u = res.usage ?? {};
+        const promptTokens = Number(u.inputTokens ?? 0);
+        const thinkingTokens = Number(u.thoughtTokens ?? 0);
+        const totalOut = Number(u.outputTokens ?? 0);
+        // ACP usage.outputTokens includes thoughtTokens; subtract to avoid double counting.
+        const outputTokens = Math.max(0, totalOut - thinkingTokens);
+        const bannerErr = detectAcpBannerError(sess.text, outputTokens, thinkingTokens);
+        const closeId = this.nextId++;
+        sess.closeId = closeId;
+        this.send({
+          jsonrpc: "2.0",
+          id: closeId,
+          method: "session/close",
+          params: { sessionId: sess.sessionId },
+        });
+
+        if (bannerErr) {
+          this.settleSessionFailure(
+            sess,
+            bannerErr.status,
+            bannerErr.message,
+            bannerErr.retryAfterMs,
+            bannerErr.status === 401 || bannerErr.status === 403,
+          );
+          return;
+        }
+
+        sess.promptDoneResult = {
+          text: sess.text.trim(),
+          thinkingText: sess.thinkingText.trim(),
+          stopReason: String(res.stopReason ?? "end_turn"),
+          latencyMs: Number((performance.now() - sess.t0).toFixed(2)),
+          promptTokens,
+          outputTokens,
+          thinkingTokens,
+        };
+        sess.closeTimer = setTimeout(() => {
+          if (sess.promptDoneResult) {
+            this.settleSessionSuccess(sess, sess.promptDoneResult);
+          }
+        }, 500);
+        sess.closeTimer.unref();
+      } else if (sess.closeId !== undefined && msg.id === sess.closeId && sess.promptDoneResult) {
+        this.settleSessionSuccess(sess, sess.promptDoneResult);
+      }
+    });
+
+    const initId = this.nextId++;
+    await new Promise<void>((resolve, reject) => {
+      const initTimer = setTimeout(() => {
+        if (this.initWaiter) {
+          this.initWaiter = null;
+          this.shutdown();
+          reject(new AcpError(504, `ACP initialize timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      this.initWaiter = {
+        id: initId,
+        resolve: () => {
+          clearTimeout(initTimer);
+          resolve();
+        },
+        reject: (err) => {
+          clearTimeout(initTimer);
+          reject(err);
+        },
+      };
+      this.send({
+        jsonrpc: "2.0",
+        id: initId,
+        method: "initialize",
+        params: {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "decision-router", version: "1" },
+        },
+      });
+    });
+  }
+
+  async runSession(opts: {
+    modelId: string;
+    prompt: string;
+    timeoutMs: number;
+    onTextDelta?: (text: string) => void;
+    onThoughtDelta?: (thinking: string) => void;
+  }): Promise<AcpRunResult> {
+    if (this.activeSession) {
+      throw new AcpError(503, `ACP profile ${this.cfg.profile} is already busy`);
+    }
+
+    const t0 = performance.now();
+    await this.ensureReady(Math.min(opts.timeoutMs, 30_000));
+
+    const sessionNewId = this.nextId++;
+    const setModelId = this.nextId++;
+    const promptId = this.nextId++;
+
+    return await new Promise<AcpRunResult>((resolve, reject) => {
+      const timeoutTimer = setTimeout(() => {
+        if (this.activeSession) {
+          this.settleSessionFailure(
+            this.activeSession,
+            504,
+            `ACP prompt timed out after ${opts.timeoutMs}ms`,
+            undefined,
+            true,
+          );
+        }
+      }, opts.timeoutMs);
+
+      const sess: ActiveWorkerSession = {
+        modelId: opts.modelId,
+        prompt: opts.prompt,
+        cwd: this.cfg.cwd,
+        dangerouslySkipPermissions: Boolean(this.cfg.dangerouslySkipPermissions),
+        sessionNewId,
+        setModelId,
+        promptId,
+        sessionId: "",
+        text: "",
+        thinkingText: "",
+        t0,
+        onTextDelta: opts.onTextDelta,
+        onThoughtDelta: opts.onThoughtDelta,
+        timeoutTimer,
+        resolve,
+        reject,
+        settled: false,
+      };
+      this.activeSession = sess;
+
+      this.send({
+        jsonrpc: "2.0",
+        id: sessionNewId,
+        method: "session/new",
+        params: { cwd: this.cfg.cwd, mcpServers: [] },
+      });
+    });
+  }
+
+  shutdown(): void {
+    this.clearIdleTimer();
+    this.dead = true;
+    this.initialized = false;
+    if (this.rl) {
+      try {
+        this.rl.close();
+      } catch {
+        // ignore
+      }
+      this.rl = null;
+    }
+    if (this.child) {
+      try {
+        this.child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      killProcessGroup(this.child.pid);
+      this.child = null;
+    }
+  }
+}
+
+interface ProfilePoolState {
+  provider: string;
+  profile: string;
+  busy: boolean;
+  cooldownUntilMs: number | null;
+  consecutiveErrors: number;
+  quarantined: boolean;
+  lastError?: string;
+  worker?: WarmAcpWorker;
+}
+
 export class AcpAdapter implements UpstreamAdapter {
   private readonly rrIndex = new Map<string, number>();
+  private readonly profileStates = new Map<string, ProfilePoolState>();
+  private readonly releaseWaiters: Array<() => void> = [];
+  private readonly idleTimeoutMs: number;
+  private readonly maxBusyWaitMs: number;
 
-  private selectProfile(
+  constructor(opts?: AcpAdapterOptions) {
+    this.idleTimeoutMs = opts?.idleTimeoutMs ?? 120_000;
+    this.maxBusyWaitMs = opts?.maxBusyWaitMs ?? 30_000;
+  }
+
+  private getProfileState(providerName: string, profile: string): ProfilePoolState {
+    const key = `${providerName}::${profile}`;
+    let st = this.profileStates.get(key);
+    if (!st) {
+      st = {
+        provider: providerName,
+        profile,
+        busy: false,
+        cooldownUntilMs: null,
+        consecutiveErrors: 0,
+        quarantined: false,
+      };
+      this.profileStates.set(key, st);
+    }
+    if (st.cooldownUntilMs !== null && !st.quarantined && Date.now() >= st.cooldownUntilMs) {
+      st.cooldownUntilMs = null;
+    }
+    return st;
+  }
+
+  private getProfilesForProvider(providerConfig: ProviderConfig): string[] {
+    return providerConfig.acpProfiles && providerConfig.acpProfiles.length > 0
+      ? providerConfig.acpProfiles
+      : ["agy"];
+  }
+
+  private releaseProfile(st: ProfilePoolState): void {
+    st.busy = false;
+    const waiters = this.releaseWaiters.splice(0);
+    for (const fn of waiters) fn();
+  }
+
+  private markProfileSuccess(st: ProfilePoolState): void {
+    st.consecutiveErrors = 0;
+    st.cooldownUntilMs = null;
+    st.lastError = undefined;
+  }
+
+  private markProfileFailure(
+    st: ProfilePoolState,
+    status: number,
+    message: string,
+    retryAfterMs?: number,
+  ): void {
+    st.consecutiveErrors += 1;
+    st.lastError = message.slice(0, 200);
+    if (status === 401 || status === 403) {
+      st.quarantined = true;
+      st.cooldownUntilMs = Date.now() + 365 * 86_400_000;
+      st.worker?.shutdown();
+      return;
+    }
+    if (status === 429) {
+      const delayMs =
+        retryAfterMs && retryAfterMs > 0
+          ? Math.max(60_000, Math.min(retryAfterMs, 12 * 3_600_000))
+          : 60_000;
+      st.cooldownUntilMs = Date.now() + delayMs;
+      return;
+    }
+    const expMs = Math.min(
+      120_000,
+      15_000 * Math.pow(2, Math.min(st.consecutiveErrors - 1, 3)),
+    );
+    st.cooldownUntilMs = Date.now() + expMs;
+  }
+
+  private async acquireProfile(
     providerName: string,
     providerConfig: ProviderConfig,
-  ): string {
-    const profiles =
-      providerConfig.acpProfiles && providerConfig.acpProfiles.length > 0
-        ? providerConfig.acpProfiles
-        : ["agy"];
-    const idx = (this.rrIndex.get(providerName) ?? 0) % profiles.length;
-    this.rrIndex.set(providerName, idx + 1);
-    return profiles[idx];
+    attempted: Set<string>,
+    timeoutMs: number,
+  ): Promise<{ state: ProfilePoolState | null; allQuarantined: boolean }> {
+    const profiles = this.getProfilesForProvider(providerConfig);
+    const deadline = Date.now() + Math.min(timeoutMs, this.maxBusyWaitMs);
+
+    while (true) {
+      const nowMs = Date.now();
+      const states = profiles
+        .filter((p) => !attempted.has(p))
+        .map((p) => this.getProfileState(providerName, p));
+
+      const allQuarantined =
+        states.length > 0 && states.every((s) => s.quarantined);
+      const nonCooled = states.filter(
+        (s) => !s.quarantined && (s.cooldownUntilMs === null || s.cooldownUntilMs <= nowMs),
+      );
+      if (nonCooled.length === 0) {
+        return { state: null, allQuarantined };
+      }
+
+      const startIdx = this.rrIndex.get(providerName) ?? 0;
+      for (let offset = 0; offset < profiles.length; offset++) {
+        const idx = (startIdx + offset) % profiles.length;
+        const candidateName = profiles[idx];
+        if (attempted.has(candidateName)) continue;
+        const st = this.getProfileState(providerName, candidateName);
+        if (
+          !st.quarantined &&
+          !st.busy &&
+          (st.cooldownUntilMs === null || st.cooldownUntilMs <= nowMs)
+        ) {
+          st.busy = true;
+          this.rrIndex.set(providerName, (idx + 1) % profiles.length);
+          return { state: st, allQuarantined: false };
+        }
+      }
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return { state: null, allQuarantined: false };
+      }
+
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          const i = this.releaseWaiters.indexOf(wake);
+          if (i !== -1) this.releaseWaiters.splice(i, 1);
+          resolve();
+        }, Math.min(remainingMs, 1000));
+        const wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        this.releaseWaiters.push(wake);
+      });
+    }
+  }
+
+  private async runWithWorker(
+    st: ProfilePoolState,
+    providerConfig: ProviderConfig,
+    opts: {
+      modelId: string;
+      prompt: string;
+      timeoutMs: number;
+      onTextDelta?: (text: string) => void;
+      onThoughtDelta?: (thinking: string) => void;
+    },
+  ): Promise<AcpRunResult> {
+    const cwd = providerConfig.acpCwd ?? DEFAULT_ACP_SANDBOX_DIR;
+    const spawnCfg = {
+      cwd,
+      binDir: providerConfig.acpBinDir,
+      dangerouslySkipPermissions: providerConfig.acpDangerouslySkipPermissions,
+    };
+    if (!st.worker || !st.worker.matchesConfig(spawnCfg)) {
+      st.worker?.shutdown();
+      st.worker = new WarmAcpWorker({
+        profile: st.profile,
+        ...spawnCfg,
+        idleTimeoutMs: this.idleTimeoutMs,
+      });
+    }
+    return await st.worker.runSession(opts);
+  }
+
+  getProfileStatus(): AcpProfileStatus[] {
+    const nowMs = Date.now();
+    return [...this.profileStates.values()]
+      .map((st) => {
+        const cooldown =
+          st.cooldownUntilMs !== null && !st.quarantined && nowMs >= st.cooldownUntilMs
+            ? null
+            : st.cooldownUntilMs;
+        if (cooldown === null && !st.quarantined) {
+          st.cooldownUntilMs = null;
+        }
+        return {
+          provider: st.provider,
+          profile: st.profile,
+          busy: st.busy,
+          warmPid: st.worker?.pid ?? null,
+          cooldownUntilMs: cooldown,
+          consecutiveErrors: st.consecutiveErrors,
+          quarantined: st.quarantined,
+          ...(st.lastError ? { lastError: st.lastError } : {}),
+        };
+      })
+      .sort((a, b) =>
+        `${a.provider}::${a.profile}`.localeCompare(`${b.provider}::${b.profile}`),
+      );
+  }
+
+  shutdown(): void {
+    for (const st of this.profileStates.values()) {
+      st.worker?.shutdown();
+      st.busy = false;
+    }
+    this.profileStates.clear();
+    const waiters = this.releaseWaiters.splice(0);
+    for (const fn of waiters) fn();
   }
 
   async send(
@@ -727,57 +1403,127 @@ export class AcpAdapter implements UpstreamAdapter {
     providerConfig: ProviderConfig,
     model: string,
   ): Promise<UpstreamResult> {
-    const profile = this.selectProfile(providerName, providerConfig);
+    const profiles = this.getProfilesForProvider(providerConfig);
     const modelId = resolveAcpModelId(model, req.thinkingLevel);
     const prompt = formatCanonicalRequestAsAcpPrompt(req, {
       noTools: !providerConfig.acpDangerouslySkipPermissions,
     });
-
-    const runOptsBase: Omit<AcpRunOptions, "onTextDelta" | "onThoughtDelta"> = {
-      profile,
-      modelId,
-      prompt,
-      timeoutMs: providerConfig.timeoutMs || 300_000,
-      cwd: providerConfig.acpCwd,
-      binDir: providerConfig.acpBinDir,
-      dangerouslySkipPermissions: providerConfig.acpDangerouslySkipPermissions,
-    };
+    const timeoutMs = providerConfig.timeoutMs || 300_000;
 
     if (!req.stream) {
-      try {
-        const res = await runAcpPrompt(runOptsBase);
-        return {
-          kind: "response",
-          response: buildCanonicalResponseFromAcp(res, req, model),
-        };
-      } catch (err) {
-        const status = err instanceof AcpError ? err.status : 500;
-        const message = err instanceof Error ? err.message : String(err);
-        throw new UpstreamError({
-          status,
-          retryable: isRetryableStatus(status),
-          provider: providerName,
-          model,
-          message,
-        });
+      const attempted = new Set<string>();
+      let lastStatus = 503;
+      let lastMessage = "All ACP profiles unavailable";
+
+      for (let i = 0; i < profiles.length; i++) {
+        const acq = await this.acquireProfile(
+          providerName,
+          providerConfig,
+          attempted,
+          timeoutMs,
+        );
+        if (!acq.state) {
+          if (acq.allQuarantined && lastStatus === 503) lastStatus = 401;
+          break;
+        }
+
+        const st = acq.state;
+        attempted.add(st.profile);
+        try {
+          const res = await this.runWithWorker(st, providerConfig, {
+            modelId,
+            prompt,
+            timeoutMs,
+          });
+          this.markProfileSuccess(st);
+          return {
+            kind: "response",
+            response: buildCanonicalResponseFromAcp(res, req, model),
+          };
+        } catch (err) {
+          const status = err instanceof AcpError ? err.status : 500;
+          const retryAfterMs = err instanceof AcpError ? err.retryAfterMs : undefined;
+          const message = err instanceof Error ? err.message : String(err);
+          this.markProfileFailure(st, status, message, retryAfterMs);
+          lastStatus = status;
+          lastMessage = message;
+          const canFailover =
+            isRetryableStatus(status) || status === 401 || status === 403;
+          if (!canFailover) {
+            throw new UpstreamError({
+              status,
+              retryable: false,
+              provider: providerName,
+              model,
+              message,
+            });
+          }
+        } finally {
+          this.releaseProfile(st);
+        }
       }
+
+      throw new UpstreamError({
+        status: lastStatus,
+        retryable: isRetryableStatus(lastStatus),
+        provider: providerName,
+        model,
+        message: lastMessage,
+      });
+    }
+
+    const attempted = new Set<string>();
+    const firstAcq = await this.acquireProfile(
+      providerName,
+      providerConfig,
+      attempted,
+      timeoutMs,
+    );
+    if (!firstAcq.state) {
+      const status = firstAcq.allQuarantined ? 401 : 503;
+      throw new UpstreamError({
+        status,
+        retryable: isRetryableStatus(status),
+        provider: providerName,
+        model,
+        message: firstAcq.allQuarantined
+          ? "All ACP profiles quarantined"
+          : "All ACP profiles busy or in cooldown",
+      });
     }
 
     return {
       kind: "stream",
-      stream: this.streamAcp(runOptsBase, req, model),
+      stream: this.streamAcpWithFailover(
+        firstAcq.state,
+        attempted,
+        providerName,
+        providerConfig,
+        req,
+        model,
+        modelId,
+        prompt,
+        timeoutMs,
+      ),
     };
   }
 
-  private async *streamAcp(
-    runOptsBase: Omit<AcpRunOptions, "onTextDelta" | "onThoughtDelta">,
+  private async *streamAcpWithFailover(
+    initialState: ProfilePoolState,
+    attempted: Set<string>,
+    providerName: string,
+    providerConfig: ProviderConfig,
     req: CanonicalRequest,
     model: string,
+    modelId: string,
+    prompt: string,
+    timeoutMs: number,
   ): AsyncIterable<CanonicalStreamEvent> {
+    const profiles = this.getProfilesForProvider(providerConfig);
+    const hasTools = Boolean(req.tools && req.tools.length > 0);
     const queue: CanonicalStreamEvent[] = [];
     let notify: (() => void) | null = null;
     let done = false;
-    let started = false;
 
     const push = (ev: CanonicalStreamEvent) => {
       queue.push(ev);
@@ -788,82 +1534,153 @@ export class AcpAdapter implements UpstreamAdapter {
       }
     };
 
-    const ensureStarted = () => {
-      if (!started) {
-        started = true;
-        push({ type: "message_start", id: `acp_${Date.now()}`, model });
+    const runLoop = async () => {
+      let currentState: ProfilePoolState | null = initialState;
+      let lastErrorMessage = "All ACP profiles failed";
+
+      for (let attempt = 0; attempt < profiles.length; attempt++) {
+        if (!currentState) {
+          const nextAcq = await this.acquireProfile(
+            providerName,
+            providerConfig,
+            attempted,
+            timeoutMs,
+          );
+          if (!nextAcq.state) break;
+          currentState = nextAcq.state;
+        }
+
+        const st = currentState;
+        currentState = null;
+        attempted.add(st.profile);
+
+        let started = false;
+        let emittedAnyChunk = false;
+        let bufferedBannerCandidate = "";
+
+        const ensureStarted = () => {
+          if (!started) {
+            started = true;
+            push({ type: "message_start", id: `acp_${Date.now()}`, model });
+          }
+        };
+
+        const flushBufferedText = () => {
+          if (bufferedBannerCandidate) {
+            ensureStarted();
+            emittedAnyChunk = true;
+            push({ type: "text_delta", text: bufferedBannerCandidate });
+            bufferedBannerCandidate = "";
+          }
+        };
+
+        try {
+          const res = await this.runWithWorker(st, providerConfig, {
+            modelId,
+            prompt,
+            timeoutMs,
+            onThoughtDelta: (thinking) => {
+              ensureStarted();
+              emittedAnyChunk = true;
+              push({ type: "thinking_delta", thinking, provider: "acp" });
+            },
+            onTextDelta: hasTools
+              ? undefined
+              : (text) => {
+                  if (!emittedAnyChunk) {
+                    const combined = bufferedBannerCandidate + text;
+                    if (
+                      combined.length < 400 &&
+                      /^\s*(?:⚠|$)/.test(combined)
+                    ) {
+                      bufferedBannerCandidate = combined;
+                      return;
+                    }
+                    bufferedBannerCandidate = "";
+                    ensureStarted();
+                    emittedAnyChunk = true;
+                    push({ type: "text_delta", text: combined });
+                    return;
+                  }
+                  ensureStarted();
+                  emittedAnyChunk = true;
+                  push({ type: "text_delta", text });
+                },
+          });
+
+          this.markProfileSuccess(st);
+          flushBufferedText();
+          ensureStarted();
+          let hasToolCalls = false;
+          if (hasTools && req.tools) {
+            const parsedCalls = parseAcpToolCallsFromText(
+              res.text,
+              req.tools.map((t) => t.name),
+            );
+            if (parsedCalls.length > 0) {
+              hasToolCalls = true;
+              parsedCalls.forEach((tc, i) => {
+                push({
+                  type: "tool_use_start",
+                  index: i,
+                  id: `acp_tc_${Date.now()}_${i}`,
+                  name: tc.name,
+                });
+                push({
+                  type: "tool_use_delta",
+                  index: i,
+                  partialJson: JSON.stringify(tc.arguments),
+                });
+                push({ type: "tool_use_stop", index: i });
+              });
+            } else if (res.text) {
+              push({ type: "text_delta", text: res.text });
+            }
+          }
+          push({
+            type: "message_delta",
+            stopReason: mapAcpStopReason(res.stopReason, hasToolCalls),
+            usage: {
+              inputTokens: res.promptTokens,
+              outputTokens: res.outputTokens + res.thinkingTokens,
+            },
+          });
+          push({ type: "message_stop" });
+          return;
+        } catch (err) {
+          const status = err instanceof AcpError ? err.status : 500;
+          const retryAfterMs = err instanceof AcpError ? err.retryAfterMs : undefined;
+          const message = err instanceof Error ? err.message : String(err);
+          lastErrorMessage = message;
+          this.markProfileFailure(st, status, message, retryAfterMs);
+
+          const canFailover =
+            !emittedAnyChunk &&
+            (isRetryableStatus(status) || status === 401 || status === 403);
+          if (!canFailover) {
+            push({ type: "error", message });
+            return;
+          }
+        } finally {
+          this.releaseProfile(st);
+        }
       }
+
+      push({ type: "error", message: lastErrorMessage });
     };
 
-    const hasTools = Boolean(req.tools && req.tools.length > 0);
-    void runAcpPrompt({
-      ...runOptsBase,
-      onThoughtDelta: (thinking) => {
-        ensureStarted();
-        push({ type: "thinking_delta", thinking, provider: "acp" });
-      },
-      onTextDelta: hasTools
-        ? undefined
-        : (text) => {
-            ensureStarted();
-            push({ type: "text_delta", text });
-          },
-    })
-      .then((res) => {
-        ensureStarted();
-        let hasToolCalls = false;
-        if (hasTools && req.tools) {
-          const parsedCalls = parseAcpToolCallsFromText(
-            res.text,
-            req.tools.map((t) => t.name),
-          );
-          if (parsedCalls.length > 0) {
-            hasToolCalls = true;
-            parsedCalls.forEach((tc, i) => {
-              push({
-                type: "tool_use_start",
-                index: i,
-                id: `acp_tc_${Date.now()}_${i}`,
-                name: tc.name,
-              });
-              push({
-                type: "tool_use_delta",
-                index: i,
-                partialJson: JSON.stringify(tc.arguments),
-              });
-              push({ type: "tool_use_stop", index: i });
-            });
-          } else if (res.text) {
-            push({ type: "text_delta", text: res.text });
-          }
-        }
-        push({
-          type: "message_delta",
-          stopReason: mapAcpStopReason(res.stopReason, hasToolCalls),
-          usage: {
-            inputTokens: res.promptTokens,
-            outputTokens: res.outputTokens + res.thinkingTokens,
-          },
-        });
-        push({ type: "message_stop" });
-      })
-      .catch((err) => {
-        const message = err instanceof Error ? err.message : String(err);
-        push({ type: "error", message });
-      })
-      .finally(() => {
-        done = true;
-        if (notify) {
-          const fn = notify;
-          notify = null;
-          fn();
-        }
-      });
+    void runLoop().finally(() => {
+      done = true;
+      if (notify) {
+        const fn = notify;
+        notify = null;
+        fn();
+      }
+    });
 
     while (!done || queue.length > 0) {
       if (queue.length > 0) {
-        const ev = queue.shift()!;
-        yield ev;
+        yield queue.shift()!;
       } else {
         await new Promise<void>((r) => {
           notify = r;

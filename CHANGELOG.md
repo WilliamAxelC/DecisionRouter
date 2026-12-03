@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Zero-extra-latency `domain` `choice` probe (`coding`, `math_reasoning`, `general`) in `GeminiDecisionClassifier.classifyViaDecisionsApi` (`src/router/gemini-classifier.ts`) promoting `complex`/`frontier` coding and reasoning requests to `tiers.specialists` (`src/router/engine.ts`).
+- Production `AcpAdapter` hardening (`src/providers/acp-adapter.ts`, `src/server.ts`, `src/index.ts`): `WarmAcpWorker` sequential process reuse across sessions, `<= 1` concurrency lock per ACP profile, per-profile `429`/`5xx`/`401` cooldown & quarantine tracking, automatic cross-profile failover (non-streaming and pre-chunk streaming), `/_router/api/status` `acpProfiles` reporting, and clean shutdown.
+- Built-in `DEFAULT_PRICING` entries (`src/config/loader.ts`) for `claude-opus-5-5` and `claude-sonnet-5-5`.
+- Interactive ANSI setup TUI (`decision-router setup` / `pnpm setup` in `src/tui/setup.ts`, `src/cli.ts`, `tests/setup-tui.test.ts`) with live Gemini/ACP discovery, preset & custom 3-tier ladder builders, `AutoCalibrator` cold-start previews, `.bak` backups, and `--non-interactive` mode.
 - Multi-rung (`standard`, `high`, `frontier`) `AutoCalibrator` calibration (`resolveTierLadder`, `TierLadderOverride`, `CalibrationBoundary`) with independent SQLite-persisted boundary state, monotonic ordering (`frontierRiskThreshold >= highRiskThreshold + 0.08`), cascade verification on `complex` tiers, `X-Router-Frontier-Threshold` response header, and unit coverage in `tests/auto-calibrator.test.ts`.
 - Built-in `DEFAULT_PRICING` entries (`src/config/loader.ts`) for `gemini-3.5-flash-lite`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-4-carbon`, and `gemini-4-neon` (plus commented `gemini-4-neon` config in `config.example.yaml`).
 - Cross-DB response seeding (`--seed-light-from`, `--seed-high-from`), per-DB `*.progress.json` isolation, and `AutoCalibrator` threshold trace summaries in `bench/hard/run.ts` and `bench/hard/report.ts`.
@@ -32,7 +36,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Optional Antigravity ACP (`type: "acp"`) upstream provider adapter (`src/providers/acp-adapter.ts`, `src/providers/registry.ts`, `src/config/schema.ts`) driving local `<profile> acp` JSON-RPC 2.0 stdio sessions with round-robin profile pools, thinking-effort model suffixes (`-low`/`-medium`/`-high`/`-xhigh`), streaming translation, and structured tool-call extraction, plus `--backend acp` (`ResilientAcpPool` in `bench/hard/acp-pool.ts`, `pnpm bench:hard:effort:acp`) for concurrent multi-profile hard-benchmark execution.
 - Automatic risk-threshold calibration (`AutoCalibrator` in `src/router/auto-calibrator.ts`, `autoCalibrate: true`): computes capability-gap cold-start priors per `(profile, lightCandidate, smartCandidate)` pair, persists online asymmetric EWMA updates from escalations/pushback/cascade verification into SQLite `calibration_state` (`DecisionStore`), exposes `X-Router-Risk-Threshold` + `/_router/api/status` (`calibration`) + `cli stats`, and evaluates `DecisionRouter v2 (auto:calibrated)` in `HARD_BENCHMARK_REPORT.md`.
 
+### Changed
+- Re-generated `LADDER_BENCHMARK_REPORT.md` (`3-Rung AutoCalibrator` improved to 56/80 / 70.0% on Flash-Lite→Hydrogen@MED→Neon@HIGH and 57/80 / 71.3% on ACP LOW→MED→HIGH).
+
 ### Fixed
+- Anchored `AutoCalibrator` `frontier` boundary cold-start prior to `profile.frontierRiskThreshold` (`disableUpwardColdStart: true`) and fixed word boundaries in `estimateModelStrength` (`src/router/auto-calibrator.ts`) so `gemini-*` models without explicit pricing never match `mini`.
 - Removed hardcoded `8192` `maxTokens` cap in `bench/hard/resilient-client.ts` (and raised generation timeout to `300s`) so Gemini `@XHIGH` reasoning isn't truncated with `MAX_TOKENS` before emitting output text.
 - Fixed `gradeLiveBenchExact` in `bench/hard/graders.ts` to strip leading `Answer:` / `Final Answer:` prefixes, logged `finishReason` in `bench/hard/run.ts`, and added `--regrade` support for deterministic hard-suite tasks.
 - Fixed `resolveAcpBinary` base-home normalization (stripping nested `/.gemini/profiles/<name>` via `os.userInfo().homedir`) so `<profile>.bin` executes directly without wrapper-injected `--dangerously-skip-permissions`, and added inline ACP quota/auth/empty banner detection (`detectAcpBannerError`, `AcpError.retryAfterMs`) so `Resets in ...` responses trigger 429 cooldowns instead of saving false `FAIL` grades.

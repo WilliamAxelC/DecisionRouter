@@ -19,6 +19,89 @@ import { getUpstreamAdapter } from "../src/providers/registry.js";
 import type { CanonicalRequest, CanonicalStreamEvent } from "../src/types/ir.js";
 
 const tempDirs: string[] = [];
+const adaptersToShutdown: AcpAdapter[] = [];
+
+function createWarmOrFailAcpScript(opts: {
+  mode: "warm_ok" | "quota_banner";
+  pidLogPath?: string;
+}): {
+  wrapperPath: string;
+  cwd: string;
+} {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-acp-warm-"));
+  tempDirs.push(dir);
+  const scriptPath = path.join(dir, "warm-acp.cjs");
+  const wrapperPath = path.join(dir, opts.mode === "quota_banner" ? "quota-agy" : "warm-agy");
+
+  const body = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let sessCounter = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    ${opts.pidLogPath ? `fs.appendFileSync(${JSON.stringify(opts.pidLogPath)}, String(process.pid) + "\\n");` : ""}
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  } else if (m.method === "session/new") {
+    sessCounter += 1;
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "warm-sess-" + sessCounter } });
+  } else if (m.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: m.id, result: { modelId: m.params.modelId } });
+  } else if (m.method === "session/prompt") {
+    if (${JSON.stringify(opts.mode)} === "quota_banner") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: m.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "⚠ Individual quota reached. Resets in 2h10m.",
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: m.id,
+        result: { stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 0, thoughtTokens: 0 } },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: m.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "pid=" + process.pid + " call=" + sessCounter },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: { stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 15, thoughtTokens: 5 } },
+    });
+  } else if (m.method === "session/close") {
+    send({ jsonrpc: "2.0", id: m.id, result: {} });
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, body, "utf8");
+  fs.writeFileSync(
+    wrapperPath,
+    `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  return { wrapperPath, cwd: dir };
+}
 
 function createFakeAcpScript(mode: "ok" | "capacity_error" | "quota_banner"): {
   scriptPath: string;
@@ -118,6 +201,9 @@ rl.on("line", (line) => {
 }
 
 afterEach(() => {
+  for (const ad of adaptersToShutdown.splice(0)) {
+    ad.shutdown();
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -252,6 +338,7 @@ describe("Antigravity ACP adapter and helpers", () => {
   it("streams and translates via AcpAdapter.send and manages profile concurrency in ResilientAcpPool", async () => {
     const { scriptPath, cwd } = createFakeAcpScript("ok");
     const adapter = new AcpAdapter();
+    adaptersToShutdown.push(adapter);
 
     // Verify ResilientAcpPool concurrency bounds (1..4) and profile availability tracking
     const db = new DatabaseSync(":memory:");
@@ -352,5 +439,99 @@ describe("Antigravity ACP adapter and helpers", () => {
       status: 429,
       retryAfterMs: expectedMs,
     } satisfies Partial<AcpError>);
+  });
+
+  it("reuses warm ACP child processes across sequential calls, tracks 429 cooldowns, and fails over across profiles", async () => {
+    const pidLogDir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-acp-pids-"));
+    tempDirs.push(pidLogDir);
+    const pidLogPath = path.join(pidLogDir, "pids.txt");
+
+    const warm = createWarmOrFailAcpScript({ mode: "warm_ok", pidLogPath });
+    const quota = createWarmOrFailAcpScript({ mode: "quota_banner" });
+
+    const adapter = new AcpAdapter({ idleTimeoutMs: 30_000, maxBusyWaitMs: 5_000 });
+    adaptersToShutdown.push(adapter);
+
+    const warmCfg = ProviderConfigSchema.parse({
+      type: "acp",
+      acpProfiles: [warm.wrapperPath],
+      acpCwd: warm.cwd,
+      timeoutMs: 10_000,
+    });
+
+    const r1 = await adapter.send(
+      {
+        protocol: "openai",
+        requestedModel: "auto",
+        messages: [{ role: "user", content: [{ type: "text", text: "One" }] }],
+        stream: false,
+        headers: {},
+      },
+      "warm_prov",
+      warmCfg,
+      "gemini-4-hydrogen",
+    );
+    const r2 = await adapter.send(
+      {
+        protocol: "openai",
+        requestedModel: "auto",
+        messages: [{ role: "user", content: [{ type: "text", text: "Two" }] }],
+        stream: false,
+        headers: {},
+      },
+      "warm_prov",
+      warmCfg,
+      "gemini-4-neon",
+    );
+
+    expect(r1.kind).toBe("response");
+    expect(r2.kind).toBe("response");
+    const initPids = fs.readFileSync(pidLogPath, "utf8").trim().split("\n");
+    expect(initPids).toHaveLength(1);
+    if (r1.kind === "response" && r2.kind === "response") {
+      expect(r1.response.content[0]).toEqual({
+        type: "text",
+        text: `pid=${initPids[0]} call=1`,
+      });
+      expect(r2.response.content[0]).toEqual({
+        type: "text",
+        text: `pid=${initPids[0]} call=2`,
+      });
+    }
+
+    // Failover test: first profile returns 429 quota banner -> marks cooldown and fails over to second profile
+    const failoverCfg = ProviderConfigSchema.parse({
+      type: "acp",
+      acpProfiles: [quota.wrapperPath, warm.wrapperPath],
+      acpCwd: warm.cwd,
+      timeoutMs: 10_000,
+    });
+
+    const failRes = await adapter.send(
+      {
+        protocol: "openai",
+        requestedModel: "auto",
+        messages: [{ role: "user", content: [{ type: "text", text: "Three" }] }],
+        stream: false,
+        headers: {},
+      },
+      "fail_prov",
+      failoverCfg,
+      "gemini-4-hydrogen",
+    );
+    expect(failRes.kind).toBe("response");
+    if (failRes.kind === "response") {
+      expect(failRes.response.content[0]).toEqual({
+        type: "text",
+        text: expect.stringContaining("call=1"),
+      });
+    }
+
+    const statuses = adapter.getProfileStatus().filter((s) => s.provider === "fail_prov");
+    const quotaStat = statuses.find((s) => s.profile === quota.wrapperPath);
+    const warmStat = statuses.find((s) => s.profile === warm.wrapperPath);
+    expect(quotaStat?.cooldownUntilMs).toBeGreaterThan(Date.now());
+    expect(quotaStat?.consecutiveErrors).toBe(1);
+    expect(warmStat?.warmPid).toBeTypeOf("number");
   });
 });

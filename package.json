@@ -11,6 +11,7 @@
     "dev": "tsx src/cli.ts start",
     "build": "tsc",
     "start": "node dist/cli.js start",
+    "setup": "tsx src/cli.ts setup",
     "cli": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit -p tsconfig.bench.json",
     "test": "vitest run",

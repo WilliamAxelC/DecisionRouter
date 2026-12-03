@@ -118,18 +118,18 @@ export function estimateModelStrength(
   if (typeof outputPer1M === "number" && outputPer1M > 0) {
     base = clamp(0.15 + 0.55 * Math.log10(outputPer1M + 1), 0.15, 1.0);
     known = true;
-  } else if (/(?:flash-lite|nano|mini|8b)/i.test(cand.model)) {
+  } else if (/(?:\bflash-lite\b|\bnano\b|(?<!o4-)\bmini\b|\b8b\b)/i.test(cand.model)) {
     base = 0.35;
     known = true;
-  } else if (/(?:flash|haiku|small)/i.test(cand.model)) {
+  } else if (/\b(?:flash|haiku|small)\b/i.test(cand.model)) {
     base = 0.5;
     known = true;
   } else if (
-    /(?:sonnet|pro|hydrogen|carbon|argon|gpt-4\.1\b|o4-mini)/i.test(cand.model)
+    /(?:\bsonn?et\b|\bpro\b|\bhydrogen\b|\bcarbon\b|\bargon\b|\bgpt-4\.1\b|\bo4-mini\b)/i.test(cand.model)
   ) {
     base = 0.85;
     known = true;
-  } else if (/(?:opus|neon)/i.test(cand.model)) {
+  } else if (/\b(?:opus|neon)\b/i.test(cand.model)) {
     base = 1.0;
     known = true;
   }
@@ -146,6 +146,7 @@ export function computeColdStartPrior(
     baseThreshold?: number;
     minThreshold?: number;
     maxThreshold?: number;
+    disableUpwardColdStart?: boolean;
   },
 ): { priorThreshold: number; targetFailureRate: number; estimatedRatio: number } {
   const targetFailureRate =
@@ -186,9 +187,10 @@ export function computeColdStartPrior(
   }
 
   const excess = Math.max(0, Math.min(1, (estimatedRatio - 0.55) / 0.45));
-  const rawPrior =
-    baseThreshold +
-    excess * 0.58 * Math.max(0, maxThreshold - baseThreshold);
+  const rawPrior = opts?.disableUpwardColdStart
+    ? baseThreshold
+    : baseThreshold +
+      excess * 0.58 * Math.max(0, maxThreshold - baseThreshold);
   const priorThreshold = clamp(rawPrior, minThreshold, maxThreshold);
 
   return {
@@ -317,7 +319,10 @@ export class AutoCalibrator {
         profile,
         pair.lightCand,
         pair.smartCand,
-        bounds,
+        {
+          ...bounds,
+          disableUpwardColdStart: boundary === "frontier",
+        },
       );
       rec = {
         pairKey,

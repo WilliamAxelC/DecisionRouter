@@ -99,6 +99,8 @@ export function loadConfig(explicitPath?: string): LoadedConfigResult {
 
 /** Built-in fallback pricing per 1M tokens (USD) for common models. */
 const DEFAULT_PRICING: Record<string, ModelPricing> = {
+  "claude-opus-5-5": { inputPer1M: 15.0, cachedInputPer1M: 1.5, outputPer1M: 75.0 },
+  "claude-sonnet-5-5": { inputPer1M: 3.0, cachedInputPer1M: 0.3, outputPer1M: 15.0 },
   "claude-opus-4-6": { inputPer1M: 15.0, cachedInputPer1M: 1.5, outputPer1M: 75.0 },
   "claude-sonnet-4-6": { inputPer1M: 3.0, cachedInputPer1M: 0.3, outputPer1M: 15.0 },
   "claude-haiku-4-5": { inputPer1M: 1.0, cachedInputPer1M: 0.1, outputPer1M: 5.0 },

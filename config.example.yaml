@@ -174,21 +174,46 @@ providers:
   #   apiKey: "${DEEPSEEK_API_KEY:-}"
   #   models:
 
-  # Example local Antigravity ACP provider (drives <profile> acp JSON-RPC stdio):
-  # antigravity_acp:
+  # Example local Antigravity ACP provider (3-tier hybrid + coding specialist):
+  # acp:
   #   type: "acp"
-  #   acpProfiles: ["agy", "agy2", "agy3", "agy5"]
+  #   acpProfiles: ["agy", "agy2", "agy3", "agy4", "agy5"]
   #   timeoutMs: 300000
   #   acpDangerouslySkipPermissions: false
   #   models:
-  #     gemini-3.8-flash:
-  #       contextWindow: 1048576
-  #       supportsVision: false
-  #       supportsTools: true
   #     gemini-4-hydrogen:
   #       contextWindow: 1048576
-  #       supportsVision: false
+  #       supportsVision: true
   #       supportsTools: true
+  #       inputPer1M: 3.0
+  #       cachedInputPer1M: 0.75
+  #       outputPer1M: 15.0
+  #     gemini-4-neon:
+  #       contextWindow: 1048576
+  #       supportsVision: true
+  #       supportsTools: true
+  #       inputPer1M: 10.0
+  #       cachedInputPer1M: 2.5
+  #       outputPer1M: 40.0
+  #     claude-opus-5-5:
+  #       contextWindow: 200000
+  #       supportsVision: true
+  #       supportsTools: true
+  #       inputPer1M: 15.0
+  #       cachedInputPer1M: 1.5
+  #       outputPer1M: 75.0
+  #     claude-sonnet-5-5:
+  #       contextWindow: 200000
+  #       supportsVision: true
+  #       supportsTools: true
+  #       inputPer1M: 3.0
+  #       cachedInputPer1M: 0.3
+  #       outputPer1M: 15.0
+  # # Recommended 3-tier hybrid tiers:
+  # # trivial/standard: gemini/gemini-3.5-flash-lite
+  # # complex: acp/gemini-4-hydrogen (thinkingLevel: LOW)
+  # # frontier: acp/gemini-4-neon (thinkingLevel: HIGH)
+  # # specialists.coding: acp/claude-opus-5-5 (thinkingLevel: HIGH)
   #     deepseek-chat:
   #       contextWindow: 128000
   #       supportsVision: false

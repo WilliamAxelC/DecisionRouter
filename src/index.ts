@@ -1,6 +1,8 @@
 import { serve } from "@hono/node-server";
 import { loadConfig } from "./config/loader.js";
 import type { RouterConfig } from "./config/schema.js";
+import { AcpAdapter } from "./providers/acp-adapter.js";
+import { getUpstreamAdapter } from "./providers/registry.js";
 import { DecisionEngine } from "./router/engine.js";
 import { createApp } from "./server.js";
 import { DecisionStore } from "./storage/db.js";
@@ -57,6 +59,10 @@ export function startRouterServer(overrides?: {
   );
 
   const shutdown = () => {
+    const acpAdapter = getUpstreamAdapter("acp");
+    if (acpAdapter instanceof AcpAdapter) {
+      acpAdapter.shutdown();
+    }
     server.close();
     store.close();
     process.exit(0);

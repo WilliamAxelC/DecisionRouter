@@ -689,6 +689,7 @@ export class DecisionEngine {
 
       if (canSelfAnswer && directAnswer && selfConfOk && selfRiskOk) {
         chosenTier = "self";
+        specialist = undefined;
         source = "self_answer";
         reason = `${classifierModel ?? "gemini-decision-1"}: self (risk=${riskScore.toFixed(2)}, ansConf=${Math.round((signals.selfAnswerConfidence ?? 0) * 100)}%)`;
       } else {
@@ -699,6 +700,17 @@ export class DecisionEngine {
           cal.frontierRiskThreshold,
         );
         directAnswer = undefined;
+        if (
+          specialist &&
+          (chosenTier === "complex" || chosenTier === "frontier") &&
+          profile.maxTier !== "trivial" &&
+          profile.maxTier !== "standard" &&
+          this.config.tiers.specialists[specialist].length > 0
+        ) {
+          chosenTier = "specialist";
+        } else {
+          specialist = undefined;
+        }
       }
     } else if (chosenTier === "self" && directAnswer && canSelfAnswer) {
       source = "self_answer";
@@ -749,6 +761,7 @@ export class DecisionEngine {
     }
 
     if (chosenTier !== "specialist") {
+      specialist = undefined;
       chosenTier = clampTier(chosenTier, profile.minTier, profile.maxTier);
     }
 

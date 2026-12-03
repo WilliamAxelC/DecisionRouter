@@ -4,6 +4,7 @@ import { parseOpenAIRequest } from "./protocols/openai.js";
 import { DecisionEngine } from "./router/engine.js";
 import { startRouterServer } from "./index.js";
 import { DecisionStore } from "./storage/db.js";
+import { runSetupTui, type SetupPreset } from "./tui/setup.js";
 
 function parseArgs(argv: string[]) {
   const positional: string[] = [];
@@ -36,6 +37,7 @@ function printUsage(): void {
 
 Usage:
   decision-router start [--config path] [--port 4000] [--host 127.0.0.1]
+  decision-router setup [--config config.yaml] [--non-interactive] [--preset hybrid-3tier|acp-3tier|gemini-free|custom]
   decision-router stats [--hours 24] [--db path] [--config path]
   decision-router test-route "<prompt>" [--profile auto] [--config path]`);
 }
@@ -55,6 +57,24 @@ async function main() {
       configPath: flags.config,
       host: flags.host,
       port: Number.isFinite(port) ? port : undefined,
+    });
+    return;
+  }
+
+  if (command === "setup") {
+    const rawPreset = flags.preset;
+    const validPreset: SetupPreset | undefined =
+      rawPreset === "hybrid-3tier" ||
+      rawPreset === "acp-3tier" ||
+      rawPreset === "gemini-free" ||
+      rawPreset === "custom"
+        ? rawPreset
+        : undefined;
+    await runSetupTui({
+      configPath: flags.config,
+      nonInteractive: flags["non-interactive"] === "true",
+      preset: validPreset,
+      probeLive: flags["no-probe"] !== "true",
     });
     return;
   }

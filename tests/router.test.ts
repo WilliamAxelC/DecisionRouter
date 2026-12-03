@@ -868,4 +868,73 @@ describe("DecisionRouter v2 multi-probe, smart escalation, inertia & cascade ret
     expect(cascadeOut.decision.escalated).toBe(true);
     expect(cascadeOut.decision.selectedModel).toBe("gpt-smart");
   });
+
+  it("promotes complex/frontier requests to configured coding specialist via domain probe while keeping low-risk requests on light tiers", async () => {
+    let riskOverride = 0.55;
+    let domainChoice = "coding";
+    let domainConfidence = 0.9;
+
+    const classifierUrl = await startHttpServer((_req, _bodyStr, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          answers: {
+            error_risk: { noul: riskOverride, type: "noul" },
+            needs_reasoning: { noul: riskOverride, type: "noul" },
+            difficulty: { score: riskOverride * 4, type: "score" },
+            domain: { choice: domainChoice, confidence: domainConfidence, type: "choice" },
+          },
+        }),
+      );
+    });
+
+    const config = RouterConfigSchema.parse({
+      decisionModel: {
+        baseUrl: classifierUrl,
+        timeoutMs: 2000,
+        cacheTtlSec: 0,
+        apiKeys: ["key-1"],
+        models: [{ id: "gemini-decision-1", api: "decisions", rpm: 200, rpd: 10000 }],
+      },
+      providers: {
+        gemini: { type: "gemini", baseUrl: "http://localhost:1", models: {} },
+        acp: { type: "acp", acpProfiles: ["agy"], models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "gemini", model: "gemini-3.5-flash-lite" }],
+        standard: [{ provider: "gemini", model: "gemini-3.5-flash-lite" }],
+        complex: [{ provider: "acp", model: "gemini-4-hydrogen", thinkingLevel: "LOW" }],
+        frontier: [{ provider: "acp", model: "gemini-4-neon", thinkingLevel: "HIGH" }],
+        specialists: {
+          coding: [{ provider: "acp", model: "claude-opus-5-5", thinkingLevel: "HIGH" }],
+        },
+      },
+    });
+
+    const engine = new DecisionEngine(config);
+
+    // High-risk coding request promotes to tiers.specialists.coding
+    const codingPlan = await engine.decide(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: "Refactor distributed lock manager in TypeScript" }],
+      }),
+    );
+    expect(codingPlan.decision.tier).toBe("specialist");
+    expect(codingPlan.decision.specialist).toBe("coding");
+    expect(codingPlan.decision.selectedProvider).toBe("acp");
+    expect(codingPlan.decision.selectedModel).toBe("claude-opus-5-5");
+
+    // Low-risk coding question stays on standard/trivial light tier (no over-routing)
+    riskOverride = 0.1;
+    const trivialCodingPlan = await engine.decide(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: "How do I print Hello World in Python?" }],
+      }),
+    );
+    expect(trivialCodingPlan.decision.tier).toBe("trivial");
+    expect(trivialCodingPlan.decision.specialist).toBeUndefined();
+    expect(trivialCodingPlan.decision.selectedModel).toBe("gemini-3.5-flash-lite");
+  });
 });
