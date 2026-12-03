@@ -273,4 +273,177 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     expect(statusJson.calibration[0].lightFailures).toBeGreaterThanOrEqual(2);
     expect(store.loadCalibrationStates()[0].effectiveThreshold).toBe(afterPushbackT);
   });
+
+  it("calibrates 3-tier ladders across high and frontier boundaries without creating extra records on 2-tier configs", async () => {
+    // 2-tier config must not create @standard or @frontier calibration records
+    const store2 = new DecisionStore(":memory:");
+    storesToClose.push(store2);
+    const cfg2Tier = RouterConfigSchema.parse({
+      providers: {
+        gemini: { type: "gemini", baseUrl: "https://example.invalid", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "gemini", model: "gemini-3.8-flash" }],
+        standard: [{ provider: "gemini", model: "gemini-3.8-flash" }],
+        complex: [{ provider: "gemini", model: "gemini-4-hydrogen", thinkingLevel: "HIGH" }],
+        frontier: [{ provider: "gemini", model: "gemini-4-hydrogen", thinkingLevel: "HIGH" }],
+      },
+    });
+    const cal2 = new AutoCalibrator(cfg2Tier, store2);
+    const t2 = cal2.getEffectiveThresholds("auto", cfg2Tier.profiles.auto);
+    expect(t2.standardState).toBeUndefined();
+    expect(t2.frontierState).toBeUndefined();
+    expect(store2.loadCalibrationStates().map((s) => s.pairKey)).toEqual([
+      "auto::gemini/gemini-3.8-flash=>gemini/gemini-4-hydrogen@HIGH",
+    ]);
+
+    // 3-tier config: trivial=standard=flash, complex=hydrogen@MEDIUM, frontier=neon@HIGH
+    let userCorrectingProb = 0.05;
+    let riskOverride = 0.55;
+    let breakMidJson = true;
+
+    const classifierUrl = await startHttpServer((_req, _bodyStr, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          answers: {
+            error_risk: { noul: riskOverride, type: "noul" },
+            needs_reasoning: { noul: riskOverride, type: "noul" },
+            difficulty: { score: riskOverride * 4, type: "score" },
+            user_is_correcting: { noul: userCorrectingProb, type: "noul" },
+          },
+        }),
+      );
+    });
+
+    const upstreamUrl = await startHttpServer((_req, bodyStr, res) => {
+      const body = JSON.parse(bodyStr) as { model?: string };
+      const content =
+        body.model === "gemini-4-hydrogen" && breakMidJson
+          ? "{broken_mid_json"
+          : '{"ok":true}';
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "cmpl_ladder",
+          model: body.model,
+          choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 20, completion_tokens: 10 },
+        }),
+      );
+    });
+
+    const store3 = new DecisionStore(":memory:");
+    storesToClose.push(store3);
+
+    const config3 = RouterConfigSchema.parse({
+      decisionModel: {
+        baseUrl: classifierUrl,
+        timeoutMs: 2000,
+        cacheTtlSec: 0,
+        apiKeys: ["key-1"],
+        models: [{ id: "gemini-decision-1", api: "decisions", rpm: 200, rpd: 10000 }],
+      },
+      providers: {
+        openai: {
+          type: "openai",
+          baseUrl: upstreamUrl,
+          apiKey: "oa",
+          models: {
+            "gemini-3.8-flash": { contextWindow: 1_000_000, outputPer1M: 2.5 },
+            "gemini-4-hydrogen": { contextWindow: 1_000_000, outputPer1M: 15.0 },
+            "gemini-4-neon": { contextWindow: 1_000_000, outputPer1M: 40.0 },
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "openai", model: "gemini-3.8-flash" }],
+        standard: [{ provider: "openai", model: "gemini-3.8-flash" }],
+        complex: [{ provider: "openai", model: "gemini-4-hydrogen", thinkingLevel: "MEDIUM" }],
+        frontier: [{ provider: "openai", model: "gemini-4-neon", thinkingLevel: "HIGH" }],
+      },
+    });
+
+    const engine = new DecisionEngine(config3, store3);
+    const app = createApp({ config: config3, engine, store: store3 });
+
+    const init = engine.calibrator.getEffectiveThresholds("auto", config3.profiles.auto);
+    expect(init.standardState).toBeUndefined();
+    expect(init.frontierState).toBeDefined();
+    expect(init.frontierRiskThreshold).toBeGreaterThanOrEqual(init.highRiskThreshold + 0.08);
+    const initHigh = init.highRiskThreshold;
+    const initFrontier = init.frontierRiskThreshold;
+
+    // 1. Complex tier (hydrogen@MEDIUM) fails structural JSON check -> cascades to frontier & tightens frontierRiskThreshold only
+    const res1 = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "auto",
+        response_format: { type: "json_object" },
+        messages: [{ role: "user", content: "Return valid JSON for complex task." }],
+      }),
+    });
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("X-Router-Cascade-Retried")).toBe("true");
+    expect(res1.headers.get("X-Router-Tier")).toBe("frontier");
+    expect(res1.headers.get("X-Router-Model")).toBe("openai/gemini-4-neon");
+    expect(Number(res1.headers.get("X-Router-Frontier-Threshold"))).toBe(initFrontier);
+
+    const afterMidCascade = engine.calibrator.getEffectiveThresholds("auto", config3.profiles.auto);
+    expect(afterMidCascade.highRiskThreshold).toBe(initHigh);
+    expect(afterMidCascade.frontierRiskThreshold).toBeLessThan(initFrontier);
+    expect(afterMidCascade.frontierRiskThreshold).toBeGreaterThanOrEqual(
+      afterMidCascade.highRiskThreshold + 0.08,
+    );
+
+    // 2. Clean complex turn followed by user pushback tightens frontierRiskThreshold further without touching highRiskThreshold
+    breakMidJson = false;
+    const midTurn = await engine.execute(
+      parseOpenAIRequest(
+        {
+          model: "auto",
+          messages: [{ role: "user", content: "Analyze distributed lock race condition." }],
+        },
+        { "x-router-session": "sess-mid-pushback" },
+      ),
+    );
+    expect(midTurn.decision.tier).toBe("complex");
+    const beforePushbackFrontier = engine.calibrator.getEffectiveThresholds(
+      "auto",
+      config3.profiles.auto,
+    ).frontierRiskThreshold;
+
+    userCorrectingProb = 0.92;
+    const pushbackPlan = await engine.decide(
+      parseOpenAIRequest(
+        {
+          model: "auto",
+          messages: [
+            { role: "user", content: "Analyze distributed lock race condition." },
+            { role: "assistant", content: '{"ok":true}' },
+            { role: "user", content: "No, that misses lease expiration edge cases." },
+          ],
+        },
+        { "x-router-session": "sess-mid-pushback" },
+      ),
+    );
+    expect(pushbackPlan.decision.escalated).toBe(true);
+    expect(pushbackPlan.decision.tier).toBe("frontier");
+
+    const afterPushback = engine.calibrator.getEffectiveThresholds("auto", config3.profiles.auto);
+    expect(afterPushback.highRiskThreshold).toBe(initHigh);
+    expect(afterPushback.frontierRiskThreshold).toBeLessThan(beforePushbackFrontier);
+    expect(afterPushback.frontierRiskThreshold).toBeGreaterThanOrEqual(
+      afterPushback.highRiskThreshold + 0.08,
+    );
+
+    const savedKeys = store3.loadCalibrationStates().map((s) => s.pairKey);
+    expect(savedKeys).toContain(
+      "auto::openai/gemini-3.8-flash=>openai/gemini-4-hydrogen@MEDIUM",
+    );
+    expect(savedKeys).toContain(
+      "auto@frontier::openai/gemini-4-hydrogen@MEDIUM=>openai/gemini-4-neon@HIGH",
+    );
+  });
 });

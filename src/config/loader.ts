@@ -109,6 +109,12 @@ const DEFAULT_PRICING: Record<string, ModelPricing> = {
   "gemini-2.5-pro": { inputPer1M: 1.25, cachedInputPer1M: 0.31, outputPer1M: 10.0 },
   "gemini-2.5-flash": { inputPer1M: 0.3, cachedInputPer1M: 0.075, outputPer1M: 2.5 },
   "gemini-2.5-flash-lite": { inputPer1M: 0.1, cachedInputPer1M: 0.025, outputPer1M: 0.4 },
+  "gemini-3.5-flash-lite": { inputPer1M: 0.1, cachedInputPer1M: 0.025, outputPer1M: 0.4 },
+  "gemini-3-flash-preview": { inputPer1M: 0.3, cachedInputPer1M: 0.075, outputPer1M: 2.5 },
+  "gemini-3.8-flash": { inputPer1M: 0.3, cachedInputPer1M: 0.075, outputPer1M: 2.5 },
+  "gemini-4-hydrogen": { inputPer1M: 3.0, cachedInputPer1M: 0.75, outputPer1M: 15.0 },
+  "gemini-4-carbon": { inputPer1M: 3.0, cachedInputPer1M: 0.75, outputPer1M: 15.0 },
+  "gemini-4-neon": { inputPer1M: 10.0, cachedInputPer1M: 2.5, outputPer1M: 40.0 },
 };
 
 const ZERO_PRICING: ModelPricing = {

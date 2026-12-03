@@ -12,6 +12,37 @@ const EFFORT_MULTIPLIERS: Record<ThinkingLevel, number> = {
 
 const DEFAULT_EFFORT_MULTIPLIER = 0.94;
 
+export type CalibrationBoundary = "standard" | "high" | "frontier";
+
+export interface TierLadderOverride {
+  trivialCand?: CandidateRef;
+  lightCand?: CandidateRef;
+  smartCand?: CandidateRef;
+  frontierCand?: CandidateRef;
+}
+
+export interface TierPairInfo {
+  lightCand?: CandidateRef;
+  smartCand?: CandidateRef;
+  lightKey: string;
+  smartKey: string;
+}
+
+export interface TierLadder {
+  highPair: TierPairInfo;
+  standardPair?: TierPairInfo;
+  frontierPair?: TierPairInfo;
+}
+
+export interface EffectiveThresholds {
+  standardRiskThreshold: number;
+  highRiskThreshold: number;
+  frontierRiskThreshold: number;
+  state: CalibrationRecord;
+  standardState?: CalibrationRecord;
+  frontierState?: CalibrationRecord;
+}
+
 function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
@@ -29,20 +60,47 @@ export function formatCandidateKey(cand?: CandidateRef): string {
   return `${cand.provider}/${cand.model}${cand.thinkingLevel ? `@${cand.thinkingLevel}` : ""}`;
 }
 
-export function resolveProfileModelPair(config: RouterConfig): {
-  lightCand?: CandidateRef;
-  smartCand?: CandidateRef;
-  lightKey: string;
-  smartKey: string;
-} {
-  const lightCand = config.tiers.standard[0] ?? config.tiers.trivial[0];
-  const smartCand = config.tiers.complex[0] ?? config.tiers.frontier[0];
+function makePairInfo(lightCand?: CandidateRef, smartCand?: CandidateRef): TierPairInfo {
   return {
     lightCand,
     smartCand,
     lightKey: formatCandidateKey(lightCand),
     smartKey: formatCandidateKey(smartCand),
   };
+}
+
+export function resolveProfileModelPair(config: RouterConfig): TierPairInfo {
+  const lightCand = config.tiers.standard[0] ?? config.tiers.trivial[0];
+  const smartCand = config.tiers.complex[0] ?? config.tiers.frontier[0];
+  return makePairInfo(lightCand, smartCand);
+}
+
+/**
+ * Resolves the active tier ladder from config: `highPair` always exists, while
+ * `standardPair` (trivial=>standard) and `frontierPair` (complex=>frontier)
+ * are populated only when adjacent rungs point to distinct provider/model@effort pairs.
+ */
+export function resolveTierLadder(config: RouterConfig): TierLadder {
+  const trivial0 = config.tiers.trivial[0];
+  const standard0 = config.tiers.standard[0];
+  const complex0 = config.tiers.complex[0];
+  const frontier0 = config.tiers.frontier[0];
+
+  const highPair = makePairInfo(standard0 ?? trivial0, complex0 ?? frontier0);
+  const standardPair =
+    trivial0 &&
+    standard0 &&
+    formatCandidateKey(trivial0) !== formatCandidateKey(standard0)
+      ? makePairInfo(trivial0, standard0)
+      : undefined;
+  const frontierPair =
+    complex0 &&
+    frontier0 &&
+    formatCandidateKey(complex0) !== formatCandidateKey(frontier0)
+      ? makePairInfo(complex0, frontier0)
+      : undefined;
+
+  return { highPair, standardPair, frontierPair };
 }
 
 export function estimateModelStrength(
@@ -84,6 +142,11 @@ export function computeColdStartPrior(
   profile: ProfileConfig,
   lightCand?: CandidateRef,
   smartCand?: CandidateRef,
+  opts?: {
+    baseThreshold?: number;
+    minThreshold?: number;
+    maxThreshold?: number;
+  },
 ): { priorThreshold: number; targetFailureRate: number; estimatedRatio: number } {
   const targetFailureRate =
     profile.autoCalibrateTargetFailureRate ??
@@ -92,6 +155,13 @@ export function computeColdStartPrior(
       : profile.highRiskThreshold <= 0.55
         ? 0.07
         : 0.1);
+
+  const baseThreshold = opts?.baseThreshold ?? profile.highRiskThreshold;
+  const minThreshold = opts?.minThreshold ?? profile.autoCalibrateMinThreshold;
+  const maxThreshold = Math.max(
+    minThreshold,
+    opts?.maxThreshold ?? profile.autoCalibrateMaxThreshold,
+  );
 
   const lightEst = estimateModelStrength(config, lightCand);
   const smartEst = estimateModelStrength(config, smartCand);
@@ -117,13 +187,9 @@ export function computeColdStartPrior(
 
   const excess = Math.max(0, Math.min(1, (estimatedRatio - 0.55) / 0.45));
   const rawPrior =
-    profile.highRiskThreshold +
-    excess * 0.58 * Math.max(0, profile.autoCalibrateMaxThreshold - profile.highRiskThreshold);
-  const priorThreshold = clamp(
-    rawPrior,
-    profile.autoCalibrateMinThreshold,
-    profile.autoCalibrateMaxThreshold,
-  );
+    baseThreshold +
+    excess * 0.58 * Math.max(0, maxThreshold - baseThreshold);
+  const priorThreshold = clamp(rawPrior, minThreshold, maxThreshold);
 
   return {
     priorThreshold: round4(priorThreshold),
@@ -133,8 +199,9 @@ export function computeColdStartPrior(
 }
 
 /**
- * Per-(profile, lightModel, smartModel) risk threshold calibrator combining a capability-gap
- * cold-start prior with asymmetric online updates from light-tier escalations and clean turns.
+ * Per-(profile, boundary, lightModel, smartModel) risk threshold calibrator combining
+ * capability-gap cold-start priors with asymmetric online updates across 2-tier and
+ * multi-rung (3-tier / 4-tier) model ladders.
  */
 export class AutoCalibrator {
   private readonly states = new Map<string, CalibrationRecord>();
@@ -150,69 +217,114 @@ export class AutoCalibrator {
     }
   }
 
-  private resolvePair(overridePair?: {
-    lightCand?: CandidateRef;
-    smartCand?: CandidateRef;
-  }) {
-    if (overridePair) {
-      return {
-        lightCand: overridePair.lightCand,
-        smartCand: overridePair.smartCand,
-        lightKey: formatCandidateKey(overridePair.lightCand),
-        smartKey: formatCandidateKey(overridePair.smartCand),
-      };
+  private resolveLadder(overridePair?: TierLadderOverride): TierLadder {
+    if (!overridePair) {
+      return resolveTierLadder(this.config);
     }
-    return resolveProfileModelPair(this.config);
+
+    const highLight = overridePair.lightCand ?? overridePair.trivialCand;
+    const highSmart = overridePair.smartCand ?? overridePair.frontierCand;
+    const highPair = makePairInfo(highLight, highSmart);
+
+    const standardPair =
+      overridePair.trivialCand &&
+      overridePair.lightCand &&
+      formatCandidateKey(overridePair.trivialCand) !==
+        formatCandidateKey(overridePair.lightCand)
+        ? makePairInfo(overridePair.trivialCand, overridePair.lightCand)
+        : undefined;
+
+    const frontierPair =
+      overridePair.smartCand &&
+      overridePair.frontierCand &&
+      formatCandidateKey(overridePair.smartCand) !==
+        formatCandidateKey(overridePair.frontierCand)
+        ? makePairInfo(overridePair.smartCand, overridePair.frontierCand)
+        : undefined;
+
+    return { highPair, standardPair, frontierPair };
   }
 
-  getEffectiveThresholds(
-    profileName: string,
+  private getBoundaryBounds(
+    boundary: CalibrationBoundary,
     profile: ProfileConfig,
-    overridePair?: { lightCand?: CandidateRef; smartCand?: CandidateRef },
-  ): {
-    highRiskThreshold: number;
-    frontierRiskThreshold: number;
-    state: CalibrationRecord;
-  } {
-    const pair = this.resolvePair(overridePair);
-    const pairKey = `${profileName}::${pair.lightKey}=>${pair.smartKey}`;
-
-    if (!profile.autoCalibrate) {
-      const staticRecord: CalibrationRecord = {
-        pairKey,
-        profile: profileName,
-        lightKey: pair.lightKey,
-        smartKey: pair.smartKey,
-        baseThreshold: profile.highRiskThreshold,
-        priorThreshold: profile.highRiskThreshold,
-        effectiveThreshold: profile.highRiskThreshold,
-        targetFailureRate: profile.autoCalibrateTargetFailureRate ?? 0.03,
-        ewmaFailureRate: 0,
-        lightSamples: 0,
-        lightFailures: 0,
-        updatedAtMs: Date.now(),
-      };
-      return {
-        highRiskThreshold: profile.highRiskThreshold,
-        frontierRiskThreshold: profile.frontierRiskThreshold,
-        state: staticRecord,
-      };
+    highThreshold: number,
+  ): { baseThreshold: number; minThreshold: number; maxThreshold: number } {
+    if (boundary === "standard") {
+      const minThreshold = round4(
+        Math.max(0.08, profile.autoCalibrateMinThreshold * 0.6),
+      );
+      const maxThreshold = round4(
+        Math.max(minThreshold, Math.max(0.2, highThreshold - 0.06)),
+      );
+      const baseThreshold = round4(
+        clamp(
+          Math.max(0.12, profile.highRiskThreshold * 0.55),
+          minThreshold,
+          maxThreshold,
+        ),
+      );
+      return { baseThreshold, minThreshold, maxThreshold };
     }
 
+    if (boundary === "frontier") {
+      const minThreshold = round4(
+        Math.max(profile.autoCalibrateMinThreshold + 0.1, highThreshold + 0.08),
+      );
+      const maxThreshold = round4(
+        Math.max(
+          minThreshold,
+          Math.min(
+            0.95,
+            Math.max(
+              profile.frontierRiskThreshold,
+              profile.autoCalibrateMaxThreshold + 0.07,
+            ),
+          ),
+        ),
+      );
+      const baseThreshold = round4(
+        clamp(profile.frontierRiskThreshold, minThreshold, maxThreshold),
+      );
+      return { baseThreshold, minThreshold, maxThreshold };
+    }
+
+    return {
+      baseThreshold: profile.highRiskThreshold,
+      minThreshold: profile.autoCalibrateMinThreshold,
+      maxThreshold: Math.max(
+        profile.autoCalibrateMinThreshold,
+        profile.autoCalibrateMaxThreshold,
+      ),
+    };
+  }
+
+  private getOrCreateBoundaryState(
+    profileName: string,
+    profile: ProfileConfig,
+    boundary: CalibrationBoundary,
+    pair: TierPairInfo,
+    highThresholdRef: number,
+  ): CalibrationRecord {
+    const pairPrefix =
+      boundary === "high" ? profileName : `${profileName}@${boundary}`;
+    const pairKey = `${pairPrefix}::${pair.lightKey}=>${pair.smartKey}`;
     let rec = this.states.get(pairKey);
     if (!rec) {
+      const bounds = this.getBoundaryBounds(boundary, profile, highThresholdRef);
       const { priorThreshold, targetFailureRate } = computeColdStartPrior(
         this.config,
         profile,
         pair.lightCand,
         pair.smartCand,
+        bounds,
       );
       rec = {
         pairKey,
         profile: profileName,
         lightKey: pair.lightKey,
         smartKey: pair.smartKey,
-        baseThreshold: profile.highRiskThreshold,
+        baseThreshold: bounds.baseThreshold,
         priorThreshold,
         effectiveThreshold: priorThreshold,
         targetFailureRate,
@@ -224,36 +336,117 @@ export class AutoCalibrator {
       this.states.set(pairKey, rec);
       this.store?.upsertCalibrationState(rec);
     }
+    return rec;
+  }
 
-    const effectiveFrontier = round4(
-      Math.max(
-        profile.frontierRiskThreshold,
-        Math.min(0.95, rec.effectiveThreshold + 0.15),
-      ),
+  getEffectiveThresholds(
+    profileName: string,
+    profile: ProfileConfig,
+    overridePair?: TierLadderOverride,
+  ): EffectiveThresholds {
+    const ladder = this.resolveLadder(overridePair);
+    const highPair = ladder.highPair;
+    const highPairKey = `${profileName}::${highPair.lightKey}=>${highPair.smartKey}`;
+
+    if (!profile.autoCalibrate) {
+      const staticRecord: CalibrationRecord = {
+        pairKey: highPairKey,
+        profile: profileName,
+        lightKey: highPair.lightKey,
+        smartKey: highPair.smartKey,
+        baseThreshold: profile.highRiskThreshold,
+        priorThreshold: profile.highRiskThreshold,
+        effectiveThreshold: profile.highRiskThreshold,
+        targetFailureRate: profile.autoCalibrateTargetFailureRate ?? 0.03,
+        ewmaFailureRate: 0,
+        lightSamples: 0,
+        lightFailures: 0,
+        updatedAtMs: Date.now(),
+      };
+      return {
+        standardRiskThreshold: round4(profile.highRiskThreshold * 0.55),
+        highRiskThreshold: profile.highRiskThreshold,
+        frontierRiskThreshold: profile.frontierRiskThreshold,
+        state: staticRecord,
+      };
+    }
+
+    const highState = this.getOrCreateBoundaryState(
+      profileName,
+      profile,
+      "high",
+      highPair,
+      profile.highRiskThreshold,
     );
+    const highT = highState.effectiveThreshold;
+
+    let standardState: CalibrationRecord | undefined;
+    let standardRiskThreshold = round4(highT * 0.55);
+    if (ladder.standardPair) {
+      standardState = this.getOrCreateBoundaryState(
+        profileName,
+        profile,
+        "standard",
+        ladder.standardPair,
+        highT,
+      );
+      standardRiskThreshold = round4(
+        Math.min(standardState.effectiveThreshold, Math.max(0.05, highT - 0.06)),
+      );
+    }
+
+    let frontierState: CalibrationRecord | undefined;
+    let frontierRiskThreshold = round4(
+      Math.max(profile.frontierRiskThreshold, Math.min(0.95, highT + 0.15)),
+    );
+    if (ladder.frontierPair) {
+      frontierState = this.getOrCreateBoundaryState(
+        profileName,
+        profile,
+        "frontier",
+        ladder.frontierPair,
+        highT,
+      );
+      frontierRiskThreshold = round4(
+        Math.min(0.95, Math.max(frontierState.effectiveThreshold, highT + 0.08)),
+      );
+    }
+
     return {
-      highRiskThreshold: rec.effectiveThreshold,
-      frontierRiskThreshold: effectiveFrontier,
-      state: rec,
+      standardRiskThreshold,
+      highRiskThreshold: highT,
+      frontierRiskThreshold,
+      state: highState,
+      ...(standardState ? { standardState } : {}),
+      ...(frontierState ? { frontierState } : {}),
     };
   }
 
   recordLightOutcome(params: {
     profileName: string;
     profile: ProfileConfig;
+    boundary?: CalibrationBoundary;
     riskScore?: number;
     failed: boolean;
     weight?: number;
     nowMs?: number;
-    overridePair?: { lightCand?: CandidateRef; smartCand?: CandidateRef };
+    overridePair?: TierLadderOverride;
   }): CalibrationRecord | null {
     if (!params.profile.autoCalibrate) return null;
 
-    const { state: rec } = this.getEffectiveThresholds(
+    const boundary: CalibrationBoundary = params.boundary ?? "high";
+    const thresh = this.getEffectiveThresholds(
       params.profileName,
       params.profile,
       params.overridePair,
     );
+    const rec =
+      boundary === "standard"
+        ? thresh.standardState
+        : boundary === "frontier"
+          ? thresh.frontierState
+          : thresh.state;
+    if (!rec) return null;
 
     const w = clamp(params.weight ?? 1, 0.1, 1);
     const alpha = 0.08 * w;
@@ -265,8 +458,11 @@ export class AutoCalibrator {
       (1 - alpha) * rec.ewmaFailureRate + alpha * (params.failed ? 1 : 0),
     );
 
-    const minT = params.profile.autoCalibrateMinThreshold;
-    const maxT = params.profile.autoCalibrateMaxThreshold;
+    const { minThreshold: minT, maxThreshold: maxT } = this.getBoundaryBounds(
+      boundary,
+      params.profile,
+      thresh.highRiskThreshold,
+    );
 
     if (params.failed) {
       const lr = 1 / (1 + 0.02 * rec.lightSamples);

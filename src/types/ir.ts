@@ -175,6 +175,7 @@ export interface RoutingDecision {
   cascadeRetried?: boolean;
   riskScore?: number;
   effectiveRiskThreshold?: number;
+  effectiveFrontierThreshold?: number;
   selfHandled: boolean;
   selfAnswer?: string;
   failovers: number;

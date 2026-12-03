@@ -142,6 +142,16 @@ providers:
       #   inputPer1M: 3.0
       #   cachedInputPer1M: 0.75
       #   outputPer1M: 15.0
+      # gemini-4-neon:
+      #   contextWindow: 1048576
+      #   supportsVision: true
+      #   supportsTools: true
+      #   rpm: 5
+      #   tpm: 250000
+      #   rpd: 20
+      #   inputPer1M: 10.0
+      #   cachedInputPer1M: 2.5
+      #   outputPer1M: 40.0
 
   ollama:
     type: "openai"

@@ -63,6 +63,9 @@ function buildRouterHeaders(decision: RoutingDecision): Record<string, string> {
     ...(decision.effectiveRiskThreshold !== undefined
       ? { "X-Router-Risk-Threshold": String(decision.effectiveRiskThreshold) }
       : {}),
+    ...(decision.effectiveFrontierThreshold !== undefined
+      ? { "X-Router-Frontier-Threshold": String(decision.effectiveFrontierThreshold) }
+      : {}),
     "X-Router-Failovers": String(decision.failovers),
   };
 }

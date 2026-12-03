@@ -47,6 +47,8 @@ interface CliOpts {
   highModel?: string;
   highThinking?: ThinkingLevel;
   seedDecisionsDb?: string;
+  seedLightFrom?: string;
+  seedHighFrom?: string;
 }
 
 function parseThinkingLevelArg(raw: string | undefined): ThinkingLevel | undefined {
@@ -81,6 +83,8 @@ function parseCliArgs(argv: string[]): CliOpts {
   let highModel: string | undefined;
   let highThinking: ThinkingLevel | undefined;
   let seedDecisionsDb: string | undefined;
+  let seedLightFrom: string | undefined;
+  let seedHighFrom: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -117,6 +121,10 @@ function parseCliArgs(argv: string[]): CliOpts {
       highThinking = parseThinkingLevelArg(argv[++i]);
     } else if (a === "--seed-decisions" && argv[i + 1]) {
       seedDecisionsDb = argv[++i];
+    } else if (a === "--seed-light-from" && argv[i + 1]) {
+      seedLightFrom = argv[++i];
+    } else if (a === "--seed-high-from" && argv[i + 1]) {
+      seedHighFrom = argv[++i];
     }
   }
   return {
@@ -136,6 +144,8 @@ function parseCliArgs(argv: string[]): CliOpts {
     highModel,
     highThinking,
     seedDecisionsDb,
+    seedLightFrom,
+    seedHighFrom,
   };
 }
 
@@ -181,6 +191,57 @@ function seedDecisionsFromDb(targetDb: DatabaseSync, seedPath?: string): number 
         String(r.task_id),
         String(r.classification_json),
         Number(r.latency_ms),
+        Number(r.updated_at_ms),
+      );
+      if (Number(info.changes ?? 0) > 0) copied++;
+    }
+    return copied;
+  } catch {
+    return 0;
+  } finally {
+    srcDb.close();
+  }
+}
+
+function seedResponsesFromDb(
+  targetDb: DatabaseSync,
+  targetRole: "light" | "high",
+  spec?: string,
+): number {
+  if (!spec) return 0;
+  const match = spec.match(/^(.*?):(light|high)$/i);
+  const srcPath = match ? match[1] : spec;
+  const srcRole = match ? match[2].toLowerCase() : targetRole;
+  const abs = path.resolve(srcPath);
+  if (!fs.existsSync(abs)) return 0;
+
+  const srcDb = new DatabaseSync(abs, { readOnly: true });
+  try {
+    const rows = srcDb
+      .prepare(
+        `SELECT task_id, model_name, response_json, latency_ms, prompt_tokens, output_tokens, thinking_tokens, passed, grade_detail, updated_at_ms
+         FROM live_responses WHERE model_role = ?`,
+      )
+      .all(srcRole) as Array<Record<string, unknown>>;
+    const stmt = targetDb.prepare(
+      `INSERT OR IGNORE INTO live_responses (
+        task_id, model_role, model_name, response_json, latency_ms,
+        prompt_tokens, output_tokens, thinking_tokens, passed, grade_detail, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    let copied = 0;
+    for (const r of rows) {
+      const info = stmt.run(
+        String(r.task_id),
+        targetRole,
+        String(r.model_name),
+        String(r.response_json),
+        Number(r.latency_ms),
+        Number(r.prompt_tokens),
+        Number(r.output_tokens),
+        Number(r.thinking_tokens),
+        Number(r.passed),
+        String(r.grade_detail),
         Number(r.updated_at_ms),
       );
       if (Number(info.changes ?? 0) > 0) copied++;
@@ -390,7 +451,11 @@ function flushReportFiles(
   const absReport = path.resolve(reportPath);
   fs.writeFileSync(absReport, renderHardBenchmarkReport(reportData), "utf8");
 
-  const progressPath = path.resolve("data/benchmarks/hard-suite/progress.json");
+  const defaultDbAbs = path.resolve("data/benchmarks/hard-suite/hard-bench.db");
+  const progressPath =
+    opts?.dbPath && path.resolve(opts.dbPath) !== defaultDbAbs
+      ? path.resolve(`${opts.dbPath.replace(/\.db$/i, "")}.progress.json`)
+      : path.resolve("data/benchmarks/hard-suite/progress.json");
   fs.mkdirSync(path.dirname(progressPath), { recursive: true });
   fs.writeFileSync(progressPath, JSON.stringify(reportData, null, 2), "utf8");
   return reportData;
@@ -458,6 +523,18 @@ async function main(): Promise<void> {
   if (seeded > 0) {
     console.log(
       `[HardBench] Seeded ${seeded} cached decision-1 classifications from ${opts.seedDecisionsDb}`,
+    );
+  }
+  const seededLight = seedResponsesFromDb(db, "light", opts.seedLightFrom);
+  if (seededLight > 0) {
+    console.log(
+      `[HardBench] Seeded ${seededLight} cached light responses from ${opts.seedLightFrom}`,
+    );
+  }
+  const seededHigh = seedResponsesFromDb(db, "high", opts.seedHighFrom);
+  if (seededHigh > 0) {
+    console.log(
+      `[HardBench] Seeded ${seededHigh} cached high responses from ${opts.seedHighFrom}`,
     );
   }
   const pool = new ResilientGeminiPool(db, config);

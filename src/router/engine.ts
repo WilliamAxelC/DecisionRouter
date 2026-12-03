@@ -14,7 +14,11 @@ import type {
   SpecialistKind,
   ThinkingLevel,
 } from "../types/ir.js";
-import { AutoCalibrator } from "./auto-calibrator.js";
+import {
+  AutoCalibrator,
+  type CalibrationBoundary,
+  type EffectiveThresholds,
+} from "./auto-calibrator.js";
 import { verifyResponseStructurally } from "./cascade.js";
 import { extractFeatures, type RequestFeatures } from "./features.js";
 import {
@@ -83,13 +87,24 @@ function bumpTierUp(
 
 function mapRiskScoreToTier(
   riskScore: number,
+  standardThreshold: number,
   highThreshold: number,
   frontierThreshold: number,
 ): BaseTier {
   if (riskScore >= frontierThreshold) return "frontier";
   if (riskScore >= highThreshold) return "complex";
-  if (riskScore >= highThreshold * 0.55) return "standard";
+  if (riskScore >= standardThreshold) return "standard";
   return "trivial";
+}
+
+function calibrationBoundaryForTier(
+  tier: RoutingTier,
+  cal: Pick<EffectiveThresholds, "standardState" | "frontierState">,
+): CalibrationBoundary | null {
+  if (tier === "trivial") return cal.standardState ? "standard" : "high";
+  if (tier === "standard") return "high";
+  if (tier === "complex" && cal.frontierState) return "frontier";
+  return null;
 }
 
 async function* createSelfAnswerStream(
@@ -353,20 +368,18 @@ export class DecisionEngine {
     const cal = this.calibrator.getEffectiveThresholds(resolved.profileName, profile);
 
     const recordPrevLightSession = (failed: boolean): void => {
-      if (
-        session &&
-        (session.lastTier === "trivial" || session.lastTier === "standard") &&
-        !session.lastLightOutcomeRecorded
-      ) {
-        this.calibrator.recordLightOutcome({
-          profileName: session.lastProfile ?? resolved.profileName,
-          profile,
-          riskScore: session.lastRiskScore,
-          failed,
-          weight: 1.0,
-        });
-        session.lastLightOutcomeRecorded = true;
-      }
+      if (!session || session.lastLightOutcomeRecorded) return;
+      const boundary = calibrationBoundaryForTier(session.lastTier, cal);
+      if (!boundary) return;
+      this.calibrator.recordLightOutcome({
+        profileName: session.lastProfile ?? resolved.profileName,
+        profile,
+        boundary,
+        riskScore: session.lastRiskScore,
+        failed,
+        weight: 1.0,
+      });
+      session.lastLightOutcomeRecorded = true;
     };
 
     // Header override: X-Router-Tier
@@ -681,6 +694,7 @@ export class DecisionEngine {
       } else {
         chosenTier = mapRiskScoreToTier(
           riskScore,
+          cal.standardRiskThreshold,
           cal.highRiskThreshold,
           cal.frontierRiskThreshold,
         );
@@ -809,6 +823,9 @@ export class DecisionEngine {
         escalated,
         riskScore,
         effectiveRiskThreshold: cal.highRiskThreshold,
+        ...(cal.frontierState
+          ? { effectiveFrontierThreshold: cal.frontierRiskThreshold }
+          : {}),
         selfHandled: false,
         failovers: 0,
         selectedProvider: primary.provider,
@@ -991,13 +1008,23 @@ export class DecisionEngine {
     let finalResult = firstPass.result;
     let lightOutcomeRecorded = false;
 
-    // Non-streaming Cascade Verification Retry when a light-tier model outputs malformed/truncated/empty response
+    const calForVerify = this.calibrator.getEffectiveThresholds(
+      decision.profile,
+      profile,
+    );
+    const verifyBoundary = calibrationBoundaryForTier(decision.tier, calForVerify);
+    const canVerifyTier =
+      verifyBoundary !== null &&
+      (verifyBoundary !== "frontier" || profile.maxTier === "frontier");
+
+    // Non-streaming Cascade Verification Retry when a calibrated tier outputs malformed/truncated/empty response
     if (
       !req.stream &&
       finalResult.kind === "response" &&
       profile.cascadeVerifyEnabled &&
       decision.source !== "passthrough" &&
-      (decision.tier === "trivial" || decision.tier === "standard")
+      canVerifyTier &&
+      verifyBoundary
     ) {
       let cascadeReason: string | undefined;
       const structCheck = verifyResponseStructurally(req, finalResult.response);
@@ -1022,13 +1049,18 @@ export class DecisionEngine {
         this.calibrator.recordLightOutcome({
           profileName: decision.profile,
           profile,
+          boundary: verifyBoundary,
           riskScore: decision.riskScore,
           failed: true,
           weight: 1.0,
         });
         lightOutcomeRecorded = true;
 
-        const upgradeTier = bumpTierUp(decision.tier, profile.maxTier, "complex");
+        const upgradeTier = bumpTierUp(
+          decision.tier,
+          profile.maxTier,
+          decision.tier === "complex" ? "frontier" : "complex",
+        );
         const upgradeCandidates = this.getTierCandidates(
           upgradeTier,
           undefined,
@@ -1066,6 +1098,7 @@ export class DecisionEngine {
         this.calibrator.recordLightOutcome({
           profileName: decision.profile,
           profile,
+          boundary: verifyBoundary,
           riskScore: decision.riskScore,
           failed: false,
           weight: 0.5,

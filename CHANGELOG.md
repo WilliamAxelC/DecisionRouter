@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Multi-rung (`standard`, `high`, `frontier`) `AutoCalibrator` calibration (`resolveTierLadder`, `TierLadderOverride`, `CalibrationBoundary`) with independent SQLite-persisted boundary state, monotonic ordering (`frontierRiskThreshold >= highRiskThreshold + 0.08`), cascade verification on `complex` tiers, `X-Router-Frontier-Threshold` response header, and unit coverage in `tests/auto-calibrator.test.ts`.
+- Built-in `DEFAULT_PRICING` entries (`src/config/loader.ts`) for `gemini-3.5-flash-lite`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-4-carbon`, and `gemini-4-neon` (plus commented `gemini-4-neon` config in `config.example.yaml`).
+- Cross-DB response seeding (`--seed-light-from`, `--seed-high-from`), per-DB `*.progress.json` isolation, and `AutoCalibrator` threshold trace summaries in `bench/hard/run.ts` and `bench/hard/report.ts`.
+- Multi-rung ladder evaluation harness (`bench/hard/ladder.ts`, `pnpm bench:hard:ladder`) and `LADDER_BENCHMARK_REPORT.md`, plus `pnpm bench:hard:neon:acp` and `pnpm bench:hard:flash-lite-xhigh` scripts covering 80/80 live runs of `gemini-3.5-flash-lite` vs `gemini-4-hydrogen@XHIGH` and `gemini-4-hydrogen@MEDIUM` vs `gemini-4-neon@HIGH`.
 - Initial MVP of **DecisionRouter**: OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`) HTTP proxy with cross-protocol request/response/SSE translation across OpenAI, Anthropic, and Gemini upstreams.
 - Google AI Studio free-tier Gemini decision classifier with compact metadata + trimmed turn extraction, local RPM/RPD quota waterfall across models/keys, short-TTL decision cache, and silent heuristic fallback.
 - Cache-aware per-step switching (`shouldStayCacheSticky`), mid-tool-loop stickiness fast-path, and reactive escalation on consecutive tool errors, repeated tool loops, or user pushback.

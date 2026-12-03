@@ -56,6 +56,13 @@ export interface ApiTelemetryRow {
   quarantinedKeys: number;
 }
 
+export interface CalibratedThresholdSummary {
+  priorThreshold: number;
+  finalThreshold: number;
+  lightSamples: number;
+  lightFailures: number;
+}
+
 export interface HardBenchmarkReportData {
   generatedAt: string;
   totalTasks: number;
@@ -67,6 +74,7 @@ export interface HardBenchmarkReportData {
   highModel: string;
   decisionModel: string;
   backend?: string;
+  calibratedSummary?: CalibratedThresholdSummary;
   arms: ArmMetricsRow[];
   familyBreakdown: FamilyBreakdownRow[];
   apiTelemetry: ApiTelemetryRow[];
@@ -308,7 +316,7 @@ export function buildHardBenchmarkReportData(params: {
     profileName: string,
     label: string,
     useAutoCalibrator = false,
-  ): ArmMetricsRow => {
+  ): { row: ArmMetricsRow; calibratedSummary?: CalibratedThresholdSummary } => {
     const profile =
       config.profiles[profileName] ??
       config.profiles.auto ??
@@ -405,7 +413,7 @@ export function buildHardBenchmarkReportData(params: {
     }
 
     const meanLat = n > 0 ? lats.reduce((a, b) => a + b, 0) / n : 0;
-    return {
+    const row: ArmMetricsRow = {
       label,
       n,
       passed,
@@ -428,16 +436,34 @@ export function buildHardBenchmarkReportData(params: {
           ? Number((((highTotalCost - totalCost) / highTotalCost) * 100).toFixed(1))
           : 0,
     };
+
+    let calibratedSummary: CalibratedThresholdSummary | undefined;
+    if (calibrator && calPair) {
+      const calSnap = calibrator.getEffectiveThresholds(profileName, profile, calPair);
+      calibratedSummary = {
+        priorThreshold: calSnap.state.priorThreshold,
+        finalThreshold: calSnap.state.effectiveThreshold,
+        lightSamples: calSnap.state.lightSamples,
+        lightFailures: calSnap.state.lightFailures,
+      };
+    }
+
+    return { row, calibratedSummary };
   };
 
+  const calibratedRes = evaluateProfileArm(
+    "auto:quality",
+    "DecisionRouter v2 (auto:calibrated)",
+    true,
+  );
   const arms: ArmMetricsRow[] = [
     buildFixedArm(`Light-Only (${lightModel})`, "light", lightModel),
     buildFixedArm(`Smart-Only (${highModel})`, "high", highModel),
     buildOracleArm(),
-    evaluateProfileArm("auto:quality", "DecisionRouter v2 (auto:quality)"),
-    evaluateProfileArm("auto:balanced", "DecisionRouter v2 (auto:balanced)"),
-    evaluateProfileArm("auto:eco", "DecisionRouter v2 (auto:eco)"),
-    evaluateProfileArm("auto:quality", "DecisionRouter v2 (auto:calibrated)", true),
+    evaluateProfileArm("auto:quality", "DecisionRouter v2 (auto:quality)").row,
+    evaluateProfileArm("auto:balanced", "DecisionRouter v2 (auto:balanced)").row,
+    evaluateProfileArm("auto:eco", "DecisionRouter v2 (auto:eco)").row,
+    calibratedRes.row,
   ];
 
   const qProfile = config.profiles["auto:quality"] ?? config.profiles.auto;
@@ -532,6 +558,9 @@ export function buildHardBenchmarkReportData(params: {
     highModel,
     decisionModel,
     ...(backend ? { backend } : {}),
+    ...(calibratedRes.calibratedSummary
+      ? { calibratedSummary: calibratedRes.calibratedSummary }
+      : {}),
     arms,
     familyBreakdown,
     apiTelemetry,
@@ -553,6 +582,11 @@ export function renderHardBenchmarkReport(data: HardBenchmarkReportData): string
     `- **Live Models:** Classifier \`${data.decisionModel}\` (\`POST /v1beta/decisions\`) | Light \`${data.lightModel}\` | Smart \`${data.highModel}\``,
     ...(data.backend ? [`- **Backend:** \`${data.backend}\``] : []),
     `- **Live Completion Status:** Decision \`${data.decisionCompleted}/${data.totalTasks}\` | Light \`${data.lightCompleted}/${data.totalTasks}\` | Smart \`${data.highCompleted}/${data.totalTasks}\` | **Paired Graded Pairs:** \`${data.pairedCompleted}/${data.totalTasks} (${pctDone}%)\``,
+    ...(data.calibratedSummary
+      ? [
+          `- **AutoCalibrator (\`auto:calibrated\`):** prior \`${data.calibratedSummary.priorThreshold}\` → final \`${data.calibratedSummary.finalThreshold}\` (samples=\`${data.calibratedSummary.lightSamples}\`, failures=\`${data.calibratedSummary.lightFailures}\`)`,
+        ]
+      : []),
     ``,
   ];
 
@@ -565,7 +599,7 @@ export function renderHardBenchmarkReport(data: HardBenchmarkReportData): string
     lines.push(
       `## 1. End-to-End Live Comparison (${data.pairedCompleted} Completed Task Pairs)`,
       ``,
-      `| Arm / Profile | Accuracy | Hydrogen Retained | Regret | Bonus | Tier Split (\`self\` / \`light\` / \`cas\` / \`high\`) | Mean / p50 Latency | Speedup vs Hydrogen | Cost USD (Savings) |`,
+      `| Arm / Profile | Accuracy | Smart Retained | Regret | Bonus | Tier Split (\`self\` / \`light\` / \`cas\` / \`high\`) | Mean / p50 Latency | Speedup vs Smart | Cost USD (Savings) |`,
       `| --- | --- | --- | --- | --- | --- | --- | --- | --- |`,
     );
 
