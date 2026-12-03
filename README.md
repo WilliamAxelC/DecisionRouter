@@ -2,6 +2,8 @@
 
 A local-first, cross-protocol LLM model router HTTP proxy (`OpenAI` + `Anthropic` endpoints) that routes every LLM step using Google AI Studio's free Gemini tier, prompt-cache stickiness, automatic error escalation, and pre-stream circuit-breaker failover.
 
+> **Technical Whitepaper:** Read [WHITEPAPER.md](WHITEPAPER.md) for architecture details, `AutoCalibrator` threshold math, and full 84-task + 80-task live benchmarks.
+
 ## Features
 
 - **Dual Wire Protocols**: Exposes `POST /v1/chat/completions`, `GET /v1/models`, and `POST /v1/messages` with full cross-provider translation (text, images, tool calls, streaming SSE, and safe thinking-block handling).
@@ -18,12 +20,12 @@ A local-first, cross-protocol LLM model router HTTP proxy (`OpenAI` + `Anthropic
    pnpm build
    ```
 
-2. **Configure secrets and routing**:
+2. **Configure secrets and routing** (interactive TUI or manual copy):
    ```bash
    cp .env.example .env
-   cp config.example.yaml config.yaml
+   pnpm setup
    ```
-   Set `GEMINI_API_KEY` (for the free decision model) plus keys for whichever upstream providers you want to route to (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or local Ollama).
+   Or copy `config.example.yaml` to `config.yaml` and set `GEMINI_API_KEY` (for the free decision model) plus keys/ACP profiles for whichever upstream providers you want to route to (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, local Antigravity ACP, or local Ollama).
 
 3. **Start the proxy**:
    ```bash

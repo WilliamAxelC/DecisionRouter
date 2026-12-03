@@ -3,10 +3,10 @@
 ## Last updated
 - Date: 2026-12-03
 - Agent/model: Antigravity (Gemini 4 Neon High)
-- Branch @ commit: `main` (added `domain` specialist probe, warm ACP process reuse + per-profile failover, `AutoCalibrator` frontier cold-start anchor, live 3-tier hybrid `config.yaml`, and `decision-router setup` TUI)
+- Branch @ commit: `main` (added production technical whitepaper `WHITEPAPER.md` and linked it from `README.md`)
 
 ## Current state
-- **DecisionRouter v2 + Hybrid 3-Tier, Specialist & Warm ACP Routing** implemented in TypeScript (Node 22 + Hono + `node:sqlite`) and documented in [README.md](README.md), [DESIGN.md](DESIGN.md), [CHANGELOG.md](CHANGELOG.md), and [LADDER_BENCHMARK_REPORT.md](LADDER_BENCHMARK_REPORT.md):
+- **DecisionRouter v2 + Hybrid 3-Tier, Specialist & Warm ACP Routing** implemented in TypeScript (Node 22 + Hono + `node:sqlite`) and documented in [WHITEPAPER.md](WHITEPAPER.md), [README.md](README.md), [DESIGN.md](DESIGN.md), [CHANGELOG.md](CHANGELOG.md), and [LADDER_BENCHMARK_REPORT.md](LADDER_BENCHMARK_REPORT.md):
   - **`domain` Specialist Probe (`src/router/gemini-classifier.ts`, `src/router/engine.ts`)**: `POST /v1beta/decisions` includes a zero-extra-latency `domain` `choice` (`coding` / `math_reasoning` / `general`); requests classified as `complex` or `frontier` with `confidence >= 0.65` promote to `tiers.specialists.coding` / `reasoning` when configured, while low-risk requests remain on light tiers. Verified live via `pnpm cli test-route` (`dom=coding` -> `acp/claude-opus-5-5@HIGH`).
   - **Hardened `AcpAdapter` (`src/providers/acp-adapter.ts`, `src/server.ts`, `src/index.ts`)**: `WarmAcpWorker` reuses initialized `agy` stdio JSON-RPC child processes across sequential sessions (`idleTimeoutMs` default 120s), enforces `<= 1` concurrent call per profile, tracks per-profile `429`/`5xx`/`401` cooldowns & quarantines, fails over across `acpProfiles` (both non-streaming and pre-chunk streaming), exposes `getProfileStatus()` via `/_router/api/status`, and cleans up on shutdown.
   - **`AutoCalibrator` Tuning & Pricing (`src/router/auto-calibrator.ts`, `src/config/loader.ts`)**: `frontier` boundary cold-starts anchored at `profile.frontierRiskThreshold` (`0.78`) rather than boosting prematurely; fixed `estimateModelStrength` word boundaries so `gemini-*` names don't match `mini`; added `claude-opus-5-5` & `claude-sonnet-5-5` pricing defaults.

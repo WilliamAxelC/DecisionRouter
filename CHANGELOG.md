@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Production-ready technical whitepaper (`WHITEPAPER.md`, linked from `README.md`) covering DecisionRouter v2's per-step routing pipeline, `gemini-decision-1` multi-probe scoring, `AutoCalibrator` cold-start/EWMA adaptation, warm ACP resilience, and verified 84-task + 80-task live benchmarks.
 - Zero-extra-latency `domain` `choice` probe (`coding`, `math_reasoning`, `general`) in `GeminiDecisionClassifier.classifyViaDecisionsApi` (`src/router/gemini-classifier.ts`) promoting `complex`/`frontier` coding and reasoning requests to `tiers.specialists` (`src/router/engine.ts`).
 - Production `AcpAdapter` hardening (`src/providers/acp-adapter.ts`, `src/server.ts`, `src/index.ts`): `WarmAcpWorker` sequential process reuse across sessions, `<= 1` concurrency lock per ACP profile, per-profile `429`/`5xx`/`401` cooldown & quarantine tracking, automatic cross-profile failover (non-streaming and pre-chunk streaming), `/_router/api/status` `acpProfiles` reporting, and clean shutdown.
 - Built-in `DEFAULT_PRICING` entries (`src/config/loader.ts`) for `claude-opus-5-5` and `claude-sonnet-5-5`.
