@@ -1,10 +1,12 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { maskSecret } from "../config/env-file.js";
 import { interpolateEnv } from "../config/loader.js";
 import { RouterConfigSchema, type RouterConfig } from "../config/schema.js";
 import { findCommandOnPath, resolveAcpBinary } from "../providers/acp-adapter.js";
+import { joinUrl } from "../providers/base.js";
 import {
   AutoCalibrator,
   estimateModelStrength,
@@ -43,6 +45,7 @@ export interface WizardAcpAgent {
   args: string[];
   profiles: string[];
   cwd?: string;
+  env: Record<string, string>;
   thinkingSuffix: boolean;
   availability: AcpAvailability;
   foundProfiles?: string[];
@@ -178,6 +181,112 @@ export const ACP_AGENT_TEMPLATES: AcpAgentTemplate[] = [
   },
 ];
 
+export interface ExtraAcpAgentPreset {
+  id: string;
+  label: string;
+  defaultCommand: string;
+  defaultArgs: string[];
+  directCommands: string[];
+  installDirNames?: string[];
+  relativeExe?: string;
+  workingSubdir?: string;
+  secretSubdir?: string;
+  pythonNoUserSite?: boolean;
+  thinkingSuffix: boolean;
+  defaultModels: string[];
+}
+
+export const EXTRA_ACP_AGENT_PRESETS: ExtraAcpAgentPreset[] = [
+  {
+    id: "noc-cowork",
+    label: "NOC Cowork (qwenpaw acp)",
+    defaultCommand: "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+    defaultArgs: ["acp", "--agent", "default"],
+    directCommands: ["noc-cowork"],
+    installDirNames: ["NOC Cowork"],
+    relativeExe: "Scripts\\qwenpaw.exe",
+    workingSubdir: ".noccowork",
+    secretSubdir: ".noccowork.secret",
+    pythonNoUserSite: true,
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "gdeclaw",
+    label: "GDEClaw (qwenpaw acp)",
+    defaultCommand: "D:\\Program Files\\GDEClaw\\Scripts\\qwenpaw.exe",
+    defaultArgs: ["acp", "--agent", "default"],
+    directCommands: ["gdeclaw"],
+    installDirNames: ["GDEClaw"],
+    relativeExe: "Scripts\\qwenpaw.exe",
+    workingSubdir: ".gdeclaw",
+    secretSubdir: ".gdeclaw.secret",
+    pythonNoUserSite: true,
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "csio-codev",
+    label: "CSIO CoDev Studio (qwenpaw acp)",
+    defaultCommand: "D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\qwenpaw.exe",
+    defaultArgs: ["acp", "--agent", "default"],
+    directCommands: ["csio-codev"],
+    installDirNames: ["CSIO_CoDev_Studio", "CSIO CoDev Studio"],
+    relativeExe: "Scripts\\qwenpaw.exe",
+    workingSubdir: ".saworkbench",
+    secretSubdir: ".saworkbench.secret",
+    pythonNoUserSite: true,
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "qwenpaw",
+    label: "QwenPaw / CoPaw ACP",
+    defaultCommand: "qwenpaw",
+    defaultArgs: ["acp", "--agent", "default"],
+    directCommands: ["qwenpaw", "copaw"],
+    pythonNoUserSite: true,
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "kimi",
+    label: "Kimi CLI ACP",
+    defaultCommand: "kimi",
+    defaultArgs: ["acp"],
+    directCommands: ["kimi"],
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "kiro-cli",
+    label: "Kiro CLI ACP",
+    defaultCommand: "kiro-cli",
+    defaultArgs: ["acp"],
+    directCommands: ["kiro-cli"],
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "auggie",
+    label: "Auggie ACP",
+    defaultCommand: "auggie",
+    defaultArgs: ["--acp"],
+    directCommands: ["auggie"],
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "cline",
+    label: "Cline ACP",
+    defaultCommand: "cline",
+    defaultArgs: ["--acp"],
+    directCommands: ["cline"],
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+];
+
 export interface WizardPreflightReport {
   ok: boolean;
   requiredMissingKeys: string[];
@@ -217,21 +326,211 @@ function checkCommandExists(
   return Boolean(findCommandOnPath(trimmed, env, platform));
 }
 
+function findExtraPresetCommand(
+  preset: ExtraAcpAgentPreset,
+  opts?: {
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    homeDir?: string;
+    extraSearchRoots?: string[];
+  },
+): { command: string; found: boolean } {
+  const env = opts?.env ?? process.env;
+  const platform = opts?.platform ?? process.platform;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+
+  for (const cmd of preset.directCommands) {
+    if (checkCommandExists(cmd, env, platform)) {
+      return { command: cmd, found: true };
+    }
+  }
+
+  if (preset.installDirNames && preset.relativeExe) {
+    const searchRoots: string[] = [...(opts?.extraSearchRoots ?? [])];
+    if (platform === "win32") {
+      searchRoots.push(
+        "D:\\Program Files",
+        "C:\\Program Files",
+        env.ProgramFiles ?? "",
+        env["ProgramFiles(x86)"] ?? "",
+        env.LOCALAPPDATA ? pathApi.join(env.LOCALAPPDATA, "Programs") : "",
+      );
+    }
+    const relNormalized = preset.relativeExe.replace(/[\\/]/g, path.sep);
+    for (const root of searchRoots) {
+      if (!root) continue;
+      for (const dirName of preset.installDirNames) {
+        const candidate = path.join(root, dirName, relNormalized);
+        if (fs.existsSync(candidate)) {
+          return { command: candidate, found: true };
+        }
+      }
+    }
+  }
+
+  return { command: preset.defaultCommand, found: false };
+}
+
+function buildPresetEnv(
+  preset: ExtraAcpAgentPreset,
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const envMap: Record<string, string> = {};
+  if (preset.workingSubdir) {
+    envMap.QWENPAW_WORKING_DIR = pathApi.join(homeDir, preset.workingSubdir);
+  }
+  if (preset.secretSubdir) {
+    envMap.QWENPAW_SECRET_DIR = pathApi.join(homeDir, preset.secretSubdir);
+  }
+  if (preset.pythonNoUserSite) {
+    envMap.PYTHONNOUSERSITE = "1";
+  }
+  return envMap;
+}
+
 /**
- * Passively discovers built-in ACP agent availability on PATH / ~/.local/bin in <50ms
- * (no subprocess spawning).
+ * Instantiates a WizardAcpAgent pre-populated from `EXTRA_ACP_AGENT_PRESETS`
+ * (e.g., NOC Cowork, GDEClaw, CSIO CoDev Studio, QwenPaw, Kimi, Kiro, Auggie, Cline).
+ */
+export function buildAcpAgentFromExtraPreset(
+  presetId: string,
+  opts?: {
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    extraSearchRoots?: string[];
+  },
+): WizardAcpAgent | null {
+  const preset = EXTRA_ACP_AGENT_PRESETS.find((p) => p.id === presetId);
+  if (!preset) return null;
+  const platform = opts?.platform ?? process.platform;
+  const homeDir = opts?.homeDir ?? os.homedir();
+  const resolved = findExtraPresetCommand(preset, {
+    env: opts?.env,
+    platform,
+    homeDir,
+    extraSearchRoots: opts?.extraSearchRoots,
+  });
+  return {
+    id: preset.id,
+    templateId: preset.id,
+    usesProfiles: false,
+    label: preset.label,
+    enabled: resolved.found,
+    command: resolved.command,
+    args: [...preset.defaultArgs],
+    profiles: [],
+    env: buildPresetEnv(preset, homeDir, platform),
+    thinkingSuffix: preset.thinkingSuffix,
+    availability: resolved.found ? "bin" : "missing",
+    models: [...preset.defaultModels],
+    probed: false,
+    custom: true,
+  };
+}
+
+/**
+ * Probes any OpenAI-compatible `/models` endpoint cleanly with timeout and `AbortSignal`.
+ */
+export async function probeOpenAICompatModels(opts: {
+  baseUrl: string;
+  apiKey?: string;
+  authHeader?: string;
+  authPrefix?: string;
+  headers?: Record<string, string>;
+  queryParams?: Record<string, string>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  cancelled?: boolean;
+  models: string[];
+  error?: string;
+  latencyMs: number;
+}> {
+  const t0 = performance.now();
+  if (opts.signal?.aborted) {
+    return { ok: false, cancelled: true, models: [], error: "Cancelled", latencyMs: 0 };
+  }
+  const ac = new AbortController();
+  const timeoutMs = opts.timeoutMs ?? 4_000;
+  const timer = setTimeout(
+    () => ac.abort(new Error(`Timed out after ${timeoutMs}ms`)),
+    timeoutMs,
+  );
+  timer.unref?.();
+  const onParentAbort = () => ac.abort(new Error("Cancelled"));
+  opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  try {
+    const url = joinUrl(opts.baseUrl, "/models", opts.queryParams);
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    if (opts.apiKey?.trim()) {
+      const hdrName = opts.authHeader ?? "authorization";
+      const prefix =
+        opts.authPrefix !== undefined
+          ? opts.authPrefix
+          : opts.authHeader
+            ? ""
+            : "Bearer ";
+      headers[hdrName] = `${prefix}${opts.apiKey.trim()}`;
+    }
+    const res = await fetch(url, { headers, signal: ac.signal });
+    if (!res.ok) {
+      return {
+        ok: false,
+        models: [],
+        error: `HTTP ${res.status}`,
+        latencyMs: Math.round(performance.now() - t0),
+      };
+    }
+    const json = (await res.json()) as { data?: Array<{ id?: unknown }> };
+    const models = (json.data ?? [])
+      .map((m) => String(m.id ?? "").trim())
+      .filter(Boolean);
+    return {
+      ok: true,
+      models,
+      latencyMs: Math.round(performance.now() - t0),
+    };
+  } catch (err) {
+    const cancelled = Boolean(opts.signal?.aborted);
+    return {
+      ok: false,
+      cancelled,
+      models: [],
+      error: cancelled
+        ? "Cancelled by user"
+        : err instanceof Error
+          ? err.message
+          : String(err),
+      latencyMs: Math.round(performance.now() - t0),
+    };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+/**
+ * Passively discovers built-in ACP agent availability (and installed QwenPaw/lesser-known ACP
+ * presets on disk/PATH) in <50ms without spawning subprocesses.
  */
 export function discoverAcpAgentTemplates(opts?: {
   binDir?: string;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  extraSearchRoots?: string[];
 }): WizardAcpAgent[] {
   const env = opts?.env ?? process.env;
   const platform = opts?.platform ?? process.platform;
+  const homeDir = opts?.homeDir ?? os.homedir();
   const hasNpx = Boolean(findCommandOnPath("npx", env, platform));
 
-  return ACP_AGENT_TEMPLATES.map((tpl) => {
+  const core: WizardAcpAgent[] = ACP_AGENT_TEMPLATES.map((tpl) => {
     if (tpl.usesProfiles) {
       const foundProfiles: string[] = [];
       for (const prof of DEFAULT_AGY_PROFILES) {
@@ -249,6 +548,7 @@ export function discoverAcpAgentTemplates(opts?: {
         command: tpl.defaultCommand,
         args: [...tpl.defaultArgs],
         profiles: foundProfiles.length > 0 ? foundProfiles : ["agy"],
+        env: {},
         thinkingSuffix: tpl.thinkingSuffix,
         availability: foundProfiles.length > 0 ? "bin" : "missing",
         foundProfiles,
@@ -275,6 +575,7 @@ export function discoverAcpAgentTemplates(opts?: {
         command: directFound,
         args: tpl.npxPackage ? [] : [...tpl.defaultArgs],
         profiles: [],
+        env: {},
         thinkingSuffix: tpl.thinkingSuffix,
         availability: "bin",
         models: [...tpl.defaultModels],
@@ -292,6 +593,7 @@ export function discoverAcpAgentTemplates(opts?: {
         command: "npx",
         args: ["-y", tpl.npxPackage],
         profiles: [],
+        env: {},
         thinkingSuffix: tpl.thinkingSuffix,
         availability: "npx",
         models: [...tpl.defaultModels],
@@ -308,12 +610,43 @@ export function discoverAcpAgentTemplates(opts?: {
       command: tpl.defaultCommand,
       args: [...tpl.defaultArgs],
       profiles: [],
+      env: {},
       thinkingSuffix: tpl.thinkingSuffix,
       availability: "missing",
       models: [...tpl.defaultModels],
       probed: false,
     };
   });
+
+  // Auto-surface any installed QwenPaw/lesser-known ACP agents detected on disk/PATH
+  for (const preset of EXTRA_ACP_AGENT_PRESETS) {
+    const resolved = findExtraPresetCommand(preset, {
+      env,
+      platform,
+      homeDir,
+      extraSearchRoots: opts?.extraSearchRoots,
+    });
+    if (resolved.found) {
+      core.push({
+        id: preset.id,
+        templateId: preset.id,
+        usesProfiles: false,
+        label: preset.label,
+        enabled: false,
+        command: resolved.command,
+        args: [...preset.defaultArgs],
+        profiles: [],
+        env: buildPresetEnv(preset, homeDir, platform),
+        thinkingSuffix: preset.thinkingSuffix,
+        availability: "bin",
+        models: [...preset.defaultModels],
+        probed: false,
+        custom: true,
+      });
+    }
+  }
+
+  return core;
 }
 
 function getEnvKeyValue(
@@ -472,6 +805,11 @@ export function createSetupWizardState(opts: {
         const args = Array.isArray(pObj.acpArgs)
           ? pObj.acpArgs.map((x) => String(x))
           : undefined;
+        const rawEnvObj = asObj(pObj.acpEnv);
+        const parsedEnv: Record<string, string> = {};
+        for (const [ek, ev] of Object.entries(rawEnvObj)) {
+          if (typeof ev === "string") parsedEnv[ek] = ev;
+        }
         const existingIdx = acpAgents.findIndex(
           (a) => a.id === pid || (pid === "acp" && a.id === "agy"),
         );
@@ -483,6 +821,7 @@ export function createSetupWizardState(opts: {
           if (args) target.args = args;
           if (profs.length > 0) target.profiles = profs;
           if (typeof pObj.acpCwd === "string") target.cwd = pObj.acpCwd;
+          if (Object.keys(parsedEnv).length > 0) target.env = parsedEnv;
           if (typeof pObj.acpThinkingSuffix === "boolean") {
             target.thinkingSuffix = pObj.acpThinkingSuffix;
           }
@@ -496,6 +835,7 @@ export function createSetupWizardState(opts: {
             args: args ?? [],
             profiles: profs,
             cwd: typeof pObj.acpCwd === "string" ? pObj.acpCwd : undefined,
+            env: parsedEnv,
             thinkingSuffix: Boolean(pObj.acpThinkingSuffix),
             availability: checkCommandExists(cmd ?? pid) ? "bin" : "missing",
             models: modelIds.length > 0 ? modelIds : ["default"],
@@ -894,6 +1234,7 @@ export function buildConfigFromWizardDraft(
               ...(agent.profiles.length > 0 ? { acpProfiles: agent.profiles } : {}),
             }),
         ...(agent.cwd ? { acpCwd: agent.cwd } : {}),
+        ...(Object.keys(agent.env).length > 0 ? { acpEnv: agent.env } : {}),
         acpThinkingSuffix: agent.thinkingSuffix,
         timeoutMs: 300_000,
         acpDangerouslySkipPermissions: false,
@@ -1565,12 +1906,21 @@ export function renderSetupWizardBody(
     );
     navHint = "[Enter] Select + Next ->   [f] Re-scan   [b/Esc] Back   [?] Help";
   } else if (draft.step === "acp") {
-    boxTitle = `Step 2a: ACP Agents (1-${draft.acpAgents.length})`;
+    const totalAcp = draft.acpAgents.length;
+    const listCap = Math.max(4, innerCap - 6);
+    let acpStart = 0;
+    if (totalAcp > listCap) {
+      acpStart = Math.max(
+        0,
+        Math.min(draft.acpIdx - Math.floor(listCap / 2), totalAcp - listCap),
+      );
+    }
+    const acpEnd = Math.min(totalAcp, acpStart + listCap);
+    boxTitle = `Step 2a: ACP Agents (${acpStart + 1}-${acpEnd} of ${totalAcp})`;
     inner.push(
       "Toggle ACP CLIs ([Space]), configure ([Enter]), probe models ([p]):",
     );
     inner.push(hr);
-    const listCap = Math.max(4, innerCap - 6);
     const rows = renderListSlice(
       draft.acpAgents,
       draft.acpIdx,
@@ -1598,8 +1948,9 @@ export function renderSetupWizardBody(
     inner.push(hr);
 
     const focused = draft.acpAgents[draft.acpIdx];
+    const envCount = focused ? Object.keys(focused.env).length : 0;
     const cmdLine = focused
-      ? `Cmd: ${focused.command} ${focused.args.join(" ")}${focused.profiles.length > 0 ? ` (prof: ${focused.profiles.join(",")})` : ""}`
+      ? `Cmd: ${focused.command} ${focused.args.join(" ")}${focused.profiles.length > 0 ? ` (prof: ${focused.profiles.join(",")})` : ""}${envCount > 0 ? ` [Env:${envCount}]` : ""}`
       : "";
     const mdlLine = focused
       ? focused.probeNote
@@ -1609,7 +1960,7 @@ export function renderSetupWizardBody(
     inner.push(cmdLine);
     inner.push(mdlLine);
     inner.push(
-      `Enabled: ${draft.acpAgents.filter((a) => a.enabled).length} ACP  |  [a] Add Custom  [m] Models  [p] Probe  [x] Del`,
+      `Enabled: ${draft.acpAgents.filter((a) => a.enabled).length} ACP | [a] Add  [v] Env  [m] Models  [p] Probe  [x] Del`,
     );
     navHint =
       draft.sourceMode === "hybrid"
@@ -1676,7 +2027,7 @@ export function renderSetupWizardBody(
     inner.push(line1);
     inner.push(line2);
     inner.push(
-      `Enabled: ${draft.apiProviders.filter((p) => p.enabled).length} API  |  [a] Add Custom  [e] Edit URL  [m] Models  [p] Probe`,
+      `Enabled: ${draft.apiProviders.filter((p) => p.enabled).length} API | [a] Add  [e] Edit  [h] Auth/Hdr  [m] Models  [p] Probe`,
     );
     navHint = "[n] Next: 3 Tiers ->   [b/Esc] Back   [f] Re-scan   [?] Help";
   } else if (draft.step === "tiers") {

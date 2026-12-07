@@ -68,22 +68,25 @@ import {
   PROVIDER_CATALOG,
   writeSetupConfig,
   type ClassifierSetupMode,
-  type CustomProviderWizardSpec,
   type EnvDiscoveryResult,
 } from "./setup.js";
 import {
   ACP_AGENT_TEMPLATES,
   autoPopulateTiersFromDraft,
+  buildAcpAgentFromExtraPreset,
   buildConfigFromWizardDraft,
   createSetupWizardState,
   discoverAcpAgentTemplates,
   doesCandidateSupportThinking,
+  EXTRA_ACP_AGENT_PRESETS,
   getEnabledBackendsCount,
   getWizardEnabledPool,
   getWizardStepsForSource,
+  probeOpenAICompatModels,
   renderSetupWizardBody,
   type AcpAvailability,
   type SetupWizardState,
+  type WizardAcpAgent,
   type WizardClassifierKind,
   type WizardSourceMode,
 } from "./setup-wizard.js";
@@ -1302,6 +1305,7 @@ export async function runControlCenterTui(opts?: {
   let running = true;
   let polling = false;
   let modalLock = false;
+  let activeAbortController: AbortController | null = null;
   let savedSuccessfully = false;
   let pausedChecklistModal: Extract<TuiModal, { kind: "checklist" }> | null = null;
 
@@ -1360,6 +1364,8 @@ export async function runControlCenterTui(opts?: {
         if (!existing.enabled && fresh.usesProfiles && fresh.foundProfiles?.length) {
           existing.profiles = fresh.foundProfiles;
         }
+      } else if (!existing) {
+        state.wizard.acpAgents.push(fresh);
       }
     }
 
@@ -1421,13 +1427,25 @@ export async function runControlCenterTui(opts?: {
 
   const runAsyncAction = async (
     busyMsg: string,
-    fn: () => Promise<void>,
+    fn: (signal: AbortSignal, setBusy: (msg: string) => void) => Promise<void>,
+    opts?: { cancellable?: boolean },
   ) => {
     modalLock = true;
-    state.busyMessage = busyMsg;
+    const ac = new AbortController();
+    if (opts?.cancellable) {
+      activeAbortController = ac;
+    }
+    const formatMsg = (msg: string) =>
+      opts?.cancellable ? `${msg} [Esc: cancel]` : msg;
+    state.busyMessage = formatMsg(busyMsg);
     draw();
     try {
-      await fn();
+      await fn(ac.signal, (nextMsg) => {
+        if (!ac.signal.aborted) {
+          state.busyMessage = formatMsg(nextMsg);
+          draw();
+        }
+      });
     } catch (err) {
       setToast(
         "error",
@@ -1435,6 +1453,9 @@ export async function runControlCenterTui(opts?: {
         6500,
       );
     } finally {
+      if (activeAbortController === ac) {
+        activeAbortController = null;
+      }
       state.busyMessage = undefined;
       modalLock = false;
       await refreshRuntimeData();
@@ -1497,11 +1518,12 @@ export async function runControlCenterTui(opts?: {
       state.tab === "setup"
         ? [
             "Setup Wizard Shortcuts:",
-            "  n / b / Esc  : Next step / Previous step",
+            "  n / b / Esc  : Next step / Previous step (Esc cancels active probe)",
             "  Space        : Toggle checkbox / radio / Coding Specialist",
             "  Enter        : Configure item / Pick tier model / Run CTA",
             "  Left / Right : Cycle Tier Mapping Layout or Default Profile",
-            "  a / e / m / p: Add custom / Edit form / Pick models / Probe live",
+            "  a / v / h    : Add preset / ACP Env vars / API Auth+Headers",
+            "  e / m / p    : Edit URL+Args / Pick models / Probe live",
             "  t / f / x / r: Cycle thinking / +Fallback / Pop / Auto-fill tiers",
           ]
         : [
@@ -1528,8 +1550,9 @@ export async function runControlCenterTui(opts?: {
     draw();
   };
 
-  const openWizardAcpForm = (agentIndex?: number) => {
+  const openWizardAcpForm = (agentIndex?: number, prefill?: WizardAcpAgent) => {
     const agent = agentIndex !== undefined ? state.wizard.acpAgents[agentIndex] : undefined;
+    const src = agent ?? prefill;
     const isAgyPool = Boolean(
       agent && !agent.custom && (agent.usesProfiles || agent.templateId === "agy"),
     );
@@ -1581,31 +1604,35 @@ export async function runControlCenterTui(opts?: {
       state.modal = {
         kind: "form",
         id: "wizard-acp-form",
-        title: agent ? `Configure ACP Agent: ${agent.id}` : "Add Custom ACP Agent",
-        subtitle: "Any ACP-compatible CLI or stdio wrapper (command + args + models)",
+        title: agent
+          ? `Configure ACP Agent: ${agent.id}`
+          : src
+            ? `Add ACP Preset: ${src.id}`
+            : "Add Custom ACP Agent",
+        subtitle: "Any ACP-compatible CLI or stdio wrapper (press [v] later for env)",
         fields: [
           {
             key: "id",
             label: "Agent ID",
-            value: agent?.id ?? "",
-            placeholder: "e.g. claude-code, my-agent",
+            value: src?.id ?? "",
+            placeholder: "e.g. noc-cowork, claude-code, my-agent",
           },
           {
             key: "command",
             label: "Command",
-            value: agent?.command ?? "",
-            placeholder: "e.g. npx, opencode, /usr/local/bin/agent",
+            value: src?.command ?? "",
+            placeholder: "e.g. D:\\Program Files\\...\\qwenpaw.exe, npx",
           },
           {
             key: "args",
             label: "Args",
-            value: agent ? agent.args.join(" ") : "acp",
-            placeholder: "e.g. -y @zed-industries/claude-agent-acp",
+            value: src ? src.args.join(" ") : "acp",
+            placeholder: "e.g. acp --agent default",
           },
           {
             key: "models",
             label: "Models",
-            value: agent ? agent.models.join(", ") : "default",
+            value: src ? src.models.join(", ") : "default",
             placeholder: "model-1, model-2 (or [p] Probe after save)",
           },
           {
@@ -1613,7 +1640,7 @@ export async function runControlCenterTui(opts?: {
             label: "Think Sfx",
             kind: "enum",
             options: ["no", "yes"],
-            value: agent?.thinkingSuffix ? "yes" : "no",
+            value: src?.thinkingSuffix ? "yes" : "no",
           },
         ],
         focusIndex: 0,
@@ -1621,9 +1648,182 @@ export async function runControlCenterTui(opts?: {
         meta: {
           mode: "generic",
           index: agentIndex !== undefined ? String(agentIndex) : "-1",
+          ...(prefill?.templateId ? { templateId: prefill.templateId } : {}),
+          ...(prefill && Object.keys(prefill.env).length > 0
+            ? { presetEnvJson: JSON.stringify(prefill.env) }
+            : {}),
         },
       };
     }
+    draw();
+  };
+
+  const openWizardAcpAddPicker = () => {
+    const discovered = discoverAcpAgentTemplates();
+    const discMap = new Map(discovered.map((d) => [d.id, d]));
+    state.modal = {
+      kind: "select",
+      id: "wizard-acp-add-preset",
+      title: "Add ACP Agent (Preset or Custom)",
+      subtitle: "Pick a QwenPaw / CLI ACP target or configure a blank custom CLI:",
+      options: [
+        {
+          label: "Blank Custom ACP Agent (any command + args + env)",
+          hint: "custom stdio ACP",
+          value: "__blank__",
+        },
+        ...EXTRA_ACP_AGENT_PRESETS.map((p) => {
+          const hit = discMap.get(p.id);
+          return {
+            label: p.label,
+            hint: hit?.availability === "bin" ? "ready on disk/PATH" : p.defaultCommand,
+            value: p.id,
+          };
+        }),
+      ],
+      selectedIndex: 0,
+    };
+    draw();
+  };
+
+  const openWizardAcpEnvForm = (agentIndex: number) => {
+    const agent = state.wizard.acpAgents[agentIndex];
+    if (!agent) return;
+    const entries = Object.entries(agent.env).slice(0, 4);
+    const fields: Extract<TuiModal, { kind: "form" }>["fields"] = entries.map(
+      ([k, v]) => ({
+        key: `var:${k}`,
+        label: k.length > 11 ? k.slice(-11) : k,
+        value: v,
+        placeholder: "(empty removes var)",
+      }),
+    );
+    fields.push({
+      key: "__add__",
+      label: "Set/Del Var",
+      value: "",
+      placeholder: "KEY=VALUE (or KEY= to remove)",
+    });
+    const extraCount = Math.max(0, Object.keys(agent.env).length - entries.length);
+    state.modal = {
+      kind: "form",
+      id: "wizard-acp-env-form",
+      title: `ACP Environment Vars: ${agent.id}`,
+      subtitle:
+        extraCount > 0
+          ? `Showing ${entries.length} of ${entries.length + extraCount} vars; use Set/Del for others`
+          : "Isolated workspace/secret/PATH vars for this ACP child process",
+      fields,
+      focusIndex: entries.length > 0 ? 0 : fields.length - 1,
+      buttonIndex: 0,
+      meta: { index: String(agentIndex) },
+    };
+    draw();
+  };
+
+  const openWizardApiHeadersForm = (provIndex: number) => {
+    const prov = state.wizard.apiProviders[provIndex];
+    if (!prov) return;
+    const qpStr = prov.queryParams
+      ? Object.entries(prov.queryParams)
+          .map(([k, v]) => `${k}=${v}`)
+          .join("&")
+      : "";
+    const hdrStr = prov.headers
+      ? Object.entries(prov.headers)
+          .map(([k, v]) => `${k}:${v}`)
+          .join("; ")
+      : "";
+    state.modal = {
+      kind: "form",
+      id: "wizard-api-headers-form",
+      title: `Auth Header & Params: ${prov.id}`,
+      subtitle: "Configure custom gateway headers, query params (e.g. api-version)",
+      fields: [
+        {
+          key: "authHeader",
+          label: "Auth Header",
+          value: prov.authHeader ?? "",
+          placeholder: "(blank = Authorization, or e.g. api-key)",
+        },
+        {
+          key: "authPrefix",
+          label: "Auth Prefix",
+          value: prov.authPrefix ?? "",
+          placeholder: "(blank = Bearer, or '\"\"' for raw key)",
+        },
+        {
+          key: "queryParams",
+          label: "QueryParams",
+          value: qpStr,
+          placeholder: "api-version=2024-10-21",
+        },
+        {
+          key: "headers",
+          label: "Headers",
+          value: hdrStr,
+          placeholder: "X-Title:DecisionRouter; HTTP-Referer:...",
+        },
+      ],
+      focusIndex: 0,
+      buttonIndex: 0,
+      meta: { index: String(provIndex) },
+    };
+    draw();
+  };
+
+  const openModelsCustomProviderForm = (existingId?: string) => {
+    const rawProv = existingId
+      ? asObj(asObj(state.rawConfig.providers)[existingId])
+      : undefined;
+    const keyRef = String(rawProv?.apiKey ?? "");
+    const envMatch = /\$\{([A-Za-z_][A-Za-z0-9_]*)/.exec(keyRef);
+    const existingModels = rawProv ? Object.keys(asObj(rawProv.models)).join(", ") : "";
+
+    state.modal = {
+      kind: "form",
+      id: "models-custom-provider-form",
+      title: existingId
+        ? `Edit Custom Provider: ${existingId}`
+        : "Add Custom API / Local Provider",
+      subtitle: "OpenAI-compat, Anthropic-compat, or Gemini-compat endpoint",
+      fields: [
+        {
+          key: "id",
+          label: "Provider ID",
+          value: existingId ?? "",
+          placeholder: "e.g. vllm, azure-prod, my-gateway",
+        },
+        {
+          key: "type",
+          label: "Protocol",
+          kind: "enum",
+          options: ["openai", "anthropic", "gemini"],
+          value: String(rawProv?.type ?? "openai"),
+        },
+        {
+          key: "baseUrl",
+          label: "Base URL",
+          value: String(rawProv?.baseUrl ?? "http://127.0.0.1:8000/v1"),
+          placeholder: "http://127.0.0.1:8000/v1",
+        },
+        {
+          key: "envKeyName",
+          label: "Env Var",
+          value: envMatch?.[1] ?? "",
+          placeholder: "CUSTOM_API_KEY (blank = keyless)",
+        },
+        {
+          key: "models",
+          label: "Models",
+          value: existingModels || "default-model",
+          placeholder: "model-1, model-2",
+        },
+      ],
+      focusIndex: existingId ? 2 : 0,
+      buttonIndex: 0,
+      ...(existingId ? { meta: { existingId } } : {}),
+    };
     draw();
   };
 
@@ -2347,13 +2547,23 @@ export async function runControlCenterTui(opts?: {
           agent.probeNote = undefined;
         }
       } else {
+        let presetEnv: Record<string, string> = {};
+        if (modal.meta?.presetEnvJson) {
+          try {
+            presetEnv = JSON.parse(modal.meta.presetEnvJson) as Record<string, string>;
+          } catch {
+            presetEnv = {};
+          }
+        }
         state.wizard.acpAgents.push({
           id,
+          ...(modal.meta?.templateId ? { templateId: modal.meta.templateId } : {}),
           label: `Custom (${id})`,
           enabled: true,
           command,
           args,
           profiles: [],
+          env: presetEnv,
           thinkingSuffix,
           availability,
           models,
@@ -2364,7 +2574,145 @@ export async function runControlCenterTui(opts?: {
       }
       state.wizard.dirty = true;
       state.modal = null;
-      setToast("success", `Saved ACP agent '${id}' (press [p] to probe models)`);
+      setToast("success", `Saved ACP agent '${id}' (press [p] to probe, [v] for env)`);
+      draw();
+      return;
+    }
+
+    if (modal.id === "wizard-acp-env-form") {
+      const idx = Number(modal.meta?.index ?? "-1");
+      const agent = state.wizard.acpAgents[idx];
+      if (!agent) {
+        state.modal = null;
+        draw();
+        return;
+      }
+      const nextEnv: Record<string, string> = { ...agent.env };
+      for (const f of modal.fields) {
+        if (f.key.startsWith("var:")) {
+          const origKey = f.key.slice(4);
+          const nextVal = f.value.trim();
+          if (nextVal) nextEnv[origKey] = nextVal;
+          else delete nextEnv[origKey];
+        }
+      }
+      const addRaw = (vals.__add__ ?? "").trim();
+      if (addRaw) {
+        for (const chunk of addRaw.split(/\s*;\s*/)) {
+          const eq = chunk.indexOf("=");
+          if (eq <= 0) {
+            modal.error = "Set/Del Var must use KEY=VALUE (or KEY= to remove)";
+            draw();
+            return;
+          }
+          const k = chunk.slice(0, eq).trim();
+          const v = chunk.slice(eq + 1).trim();
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+            modal.error = `Invalid env var name '${k}'`;
+            draw();
+            return;
+          }
+          if (v) nextEnv[k] = v;
+          else delete nextEnv[k];
+        }
+      }
+      agent.env = nextEnv;
+      agent.probed = false;
+      state.wizard.dirty = true;
+      state.modal = null;
+      setToast(
+        "success",
+        `Updated env for '${agent.id}' (${Object.keys(nextEnv).length} var(s))`,
+      );
+      draw();
+      return;
+    }
+
+    if (modal.id === "wizard-api-headers-form") {
+      const idx = Number(modal.meta?.index ?? "-1");
+      const prov = state.wizard.apiProviders[idx];
+      if (!prov) {
+        state.modal = null;
+        draw();
+        return;
+      }
+      const authHeader = (vals.authHeader ?? "").trim();
+      const rawPrefix = (vals.authPrefix ?? "").trim();
+      prov.authHeader = authHeader || undefined;
+      prov.authPrefix =
+        rawPrefix === '""' || rawPrefix === "''"
+          ? ""
+          : rawPrefix || undefined;
+
+      const qp: Record<string, string> = {};
+      const qpRaw = (vals.queryParams ?? "").trim();
+      if (qpRaw) {
+        for (const pair of qpRaw.split("&")) {
+          const eq = pair.indexOf("=");
+          if (eq > 0) {
+            qp[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+          }
+        }
+      }
+      prov.queryParams = Object.keys(qp).length > 0 ? qp : undefined;
+
+      const hdrs: Record<string, string> = {};
+      const hdrRaw = (vals.headers ?? "").trim();
+      if (hdrRaw) {
+        for (const pair of hdrRaw.split(";")) {
+          const colon = pair.indexOf(":");
+          if (colon > 0) {
+            hdrs[pair.slice(0, colon).trim()] = pair.slice(colon + 1).trim();
+          }
+        }
+      }
+      prov.headers = Object.keys(hdrs).length > 0 ? hdrs : undefined;
+      prov.enabled = true;
+      state.wizard.dirty = true;
+      state.modal = null;
+      setToast("success", `Updated Auth/Headers for '${prov.id}'`);
+      draw();
+      return;
+    }
+
+    if (modal.id === "models-custom-provider-form") {
+      const id = (vals.id ?? "").trim();
+      const type = ((vals.type ?? "openai").trim() || "openai") as
+        | "openai"
+        | "anthropic"
+        | "gemini";
+      const baseUrl = (vals.baseUrl ?? "").trim();
+      const envKeyName = (vals.envKeyName ?? "").trim();
+      const models = (vals.models ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!/^[a-zA-Z0-9._-]+$/.test(id)) {
+        modal.error = "Provider ID must match [a-zA-Z0-9._-]+";
+        draw();
+        return;
+      }
+      if (!/^https?:\/\/.+/.test(baseUrl)) {
+        modal.error = "Base URL must start with http:// or https://";
+        draw();
+        return;
+      }
+      if (modal.meta?.existingId && modal.meta.existingId !== id) {
+        state.rawConfig = toggleCatalogProvider(
+          state.rawConfig,
+          modal.meta.existingId,
+          false,
+        );
+      }
+      state.rawConfig = upsertCustomProviderRaw(state.rawConfig, {
+        id,
+        type,
+        baseUrl,
+        ...(envKeyName ? { apiKeyEnvVar: envKeyName } : {}),
+        models: models.length > 0 ? models : ["default-model"],
+      });
+      state.modal = null;
+      setToast("success", `Saved custom provider '${id}' (press [S] to save)`);
       draw();
       return;
     }
@@ -2548,6 +2896,23 @@ export async function runControlCenterTui(opts?: {
         state.modal = targetChecklist;
       }
       draw();
+      return;
+    }
+
+    if (modal.id === "wizard-acp-add-preset" && chosenValue) {
+      if (chosenValue === "__blank__") {
+        openWizardAcpForm();
+        return;
+      }
+      const existingIdx = state.wizard.acpAgents.findIndex(
+        (a) => a.id === chosenValue || a.templateId === chosenValue,
+      );
+      if (existingIdx >= 0) {
+        openWizardAcpForm(existingIdx);
+        return;
+      }
+      const prefill = buildAcpAgentFromExtraPreset(chosenValue);
+      openWizardAcpForm(undefined, prefill ?? undefined);
       return;
     }
 
@@ -2984,89 +3349,6 @@ export async function runControlCenterTui(opts?: {
       const next = mode === "append" ? [...cur, parsed] : [parsed, ...cur.slice(1)];
       state.rawConfig = updateTierCandidates(state.rawConfig, tierKey, next);
       setToast("info", `Updated ${tierKey} (press [S] to save)`);
-      draw();
-      return;
-    }
-
-    if (modal.id === "custom-provider-step1" && chosenValue) {
-      const id = chosenValue.trim();
-      if (!id) return;
-      state.modal = {
-        kind: "select",
-        id: "custom-provider-step2",
-        title: `Custom Provider (${id}) — Protocol`,
-        options: [
-          { label: "OpenAI-compatible (/chat/completions)", value: "openai" },
-          { label: "Anthropic-compatible (/messages)", value: "anthropic" },
-          { label: "Gemini-compatible (/models/*:generateContent)", value: "gemini" },
-        ],
-        selectedIndex: 0,
-        meta: { id },
-      };
-      draw();
-      return;
-    }
-
-    if (modal.id === "custom-provider-step2" && modal.meta?.id && chosenValue) {
-      const id = modal.meta.id;
-      const type = chosenValue as CustomProviderWizardSpec["type"];
-      state.modal = {
-        kind: "input",
-        id: "custom-provider-step3",
-        title: `Custom Provider (${id}) — Base URL`,
-        value:
-          type === "anthropic"
-            ? "https://api.anthropic.com/v1"
-            : "http://127.0.0.1:8000/v1",
-        meta: { id, type },
-      };
-      draw();
-      return;
-    }
-
-    if (modal.id === "custom-provider-step3" && modal.meta?.id && chosenValue) {
-      state.modal = {
-        kind: "input",
-        id: "custom-provider-step4",
-        title: `Custom Provider (${modal.meta.id}) — API Key Env Var`,
-        subtitle: "Env var name (leave blank or 'none' for keyless local endpoint):",
-        value: "CUSTOM_API_KEY",
-        meta: { ...modal.meta, baseUrl: chosenValue.trim() },
-      };
-      draw();
-      return;
-    }
-
-    if (modal.id === "custom-provider-step4" && modal.meta?.id) {
-      const rawVar = (chosenValue ?? "").trim();
-      state.modal = {
-        kind: "input",
-        id: "custom-provider-step5",
-        title: `Custom Provider (${modal.meta.id}) — Model IDs`,
-        subtitle: "Comma-separated model IDs:",
-        value: "default-model",
-        meta: {
-          ...modal.meta,
-          apiKeyEnvVar: rawVar.toLowerCase() === "none" ? "" : rawVar,
-        },
-      };
-      draw();
-      return;
-    }
-
-    if (modal.id === "custom-provider-step5" && modal.meta?.id && chosenValue) {
-      const models = chosenValue
-        .split(",")
-        .map((m) => m.trim())
-        .filter(Boolean);
-      state.rawConfig = upsertCustomProviderRaw(state.rawConfig, {
-        id: modal.meta.id,
-        type: modal.meta.type as CustomProviderWizardSpec["type"],
-        baseUrl: modal.meta.baseUrl,
-        ...(modal.meta.apiKeyEnvVar ? { apiKeyEnvVar: modal.meta.apiKeyEnvVar } : {}),
-        models: models.length > 0 ? models : ["default-model"],
-      });
-      setToast("success", `Added custom provider '${modal.meta.id}' (press [S] to save)`);
       draw();
     }
   };
@@ -3527,7 +3809,7 @@ export async function runControlCenterTui(opts?: {
           return;
         }
         if (key.char === "a") {
-          openWizardAcpForm();
+          openWizardAcpAddPicker();
           return;
         }
         const agent = w.acpAgents[w.acpIdx];
@@ -3541,6 +3823,10 @@ export async function runControlCenterTui(opts?: {
         }
         if (key.name === "enter" || key.char === "e") {
           openWizardAcpForm(w.acpIdx);
+          return;
+        }
+        if (key.char === "v") {
+          openWizardAcpEnvForm(w.acpIdx);
           return;
         }
         if (key.char === "m") {
@@ -3562,41 +3848,50 @@ export async function runControlCenterTui(opts?: {
           return;
         }
         if (key.char === "p") {
-          await runAsyncAction(`Probing ACP agent '${agent.id}' models...`, async () => {
-            const useProfile =
-              agent.profiles.length > 0 &&
-              !agent.custom &&
-              (Boolean(agent.usesProfiles) || agent.command === "agy");
-            const resolved = useProfile
-              ? resolveAcpBinary(agent.profiles[0])
-              : undefined;
-            const res = await probeAcpAgentModels({
-              command: resolved ? resolved.command : agent.command,
-              args: agent.args,
-              ...(resolved ? { env: resolved.env } : {}),
-              cwd: agent.cwd,
-              timeoutMs: 25_000,
-            });
-            if (res.ok && res.models.length > 0) {
-              agent.models = res.models.map((m) => m.modelId);
-              agent.probed = true;
-              agent.enabled = true;
-              agent.availability = "bin";
-              agent.probeNote = `Probed ${res.models.length} model(s) in ${res.latencyMs}ms`;
-              w.dirty = true;
-              setToast("success", `${agent.id}: discovered ${res.models.length} model(s)`);
-            } else if (res.ok) {
-              agent.probed = true;
-              agent.enabled = true;
-              agent.availability = "bin";
-              agent.probeNote = `Handshake OK (${res.latencyMs}ms); agent returned 0 models`;
-              setToast("info", `${agent.id}: connected (keeping configured model list)`);
-            } else {
-              agent.probed = false;
-              agent.probeNote = `Probe failed: ${(res.error ?? "timeout").slice(0, 56)}`;
-              setToast("warn", `${agent.id} probe failed (models still editable manually)`);
-            }
-          });
+          await runAsyncAction(
+            `Probing ACP agent '${agent.id}'...`,
+            async (signal, setBusy) => {
+              const useProfile =
+                agent.profiles.length > 0 &&
+                !agent.custom &&
+                (Boolean(agent.usesProfiles) || agent.command === "agy");
+              const resolved = useProfile
+                ? resolveAcpBinary(agent.profiles[0])
+                : undefined;
+              const res = await probeAcpAgentModels({
+                command: resolved ? resolved.command : agent.command,
+                args: agent.args,
+                ...(resolved ? { env: resolved.env } : {}),
+                extraEnv: agent.env,
+                cwd: agent.cwd,
+                signal,
+                onProgress: (stage) => setBusy(`Probing '${agent.id}' (${stage})...`),
+              });
+              if (res.cancelled) {
+                agent.probeNote = "Probe cancelled ([m] / [Enter] set models manually)";
+                setToast("info", `Cancelled probe for '${agent.id}'`);
+              } else if (res.ok && res.models.length > 0) {
+                agent.models = res.models.map((m) => m.modelId);
+                agent.probed = true;
+                agent.enabled = true;
+                agent.availability = "bin";
+                agent.probeNote = `Probed ${res.models.length} model(s) in ${res.latencyMs}ms`;
+                w.dirty = true;
+                setToast("success", `${agent.id}: discovered ${res.models.length} model(s)`);
+              } else if (res.ok) {
+                agent.probed = true;
+                agent.enabled = true;
+                agent.availability = "bin";
+                agent.probeNote = `Handshake OK (${res.latencyMs}ms); agent returned 0 models`;
+                setToast("info", `${agent.id}: connected (keeping configured model list)`);
+              } else {
+                agent.probed = false;
+                agent.probeNote = `Probe failed: ${(res.error ?? "timeout").slice(0, 56)}`;
+                setToast("warn", `${agent.id} probe failed (models still editable manually)`);
+              }
+            },
+            { cancellable: true },
+          );
         }
         return;
       }
@@ -3645,6 +3940,10 @@ export async function runControlCenterTui(opts?: {
           openWizardApiForm(w.apiIdx);
           return;
         }
+        if (key.char === "h") {
+          openWizardApiHeadersForm(w.apiIdx);
+          return;
+        }
         if (key.char === "m") {
           openWizardModelChecklist("api", w.apiIdx);
           return;
@@ -3664,28 +3963,73 @@ export async function runControlCenterTui(opts?: {
           return;
         }
         if (key.char === "p") {
-          await runAsyncAction("Probing local servers & Gemini models...", async () => {
-            const disc = await discoverEnvironment({ probeLive: true });
-            state.discovery = disc;
-            syncDiscoveryIntoWizard(disc);
-            const lines: string[] = [
-              `Ollama Local : ${disc.ollamaModels.length > 0 ? disc.ollamaModels.join(", ") : "not running"}`,
-              `LM Studio    : ${disc.lmStudioModels.length > 0 ? disc.lmStudioModels.join(", ") : "not running"}`,
-              `Gemini Keys  : ${disc.envKeys.geminiKeyCount}`,
-              "",
-              ...disc.geminiModelProbes.map(
-                (g) =>
-                  `${g.model}: ${g.ok ? `OK (${g.latencyMs}ms)` : `FAIL (${g.status ?? g.detail ?? "err"})`}`,
-              ),
-            ];
-            state.modal = {
-              kind: "info",
-              id: "probe-results",
-              title: "API & Local Server Probe",
-              lines,
-              scroll: 0,
-            };
-          });
+          await runAsyncAction(
+            `Probing ${prov.id} & local servers...`,
+            async (signal, setBusy) => {
+              let customResultLine = "";
+              if (prov.type === "openai") {
+                setBusy(`Probing ${prov.id}/models...`);
+                const keyVal = prov.envKeyName
+                  ? state.envValues[prov.envKeyName] || process.env[prov.envKeyName] || ""
+                  : "";
+                const customRes = await probeOpenAICompatModels({
+                  baseUrl: prov.baseUrl,
+                  apiKey: keyVal,
+                  authHeader: prov.authHeader,
+                  authPrefix: prov.authPrefix,
+                  headers: prov.headers,
+                  queryParams: prov.queryParams,
+                  timeoutMs: 4_000,
+                  signal,
+                });
+                if (customRes.cancelled) {
+                  setToast("info", `Cancelled probe for '${prov.id}'`);
+                  return;
+                }
+                if (customRes.ok && customRes.models.length > 0) {
+                  prov.liveModels = customRes.models;
+                  for (const m of customRes.models) {
+                    if (!prov.models.includes(m)) prov.models.push(m);
+                  }
+                  w.dirty = true;
+                  customResultLine = `${prov.id} /models: OK (${customRes.models.length} models in ${customRes.latencyMs}ms)`;
+                } else {
+                  customResultLine = `${prov.id} /models: ${customRes.error ?? "0 models"} (${customRes.latencyMs}ms)`;
+                }
+              }
+              if (signal.aborted) {
+                setToast("info", "Probe cancelled.");
+                return;
+              }
+              setBusy("Probing local Ollama/LM Studio & Gemini...");
+              const disc = await discoverEnvironment({ probeLive: true });
+              if (signal.aborted) {
+                setToast("info", "Probe cancelled.");
+                return;
+              }
+              state.discovery = disc;
+              syncDiscoveryIntoWizard(disc);
+              const lines: string[] = [
+                ...(customResultLine ? [customResultLine, ""] : []),
+                `Ollama Local : ${disc.ollamaModels.length > 0 ? disc.ollamaModels.join(", ") : "not running"}`,
+                `LM Studio    : ${disc.lmStudioModels.length > 0 ? disc.lmStudioModels.join(", ") : "not running"}`,
+                `Gemini Keys  : ${disc.envKeys.geminiKeyCount}`,
+                "",
+                ...disc.geminiModelProbes.map(
+                  (g) =>
+                    `${g.model}: ${g.ok ? `OK (${g.latencyMs}ms)` : `FAIL (${g.status ?? g.detail ?? "err"})`}`,
+                ),
+              ];
+              state.modal = {
+                kind: "info",
+                id: "probe-results",
+                title: "API & Local Server Probe",
+                lines,
+                scroll: 0,
+              };
+            },
+            { cancellable: true },
+          );
         }
         return;
       }
@@ -4258,18 +4602,16 @@ export async function runControlCenterTui(opts?: {
           return;
         }
         if (key.char === "a") {
-          state.modal = {
-            kind: "input",
-            id: "custom-provider-step1",
-            title: "Add Custom Provider — Provider ID",
-            subtitle: "Short slug (e.g. vllm, azure-prod, local-proxy):",
-            value: "custom-openai",
-          };
-          draw();
+          openModelsCustomProviderForm();
           return;
         }
         const prov = providers[state.modelsIndex];
         if (!prov) return;
+
+        if (key.char === "e" && prov.custom) {
+          openModelsCustomProviderForm(prov.id);
+          return;
+        }
 
         if (key.name === "enter" || key.name === "space") {
           if (!prov.custom) {
@@ -4407,8 +4749,27 @@ export async function runControlCenterTui(opts?: {
 
   screen.start({
     onKeys: (keys) => {
+      let filtered = keys;
+      if (modalLock && activeAbortController) {
+        const cancelHit = keys.some(
+          (k) => k.name === "escape" || k.name === "ctrl-c",
+        );
+        if (cancelHit) {
+          activeAbortController.abort();
+          state.busyMessage = "Cancelling probe...";
+          draw();
+          filtered = keys.filter(
+            (k) => k.name !== "escape" && k.name !== "ctrl-c",
+          );
+        }
+      } else if (modalLock && keys.some((k) => k.name === "ctrl-c")) {
+        running = false;
+        resolveExit();
+        return;
+      }
+      if (filtered.length === 0) return;
       eventChain = eventChain.then(async () => {
-        for (const k of keys) {
+        for (const k of filtered) {
           if (!running) break;
           await handleKey(k);
         }

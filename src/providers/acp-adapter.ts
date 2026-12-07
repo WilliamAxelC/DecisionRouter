@@ -43,6 +43,99 @@ function sanitizeAcpEnv(
   return clean;
 }
 
+/**
+ * Merges per-agent environment variables into a sanitized ACP child environment cleanly:
+ * - Preserves existing PATH/Path casing on Windows without duplicate PATH keys.
+ * - Prepends `PATH` / `Path` / `PATH_PREPEND` overrides instead of clobbering system PATH.
+ * - For `<installDir>/Scripts/<exe>` layouts (e.g., QwenPaw/CoPaw installs) or `qwenpaw`/`copaw` executables,
+ *   prepends `Scripts` + parent install directory onto PATH and defaults `PYTHONNOUSERSITE=1`.
+ */
+export function mergeAcpEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  extraEnv: Record<string, string> | undefined,
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const sep = pathApi.delimiter;
+  const merged: NodeJS.ProcessEnv = {};
+  const existingPathEntries: string[] = [];
+  let pathKey = platform === "win32" ? "Path" : "PATH";
+  let sawPathKey = false;
+
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v === undefined) continue;
+    if (k.toUpperCase() === "PATH") {
+      if (!sawPathKey) {
+        pathKey = k;
+        sawPathKey = true;
+      }
+      for (const seg of v.split(sep)) {
+        if (seg.trim()) existingPathEntries.push(seg.trim());
+      }
+      continue;
+    }
+    merged[k] = v;
+  }
+
+  const autoPrepends: string[] = [];
+  const trimmedCmd = command.trim();
+  const hasDirSep =
+    trimmedCmd.includes("/") ||
+    trimmedCmd.includes("\\") ||
+    /^[A-Za-z]:[\\/]/.test(trimmedCmd);
+  if (hasDirSep) {
+    const cmdDir = pathApi.dirname(trimmedCmd);
+    if (cmdDir && /(?:^|[/\\])Scripts$/i.test(cmdDir)) {
+      autoPrepends.push(cmdDir);
+      const installRoot = pathApi.dirname(cmdDir);
+      if (installRoot && installRoot !== cmdDir) {
+        autoPrepends.push(installRoot);
+      }
+    }
+  }
+
+  const cmdBase = pathApi.basename(trimmedCmd);
+  if (
+    /^(?:qwenpaw|copaw)(?:\.(?:exe|cmd|bat))?$/i.test(cmdBase) &&
+    !("PYTHONNOUSERSITE" in merged)
+  ) {
+    merged.PYTHONNOUSERSITE = "1";
+  }
+
+  const explicitPrepends: string[] = [];
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (k.toUpperCase() === "PATH" || k.toUpperCase() === "PATH_PREPEND") {
+        for (const seg of String(v).split(sep)) {
+          if (seg.trim()) explicitPrepends.push(seg.trim());
+        }
+      } else {
+        merged[k] = v;
+      }
+    }
+  }
+
+  const combinedPath: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of [
+    ...explicitPrepends,
+    ...autoPrepends,
+    ...existingPathEntries,
+  ]) {
+    const norm = platform === "win32" ? entry.toLowerCase() : entry;
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      combinedPath.push(entry);
+    }
+  }
+  if (combinedPath.length > 0 || sawPathKey) {
+    merged[pathKey] = combinedPath.join(sep);
+  }
+
+  return merged;
+}
+
 export interface ParsedAcpToolCall {
   name: string;
   arguments: Record<string, unknown>;
@@ -59,6 +152,7 @@ export interface AcpRunOptions {
   commandOverride?: string;
   argsOverride?: string[];
   envOverride?: NodeJS.ProcessEnv;
+  extraEnv?: Record<string, string>;
   onTextDelta?: (text: string) => void;
   onThoughtDelta?: (thinking: string) => void;
 }
@@ -680,7 +774,7 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
     "--disable-telemetry",
     ...(opts.dangerouslySkipPermissions ? ["--dangerously-skip-permissions"] : []),
   ];
-  const env = opts.envOverride ?? resolved.env;
+  const env = mergeAcpEnv(opts.envOverride ?? resolved.env, opts.extraEnv, command);
 
   const t0 = performance.now();
   const child = spawnAcpProcess(command, args, { cwd, env });
@@ -952,6 +1046,7 @@ function buildCanonicalResponseFromAcp(
 
 export interface AcpProbeResult {
   ok: boolean;
+  cancelled?: boolean;
   models: Array<{ modelId: string; name?: string }>;
   error?: string;
   latencyMs: number;
@@ -959,7 +1054,8 @@ export interface AcpProbeResult {
 
 /**
  * Probes any ACP-compatible CLI agent over JSON-RPC stdio (`initialize` -> `session/new`)
- * and extracts reported `availableModels` safely with bounded timeout and tree cleanup.
+ * and extracts reported `availableModels` / `configOptions` safely with staged timeouts
+ * and immediate `AbortSignal` cancellation + process-tree teardown.
  */
 export async function probeAcpAgentModels(opts: {
   command: string;
@@ -968,8 +1064,21 @@ export async function probeAcpAgentModels(opts: {
   env?: NodeJS.ProcessEnv;
   extraEnv?: Record<string, string>;
   timeoutMs?: number;
+  initTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (stage: string) => void;
 }): Promise<AcpProbeResult> {
   const t0 = performance.now();
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      cancelled: true,
+      models: [],
+      error: "Cancelled by user",
+      latencyMs: 0,
+    };
+  }
+
   const cmd = opts.command.trim();
   if (!cmd) {
     return { ok: false, models: [], error: "Missing ACP command", latencyMs: 0 };
@@ -981,22 +1090,45 @@ export async function probeAcpAgentModels(opts: {
     // ignore mkdir error if tmpdir
   }
 
-  const defaultTimeout = /(?:^|[/\\])npx(?:\.cmd)?$/i.test(cmd) ? 25_000 : 12_000;
-  const timeoutMs = opts.timeoutMs ?? defaultTimeout;
-  const childEnv: NodeJS.ProcessEnv = {
-    ...(opts.env ?? sanitizeAcpEnv(undefined)),
-    ...(opts.extraEnv ?? {}),
-  };
+  const isNpx = /(?:^|[/\\])npx(?:\.cmd)?$/i.test(cmd);
+  const isPythonAgent = /(?:^|[/\\])(?:qwenpaw|copaw)(?:\.(?:exe|cmd|bat))?$/i.test(cmd);
+  const timeoutMs =
+    opts.timeoutMs ?? (isNpx ? 18_000 : isPythonAgent ? 14_000 : 10_000);
+  const initTimeoutMs =
+    opts.initTimeoutMs ?? (isNpx ? 12_000 : isPythonAgent ? 8_000 : 5_000);
+
+  const childEnv = mergeAcpEnv(
+    opts.env ?? sanitizeAcpEnv(undefined),
+    opts.extraEnv,
+    cmd,
+  );
+
+  opts.onProgress?.("initialize");
 
   return await new Promise<AcpProbeResult>((resolve) => {
     let settled = false;
+    let initialized = false;
     let stderrTail = "";
     const child = spawnAcpProcess(cmd, opts.args, { cwd, env: childEnv });
+    child.stdin.on("error", () => {
+      // ignore EPIPE on abrupt close/cancel
+    });
+
+    const onAbort = () => {
+      finish({
+        ok: false,
+        cancelled: true,
+        models: [],
+        error: "Cancelled by user",
+      });
+    };
 
     const finish = (res: Omit<AcpProbeResult, "latencyMs">) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(initTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
       try {
         rl.close();
       } catch {
@@ -1013,6 +1145,24 @@ export async function probeAcpAgentModels(opts: {
         latencyMs: Math.round(performance.now() - t0),
       });
     };
+
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const initTimer = setTimeout(() => {
+      if (initialized) return;
+      finish({
+        ok: false,
+        models: [],
+        error: `Timed out waiting for ACP initialize (${initTimeoutMs}ms)${stderrTail ? ` (${stderrTail.trim().slice(-120)})` : ""}`,
+      });
+    }, initTimeoutMs);
+    initTimer.unref();
 
     const timer = setTimeout(() => {
       finish({
@@ -1044,13 +1194,49 @@ export async function probeAcpAgentModels(opts: {
       if (settled || !line.trim()) return;
       try {
         const msg = JSON.parse(line) as {
-          id?: number;
+          id?: number | string;
+          method?: string;
           error?: { message?: unknown };
           result?: {
             models?: { availableModels?: Array<{ modelId?: unknown; name?: unknown }> };
             availableModels?: Array<{ modelId?: unknown; name?: unknown }>;
+            configOptions?: Array<{
+              id?: unknown;
+              category?: unknown;
+              options?: Array<{
+                value?: unknown;
+                modelId?: unknown;
+                id?: unknown;
+                name?: unknown;
+              }>;
+            }>;
           };
         };
+
+        // Unblock agents that send server->client JSON-RPC requests during handshake/session creation
+        if (typeof msg.method === "string" && msg.id !== undefined) {
+          if (!child.stdin.destroyed && child.stdin.writable) {
+            if (msg.method === "session/request_permission") {
+              child.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { outcome: { outcome: "cancelled" } },
+                }) + "\n",
+              );
+            } else {
+              child.stdin.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  error: { code: -32601, message: "Unsupported during probe" },
+                }) + "\n",
+              );
+            }
+          }
+          return;
+        }
+
         if (msg.error) {
           finish({
             ok: false,
@@ -1060,6 +1246,9 @@ export async function probeAcpAgentModels(opts: {
           return;
         }
         if (msg.id === 1) {
+          initialized = true;
+          clearTimeout(initTimer);
+          opts.onProgress?.("session/new");
           child.stdin.write(
             JSON.stringify({
               jsonrpc: "2.0",
@@ -1069,17 +1258,40 @@ export async function probeAcpAgentModels(opts: {
             }) + "\n",
           );
         } else if (msg.id === 2) {
-          const raw =
+          const collected: Array<{ modelId: string; name?: string }> = [];
+          const seenIds = new Set<string>();
+          const pushModel = (modelId: unknown, name?: unknown) => {
+            const idStr = String(modelId ?? "").trim();
+            if (!idStr || seenIds.has(idStr)) return;
+            seenIds.add(idStr);
+            collected.push({
+              modelId: idStr,
+              ...(name ? { name: String(name) } : {}),
+            });
+          };
+
+          const rawAvail =
             msg.result?.models?.availableModels ??
             msg.result?.availableModels ??
             [];
-          const models = raw
-            .map((m) => ({
-              modelId: String(m.modelId ?? "").trim(),
-              ...(m.name ? { name: String(m.name) } : {}),
-            }))
-            .filter((m) => m.modelId.length > 0);
-          finish({ ok: true, models });
+          for (const m of rawAvail) {
+            pushModel(m.modelId, m.name);
+          }
+
+          if (Array.isArray(msg.result?.configOptions)) {
+            for (const opt of msg.result.configOptions) {
+              if (!opt || typeof opt !== "object") continue;
+              if (opt.category === "model" || opt.id === "model") {
+                for (const ch of Array.isArray(opt.options) ? opt.options : []) {
+                  if (ch && typeof ch === "object") {
+                    pushModel(ch.value ?? ch.modelId ?? ch.id, ch.name);
+                  }
+                }
+              }
+            }
+          }
+
+          finish({ ok: true, models: collected });
         }
       } catch {
         // ignore partial JSON or non-JSON stdout banner lines
@@ -1263,10 +1475,11 @@ class WarmAcpWorker {
       "--disable-telemetry",
       ...(this.cfg.dangerouslySkipPermissions ? ["--dangerously-skip-permissions"] : []),
     ];
-    const env = {
-      ...(this.cfg.envOverride ?? resolved.env),
-      ...(this.cfg.extraEnv ?? {}),
-    };
+    const env = mergeAcpEnv(
+      this.cfg.envOverride ?? resolved.env,
+      this.cfg.extraEnv,
+      command,
+    );
 
     const child = spawnAcpProcess(command, args, {
       cwd: this.cfg.cwd,

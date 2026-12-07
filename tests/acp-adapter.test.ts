@@ -11,6 +11,7 @@ import {
   DEFAULT_ACP_SANDBOX_DIR,
   detectAcpBannerError,
   formatCanonicalRequestAsAcpPrompt,
+  mergeAcpEnv,
   parseAcpToolCallsFromText,
   probeAcpAgentModels,
   resolveAcpBinary,
@@ -761,5 +762,108 @@ rl.on("line", (line) => {
       "--custom-flag",
     ]);
     expect(fs.readFileSync(setModelLogPath, "utf8").trim()).toBe("claude-sonnet-4-6");
+  });
+
+  it("merges Windows Path/Scripts hermetic env, cancels slow probes via AbortSignal, handles init timeout, and parses configOptions models", async () => {
+    // 1. Hermetic Windows Path merge (no duplicate PATH/Path keys, preserves System32, defaults PYTHONNOUSERSITE=1)
+    const winEnv = mergeAcpEnv(
+      { Path: "C:\\Windows\\System32;C:\\Windows", TEMP: "C:\\Temp" },
+      { QWENPAW_WORKING_DIR: "C:\\Users\\demo\\.noccowork", PATH: "C:\\Extra\\Bin" },
+      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      "win32",
+    );
+    expect(winEnv.PATH).toBeUndefined();
+    expect(winEnv.Path?.split(";")).toEqual([
+      "C:\\Extra\\Bin",
+      "D:\\Program Files\\NOC Cowork\\Scripts",
+      "D:\\Program Files\\NOC Cowork",
+      "C:\\Windows\\System32",
+      "C:\\Windows",
+    ]);
+    expect(winEnv.QWENPAW_WORKING_DIR).toBe("C:\\Users\\demo\\.noccowork");
+    expect(winEnv.PYTHONNOUSERSITE).toBe("1");
+
+    // 2. AbortSignal cancels hanging probe immediately (< 1s)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-probe-cancel-"));
+    tempDirs.push(dir);
+    const hangScript = path.join(dir, "hang-acp.cjs");
+    fs.writeFileSync(
+      hangScript,
+      `setInterval(() => {}, 10000);`,
+      "utf8",
+    );
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    const cancelledRes = await probeAcpAgentModels({
+      command: process.execPath,
+      args: [hangScript],
+      cwd: dir,
+      signal: ac.signal,
+      timeoutMs: 15_000,
+    });
+    expect(cancelledRes.ok).toBe(false);
+    expect(cancelledRes.cancelled).toBe(true);
+    expect(cancelledRes.latencyMs).toBeLessThan(1500);
+
+    // 3. Fast initialize timeout fails early without waiting for outer timeoutMs
+    const initTimeoutRes = await probeAcpAgentModels({
+      command: process.execPath,
+      args: [hangScript],
+      cwd: dir,
+      initTimeoutMs: 120,
+      timeoutMs: 10_000,
+    });
+    expect(initTimeoutRes.ok).toBe(false);
+    expect(initTimeoutRes.error).toContain("ACP initialize");
+
+    // 4. Handles server->client request_permission during handshake & parses configOptions model list
+    const cfgScript = path.join(dir, "cfg-opt-acp.cjs");
+    fs.writeFileSync(
+      cfgScript,
+      `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: 99, method: "session/request_permission", params: {} });
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  } else if (m.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: {
+        sessionId: "cfg-sess-1",
+        configOptions: [
+          {
+            id: "model",
+            category: "model",
+            options: [
+              { value: "qwen3-max", name: "Qwen3 Max" },
+              { value: "deepseek-r1" },
+            ],
+          },
+        ],
+      },
+    });
+  }
+});
+`,
+      "utf8",
+    );
+    const cfgRes = await probeAcpAgentModels({
+      command: process.execPath,
+      args: [cfgScript],
+      cwd: dir,
+      timeoutMs: 5_000,
+    });
+    expect(cfgRes.ok).toBe(true);
+    expect(cfgRes.models).toEqual([
+      { modelId: "qwen3-max", name: "Qwen3 Max" },
+      { modelId: "deepseek-r1" },
+    ]);
   });
 });

@@ -31,7 +31,7 @@ Requires **Node.js 22+** (built-in `node:sqlite` — zero native C++ build tools
    ```
    On first run (when `config.yaml` doesn't exist yet), or via `pnpm setup`, the Control Center opens the **5-step Setup Wizard**:
    1. **Choose Model Sources** — **Hybrid (ACP + API)**, **ACP Agents Only (Any ACP CLI)**, **API Keys / Local Servers Only**, or **Express Quick-Fill**
-   2. **ACP Agents & API/Local Providers** — enable/add any ACP agent (`agy`, `@zed-industries/claude-agent-acp`, `codex-acp`, `opencode`, `gemini --experimental-acp`, `goose`, or custom `command + args` + live `probeAcpAgentModels`) and/or API keys + Ollama/LM Studio
+   2. **ACP Agents & API/Local Providers** — enable/add any ACP agent (`agy`, `@zed-industries/claude-agent-acp`, `codex-acp`, `opencode`, `gemini --experimental-acp`, `goose`, `qwenpaw`/`copaw` including Windows installs like **NOC Cowork**, **GDEClaw**, **CSIO CoDev Studio**, plus **Kimi**, **Kiro**, **Auggie**, **Cline**, or custom `command + args + acpEnv`), edit per-agent env (`[v]`), add/edit custom APIs with custom `authHeader`/`authPrefix`/`queryParams`/`headers` (`[a]`/`[h]`), and run fast `Esc`-cancellable model probing (`[p]`)
    3. **3 Tiers & Specialist** — assign your own Tier 1/2/3 models (+ optional Coding Specialist, thinking level, fallbacks, and Layout A/B mapping)
    4. **Decision Classifier** — choose **Gemini Decisions API**, **Gemini Flash Lite**, **OpenAI-Compat / Local** (Ollama, LM Studio, vLLM, OpenRouter, DeepSeek, Groq), **Anthropic Haiku**, or **Heuristic-Only (`<1ms`, zero keys)**
    5. **Review & Apply** — dry-run route tester (`t`), server host/port/auth (`h`), preflight `.env` key check, and **Save & Start** / **Calibrate**

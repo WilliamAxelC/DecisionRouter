@@ -7,6 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Cancellable, Faster ACP & Custom API Probing (`src/providers/acp-adapter.ts`, `src/tui/setup-wizard.ts`, `src/tui/app.ts`)**:
+  - Upgraded `probeAcpAgentModels` with staged `initialize` + total timeouts (`5s/10s` direct, `8s/14s` `qwenpaw`/`copaw`, `12s/18s` `npx`), live stage progress messages, `configOptions` model extraction, non-blocking handling of server->client handshake requests (`session/request_permission`), and immediate `AbortSignal` process-tree teardown.
+  - Wired `Esc` / `Ctrl+C` directly into `ScreenSession`'s raw key listener so users can cancel any live ACP or OpenAI-compatible `/models` probe (`probeOpenAICompatModels`) instantaneously mid-flight.
+- **Lesser-Known & QwenPaw-Family ACP Presets + Custom Env/API Header Modals (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/providers/acp-adapter.ts`, `config.example.yaml`)**:
+  - Added `EXTRA_ACP_AGENT_PRESETS` and automatic disk/`PATH` discovery for `noc-cowork`, `gdeclaw`, `csio-codev` (`Scripts\qwenpaw.exe`), `qwenpaw`, `kimi`, `kiro-cli`, `auggie`, and `cline`, deriving `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` dynamically from the user's home directory.
+  - Exported `mergeAcpEnv` to merge `acpEnv` cleanly with case-insensitive Windows `Path`/`PATH` deduplication, `PATH`/`PATH_PREPEND` prepending without clobbering system `PATH`, automatic `Scripts` + install-root `PATH` prepending, and `PYTHONNOUSERSITE=1` defaults for QwenPaw/CoPaw executables.
+  - Added Step 2a `[a]` ACP Preset Picker + `[v]` Env Var Editor (`KEY=VALUE` / `KEY=` delete), Step 2b `[h]` API Auth Header / Prefix / Query Params / Headers modal, and replaced the 5-prompt custom provider flow in `[4] Models -> Providers` with a single 5-field form supporting both `[a]` Add and `[e]` Edit.
+
+### Added (5-Step Wizard & Multi-Provider Classifier)
 - **5-Step ACP / API / 3-Tier / Classifier TUI Setup Wizard (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/tui/screen.ts`, `src/tui/setup.ts`)**:
   - Replaced single-preset setup with a guided 5-step Terminal UI wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`) engineered cleanly for `80x24` terminals plus a split-pane **Live Draft Summary** sidebar at `>= 112` columns.
   - Added Source Mode selection (**Hybrid ACP + API**, **ACP Agents Only**, **API Keys / Local Only**, and **Express Quick-Fill**), multi-field Form & Checklist modals (`Ctrl+U` clear field, `Ctrl+W` delete word), empty-start masked `.env` key modals, global `?` help overlay, unsafe-quit confirmation guard, Step 4 missing-key rescue, Step 5 preflight checks, in-memory `[t]` dry-run Test Route, `[h]` server host/port/auth modal, and `[g]` step jump.

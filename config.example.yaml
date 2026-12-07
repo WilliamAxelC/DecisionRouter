@@ -213,6 +213,36 @@ providers:
   # # trivial/standard: gemini/gemini-3.5-flash-lite
   # # complex: acp/gemini-4-hydrogen (thinkingLevel: LOW)
   # # frontier: acp/gemini-4-neon (thinkingLevel: HIGH)
+
+  # Example QwenPaw / CoPaw-based ACP targets (NOC Cowork / GDEClaw / CSIO CoDev Studio):
+  # DecisionRouter automatically prepends Scripts + parent install dir to PATH and sets PYTHONNOUSERSITE=1.
+  # noc-cowork:
+  #   type: "acp"
+  #   acpCommand: "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe"
+  #   acpArgs: ["acp", "--agent", "default"]
+  #   acpEnv:
+  #     QWENPAW_WORKING_DIR: "${USERPROFILE}/.noccowork"
+  #     QWENPAW_SECRET_DIR: "${USERPROFILE}/.noccowork.secret"
+  #   acpThinkingSuffix: false
+  #   timeoutMs: 300000
+  #   models:
+  #     default:
+  #       contextWindow: 128000
+  #       supportsTools: true
+
+  # Example custom OpenAI-compatible gateway (Azure / vLLM / LiteLLM with authHeader & queryParams):
+  # custom-gateway:
+  #   type: "openai"
+  #   baseUrl: "https://my-resource.openai.azure.com/openai/deployments/gpt-4o"
+  #   apiKey: "${AZURE_OPENAI_API_KEY:-}"
+  #   authHeader: "api-key"
+  #   authPrefix: ""
+  #   queryParams:
+  #     api-version: "2024-10-21"
+  #   models:
+  #     gpt-4o:
+  #       contextWindow: 128000
+  #       supportsTools: true
   # # specialists.coding: acp/claude-opus-5-5 (thinkingLevel: HIGH)
   #     deepseek-chat:
   #       contextWindow: 128000

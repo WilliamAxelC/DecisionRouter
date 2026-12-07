@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -21,10 +22,13 @@ import {
 import { buildConfigFromWizardAnswers, writeSetupConfig } from "../src/tui/setup.js";
 import {
   autoPopulateTiersFromDraft,
+  buildAcpAgentFromExtraPreset,
   buildConfigFromWizardDraft,
   createSetupWizardState,
+  discoverAcpAgentTemplates,
   getWizardEnabledPool,
   getWizardStepsForSource,
+  probeOpenAICompatModels,
   type WizardStep,
 } from "../src/tui/setup-wizard.js";
 
@@ -440,5 +444,146 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     expect(chkFrame.length).toBeLessThanOrEqual(24);
     for (const l of chkFrame) expect(visibleLength(l)).toBeLessThanOrEqual(80);
     expect(chkFrame.map(stripAnsi).join("\n")).toContain("[x] claude-sonnet-4-6");
+
+    // ACP Env form & API Headers form stay strictly within 80x24
+    state.wizard.step = "acp";
+    state.modal = {
+      kind: "form",
+      id: "wizard-acp-env-form",
+      title: "ACP Environment Vars: noc-cowork",
+      subtitle: "Isolated workspace/secret/PATH vars for this ACP child process",
+      fields: [
+        { key: "var:QWENPAW_WORKING_DIR", label: "WORKING_DIR", value: "C:\\Users\\demo\\.noccowork" },
+        { key: "var:QWENPAW_SECRET_DIR", label: "SECRET_DIR", value: "C:\\Users\\demo\\.noccowork.secret" },
+        { key: "__add__", label: "Set/Del Var", value: "" },
+      ],
+      focusIndex: 0,
+      buttonIndex: 0,
+    };
+    const envFormFrame = renderTuiFrame(state, 80, 24);
+    expect(envFormFrame.length).toBeLessThanOrEqual(24);
+    for (const l of envFormFrame) expect(visibleLength(l)).toBeLessThanOrEqual(80);
+
+    state.wizard.step = "api";
+    state.modal = {
+      kind: "form",
+      id: "wizard-api-headers-form",
+      title: "Auth Header & Params: custom-gw",
+      fields: [
+        { key: "authHeader", label: "Auth Header", value: "api-key" },
+        { key: "authPrefix", label: "Auth Prefix", value: "" },
+        { key: "queryParams", label: "QueryParams", value: "api-version=2024-10-21" },
+        { key: "headers", label: "Headers", value: "X-Title:DecisionRouter" },
+      ],
+      focusIndex: 0,
+      buttonIndex: 0,
+    };
+    const hdrFormFrame = renderTuiFrame(state, 80, 24);
+    expect(hdrFormFrame.length).toBeLessThanOrEqual(24);
+    for (const l of hdrFormFrame) expect(visibleLength(l)).toBeLessThanOrEqual(80);
+  });
+
+  it("discovers QwenPaw-family Windows ACP presets cleanly, emits acpEnv & custom API headers, and probes OpenAI-compat /models", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-qwenpaw-wiz-"));
+    tempDirs.push(dir);
+    const progRoot = path.join(dir, "Programs");
+    const fakeHome = path.join(dir, "home", "tester");
+
+    for (const folder of ["NOC Cowork", "GDEClaw", "CSIO_CoDev_Studio"]) {
+      const scriptsDir = path.join(progRoot, folder, "Scripts");
+      fs.mkdirSync(scriptsDir, { recursive: true });
+      fs.writeFileSync(path.join(scriptsDir, "qwenpaw.exe"), "");
+    }
+
+    const discovered = discoverAcpAgentTemplates({
+      homeDir: fakeHome,
+      env: { PATH: "" },
+      platform: "win32",
+      extraSearchRoots: [progRoot],
+    });
+
+    const noc = discovered.find((a) => a.id === "noc-cowork")!;
+    const gde = discovered.find((a) => a.id === "gdeclaw")!;
+    const csio = discovered.find((a) => a.id === "csio-codev")!;
+    expect(noc.availability).toBe("bin");
+    expect(noc.command).toBe(path.join(progRoot, "NOC Cowork", "Scripts", "qwenpaw.exe"));
+    expect(noc.args).toEqual(["acp", "--agent", "default"]);
+    expect(noc.env).toEqual({
+      QWENPAW_WORKING_DIR: path.win32.join(fakeHome, ".noccowork"),
+      QWENPAW_SECRET_DIR: path.win32.join(fakeHome, ".noccowork.secret"),
+      PYTHONNOUSERSITE: "1",
+    });
+    expect(gde.env.QWENPAW_WORKING_DIR).toBe(path.win32.join(fakeHome, ".gdeclaw"));
+    expect(csio.env.QWENPAW_SECRET_DIR).toBe(path.win32.join(fakeHome, ".saworkbench.secret"));
+
+    const kimiPreset = buildAcpAgentFromExtraPreset("kimi", { env: { PATH: "" } })!;
+    expect(kimiPreset.command).toBe("kimi");
+    expect(kimiPreset.args).toEqual(["acp"]);
+
+    const wiz = createSetupWizardState({
+      configExists: false,
+      discovery: null,
+      envValues: { AZ_KEY: "az-secret-val" },
+      binDir: dir,
+      homeDir: fakeHome,
+    });
+    noc.enabled = true;
+    wiz.acpAgents.push(noc);
+    wiz.apiProviders.push({
+      id: "azure-gw",
+      label: "Custom Azure",
+      type: "openai",
+      enabled: true,
+      baseUrl: "https://example.openai.azure.com/openai/deployments/gpt-4o",
+      envKeyName: "AZ_KEY",
+      needsApiKey: true,
+      authHeader: "api-key",
+      authPrefix: "",
+      queryParams: { "api-version": "2024-10-21" },
+      headers: { "X-Env": "dev" },
+      models: ["gpt-4o"],
+      liveModels: [],
+      custom: true,
+    });
+    wiz.sourceMode = "hybrid";
+    wiz.tier1 = [{ provider: "azure-gw", model: "gpt-4o" }];
+    wiz.tier2 = [{ provider: "noc-cowork", model: "default" }];
+    wiz.tier3 = [{ provider: "noc-cowork", model: "default" }];
+
+    const built = buildConfigFromWizardDraft(wiz, { AZ_KEY: "az-secret-val" });
+    expect(built.config.providers["noc-cowork"].acpEnv).toEqual(noc.env);
+    expect(built.config.providers["azure-gw"].authHeader).toBe("api-key");
+    expect(built.config.providers["azure-gw"].authPrefix).toBe("");
+    expect(built.config.providers["azure-gw"].queryParams).toEqual({
+      "api-version": "2024-10-21",
+    });
+    expect(built.yaml).not.toContain("az-secret-val");
+
+    // Live /models probe against custom OpenAI-compat HTTP mock
+    let sawAuthAndQuery = false;
+    const server = http.createServer((req, res) => {
+      sawAuthAndQuery =
+        req.headers["api-key"] === "gw-key" &&
+        Boolean(req.url?.includes("/models?api-version=2024-10-21"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "qwen3-32b" }, { id: "gpt-4o" }] }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address() as { port: number };
+    try {
+      const probed = await probeOpenAICompatModels({
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        apiKey: "gw-key",
+        authHeader: "api-key",
+        authPrefix: "",
+        queryParams: { "api-version": "2024-10-21" },
+        timeoutMs: 3_000,
+      });
+      expect(probed.ok).toBe(true);
+      expect(sawAuthAndQuery).toBe(true);
+      expect(probed.models).toEqual(["qwen3-32b", "gpt-4o"]);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
   });
 });

@@ -3,25 +3,25 @@
 ## Last updated
 - Date: 2026-12-07
 - Agent/model: Antigravity
-- Branch @ commit: `main` (5-step ACP/API/3-Tier/Classifier Setup Wizard, generic ACP `acpCommand`/`acpArgs` + live probing, multi-provider classifier `gemini`/`openai`/`anthropic`/`heuristic`, `80x24`/`120x36` TUI overhaul approved by `tui-ux-critic`)
+- Branch @ commit: `main` (cancellable `Esc` ACP/API probing, QwenPaw/NOC Cowork/GDEClaw/CSIO CoDev & lesser-known ACP presets with hermetic `mergeAcpEnv`, Step 2a `[v]` Env + Step 2b `[h]` Auth/Headers forms, single-form `[4] Models` custom provider editor)
 
 ## Current state
 - **5-Step Interactive Setup Wizard & Control Center (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/tui/screen.ts`, `src/tui/setup.ts`)**:
   - First run or `pnpm setup` opens the standalone 5-step wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`); `pnpm ui` / `decision-router` opens the full 6-tab Control Center (`Dashboard`, `Setup`, `Settings`, `Models`, `Keys`, `Logs`).
-  - Both `80x24` and `120x36` split-pane (Live Draft Summary sidebar) layouts verified at 0 overflow and approved (`9.6-9.8/10`) after iterative `tui-ux-critic` visual/UX audits.
-  - Non-interactive `pnpm setup -- --non-interactive --preset <name>` remains 100% intact for CI/automation.
-- **Generic ACP Adapter & Live Probing (`src/config/schema.ts`, `src/providers/acp-adapter.ts`)**:
-  - Supports both `agy` multi-profile pools (`acpProfiles`) and any custom ACP CLI via `acpCommand`, `acpArgs`, `acpThinkingSuffix`, `acpEnv`, `probeAcpAgentModels`, and cross-platform `findCommandOnPath`.
-- **Multi-Provider Classifier (`src/config/schema.ts`, `src/router/gemini-classifier.ts`, `src/config/editor.ts`)**:
-  - Supports `gemini`, `openai` (including keyless localhost Ollama/LM Studio/vLLM with `response_format` fallback), `anthropic` (`/v1/messages`), and `heuristic` (`<1ms`, zero external API calls).
-- **Cross-Platform Daemon Manager, Safe `.env`/Raw-YAML Editor & Windows CI**:
-  - Detached background daemon (`start --daemon`, `stop`, `restart`, `status`, `logs`), safe `.env`/YAML persistence (never writes secrets to `config.yaml`), and `[ubuntu-latest, windows-latest]` GitHub Actions CI.
+  - Step 2a surfaces core ACP CLIs (`agy`, `claude-code-acp`, `codex-acp`, `opencode`, `gemini-cli`, `goose`) plus installed QwenPaw/lesser-known ACP agents (`noc-cowork`, `gdeclaw`, `csio-codev`, `qwenpaw`, `kimi`, `kiro-cli`, `auggie`, `cline`), `[a]` preset picker, `[v]` env editor (`acpEnv`), and `Esc`-cancellable `[p]` probing.
+  - Step 2b & `[4] Models -> Providers` support custom OpenAI/Anthropic/Gemini-compatible gateways with `[e]` URL/key/model form, `[h]` `authHeader`/`authPrefix`/`queryParams`/`headers` form, and `Esc`-cancellable `/models` probing (`probeOpenAICompatModels`).
+  - All `80x24` & `120x36` frames approved by `tui-ux-critic` (`9.7–9.9/10`, `0 P0 / 0 P1`).
+- **Hermetic ACP Runner & Cancellable Probe (`src/providers/acp-adapter.ts`)**:
+  - `mergeAcpEnv` preserves single-casing `Path`/`PATH` on Windows, prepends `PATH`/`PATH_PREPEND` overrides + `<installDir>/Scripts` + `<installDir>` onto `PATH`, and defaults `PYTHONNOUSERSITE=1` for `qwenpaw`/`copaw` executables.
+  - `probeAcpAgentModels` uses staged `initialize` (`5s/8s/12s`) + total (`10s/14s/18s`) timeouts, `configOptions` + `availableModels` parsing, non-blocking handshake request responses, and immediate `AbortSignal` tree kill.
+- **Multi-Provider Classifier & Cross-Platform Daemon (`src/router/gemini-classifier.ts`, `src/runtime/daemon.ts`)**:
+  - Supports `gemini`, `openai` (keyless localhost or authenticated gateway), `anthropic`, and `heuristic` (`<1ms`), plus Windows & POSIX detached daemon management.
 
 ## In progress
 - None.
 
 ## Next steps
-- None required; optional future enhancement: live SSE log stream inside `[6] Logs`.
+- Optional: pass `AbortSignal` into `discoverEnvironment` during Step 2b secondary local/Gemini probe.
 
 ## Waiting on the user
 - None.
@@ -36,7 +36,7 @@
 - Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test`
 
 ## Gotchas
-- `estimateModelStrength` in [auto-calibrator.ts](src/router/auto-calibrator.ts) uses word boundaries so `gemini-*` names without `outputPer1M` are never misclassified as `mini`.
-- Generic ACP CLIs (`claude-code-acp`, `codex-acp`, `opencode`, `gemini`, `goose`) set `acpThinkingSuffix: false` by default so model names aren't suffixed with `-low`/`-high`; only `agy` defaults `acpThinkingSuffix: true`.
-- `resolveAcpBinary` isolates temp `binDir` test runs (`hasExplicitBinDir`) while discovering `PATH` binaries normally at runtime; wrapper scripts under `~/.local/bin/agy2` are bypassed via `<profile>.bin` + `HOME=~/.gemini/profiles/<profile>`.
+- Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` share `Scripts\qwenpaw.exe acp --agent default` and require per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` under `%USERPROFILE%` (plus `PYTHONNOUSERSITE=1` and `Scripts` + install root on `Path`), all handled automatically by `EXTRA_ACP_AGENT_PRESETS` and `mergeAcpEnv`.
+- Do NOT mix `PATH` and `Path` keys in Windows `spawn` `env` objects; `mergeAcpEnv` consolidates into one case-preserving key.
+- `resolveAcpBinary` isolates temp `binDir` test runs (`hasExplicitBinDir`) while discovering `PATH` binaries normally at runtime.
 - Uses Node 22 built-in `node:sqlite` (`DatabaseSync`), emitting a harmless experimental warning on startup.
