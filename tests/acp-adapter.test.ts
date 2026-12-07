@@ -223,13 +223,21 @@ rl.on("line", (line) => {
   return { scriptPath, cwd: dir };
 }
 
-afterEach(() => {
+afterEach(async () => {
   for (const ad of adaptersToShutdown.splice(0)) {
     ad.shutdown();
   }
+  if (process.platform === "win32" && tempDirs.length > 0) {
+    await new Promise((r) => setTimeout(r, 80));
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await fs.promises.rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 25,
+      retryDelay: 100,
+    });
   }
 });
 

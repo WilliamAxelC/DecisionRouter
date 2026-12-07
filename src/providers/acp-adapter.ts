@@ -540,15 +540,29 @@ export function killProcessTree(
         stdio: "ignore",
         windowsHide: true,
       });
-      killer.on("error", () => {});
+      killer.on("error", () => {
+        try {
+          process.kill(pid);
+        } catch {
+          // already exited
+        }
+      });
+      killer.on("exit", (code) => {
+        if (code && code !== 0) {
+          try {
+            process.kill(pid);
+          } catch {
+            // already exited
+          }
+        }
+      });
       killer.unref();
     } catch {
-      // ignore spawn error
-    }
-    try {
-      process.kill(pid);
-    } catch {
-      // already exited
+      try {
+        process.kill(pid);
+      } catch {
+        // already exited
+      }
     }
     return;
   }

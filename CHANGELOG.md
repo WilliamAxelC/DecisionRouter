@@ -16,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Preserves `${ENV_VAR:-}` placeholders when saving `config.yaml` (never writes expanded secrets to YAML), creates `.bak` backups, manages `.env` with CRLF/LF preservation, comment preservation, and instant `process.env` synchronization.
 - **Real Windows + Ubuntu GitHub Actions CI & Test Coverage (`.github/workflows/ci.yml`, `tests/config-editor-env.test.ts`, `tests/daemon.test.ts`, `tests/control-center-tui.test.ts`)**:
   - Added matrix CI on `[ubuntu-latest, windows-latest]` running `pnpm typecheck`, `pnpm build`, `pnpm test`, and an end-to-end `node dist/cli.js` daemon lifecycle smoke test (PowerShell on Windows, Bash on Ubuntu).
+
+### Fixed
+- Fixed Windows `killProcessTree` race (`src/providers/acp-adapter.ts`, `tests/acp-adapter.test.ts`) where calling `process.kill(pid)` synchronously before `taskkill /pid <pid> /T /F` killed the parent wrapper before `taskkill` could terminate grandchild processes, leaving temp working directories locked (`EBUSY`).
+
+### Added (Earlier)
 - Multi-API upstream configuration & Setup TUI expansion (`src/config/schema.ts`, `src/providers/base.ts`, `src/providers/openai-adapter.ts`, `src/providers/anthropic-adapter.ts`, `src/config/loader.ts`, `src/tui/setup.ts`, `src/cli.ts`, `tests/protocols.test.ts`, `tests/setup-tui.test.ts`):
   - Added `authHeader`, `authPrefix`, `queryParams`, `extraBody`, `includeStreamUsage`, and `supportsReasoningEffort` on `ProviderConfigSchema`, plus query-preserving `joinUrl`, `fetchWithProviderKeys` multi-key `429`/`401`/`403` rotation, OpenAI `o1/o3/o4/gpt-5` `max_completion_tokens`/`reasoning_effort`, DeepSeek/OpenRouter/vLLM `reasoning_content` extraction, and DeepSeek/Qwen/local zero-cost pricing defaults.
   - Added 14-provider `PROVIDER_CATALOG`, live Ollama/LM Studio discovery, `local-cloud` and `multi-api` presets, interactive custom endpoint & model prompts, `3tier-a`/`3tier-b` layouts, classifier mode selector (`gemini-decisions`, `gemini-flash`, `heuristic-only`), and save+calibrate action in `pnpm setup`.
