@@ -38,6 +38,10 @@ export const ProviderConfigSchema = z.object({
   acpProfiles: z.array(z.string()).default([]),
   acpCwd: z.string().optional(),
   acpBinDir: z.string().optional(),
+  acpCommand: z.string().optional(),
+  acpArgs: z.array(z.string()).optional(),
+  acpThinkingSuffix: z.boolean().optional(),
+  acpEnv: z.record(z.string()).default({}),
   acpDangerouslySkipPermissions: z.boolean().default(false),
 });
 
@@ -64,10 +68,14 @@ export const DecisionModelEntrySchema = z.object({
 });
 
 export const DecisionModelConfigSchema = z.object({
-  provider: z.literal("gemini").default("gemini"),
+  provider: z.enum(["gemini", "openai", "anthropic", "heuristic"]).default("gemini"),
   baseUrl: z
     .string()
     .default("https://generativelanguage.googleapis.com/v1beta"),
+  authHeader: z.string().optional(),
+  authPrefix: z.string().optional(),
+  headers: z.record(z.string()).default({}),
+  queryParams: z.record(z.string()).default({}),
   timeoutMs: z.number().int().positive().default(600),
   maxContextChars: z.number().int().positive().default(1800),
   cacheTtlSec: z.number().int().nonnegative().default(60),

@@ -29,7 +29,12 @@ Requires **Node.js 22+** (built-in `node:sqlite` — zero native C++ build tools
    # or after build / global link:
    decision-router
    ```
-   On first run (when `config.yaml` doesn't exist yet), the Control Center opens directly on **`[2] Setup`** where you can pick **Express Auto-Setup**, paste your API key(s) into `.env` (masked input), preview your tier ladder, and **Save & Start** the background router in seconds.
+   On first run (when `config.yaml` doesn't exist yet), or via `pnpm setup`, the Control Center opens the **5-step Setup Wizard**:
+   1. **Choose Model Sources** — **Hybrid (ACP + API)**, **ACP Agents Only (Any ACP CLI)**, **API Keys / Local Servers Only**, or **Express Quick-Fill**
+   2. **ACP Agents & API/Local Providers** — enable/add any ACP agent (`agy`, `@zed-industries/claude-agent-acp`, `codex-acp`, `opencode`, `gemini --experimental-acp`, `goose`, or custom `command + args` + live `probeAcpAgentModels`) and/or API keys + Ollama/LM Studio
+   3. **3 Tiers & Specialist** — assign your own Tier 1/2/3 models (+ optional Coding Specialist, thinking level, fallbacks, and Layout A/B mapping)
+   4. **Decision Classifier** — choose **Gemini Decisions API**, **Gemini Flash Lite**, **OpenAI-Compat / Local** (Ollama, LM Studio, vLLM, OpenRouter, DeepSeek, Groq), **Anthropic Haiku**, or **Heuristic-Only (`<1ms`, zero keys)**
+   5. **Review & Apply** — dry-run route tester (`t`), server host/port/auth (`h`), preflight `.env` key check, and **Save & Start** / **Calibrate**
 
 3. **Or manage everything directly from CLI:**
    ```bash
@@ -53,7 +58,7 @@ Requires **Node.js 22+** (built-in `node:sqlite` — zero native C++ build tools
 
 Launch with `pnpm ui` (or `decision-router` on any interactive terminal — Windows Terminal, PowerShell, CMD, macOS Terminal, Linux):
 - **`[1] Dashboard`** — live running/stopped status, PID, uptime, start/stop/restart actions, inline route tester (`t`), active calibration (`c`), client setup snippets (`p`), 24h cost savings, and `AutoCalibrator` thresholds.
-- **`[2] Setup`** — 3-step Express Setup with automatic API key / Ollama / LM Studio / ACP discovery, preset selector, one-key `GEMINI_API_KEY` entry, and **Save & Start**.
+- **`[2] Setup`** — 5-step Setup Wizard: Source Mode (Hybrid / ACP Only / API Only / Express) -> Generic ACP Agents (`command + args` + live `session/new` model probing) & API/Local Providers -> Custom 3 Tiers + Coding Specialist -> Multi-Provider Classifier (`gemini`, `openai`, `anthropic`, `heuristic`) -> Review, Dry-Run Test Route & **Save & Start** (with split-pane Live Draft Summary sidebar on wide terminals).
 - **`[3] Settings`** — interactive editor for server host/port/auth/dashboard, decision classifier mode, per-profile risk thresholds & toggles, circuit breaker, and model intercepts (saves safely to `config.yaml` with `.bak` backup without ever expanding `${ENV_VAR}` secrets).
 - **`[4] Models`** — switch between **Tier Ladder** (set primary/fallback models and `thinkingLevel` per tier/specialist) and **Providers** (toggle any of the 14 built-in providers or add custom OpenAI/Anthropic/Gemini-compatible endpoints).
 - **`[5] Keys`** — manage `.env` API keys & `ROUTER_AUTH_TOKEN` with masked display (`AIza...4k9d`) and live connectivity probes (`p`).
@@ -119,7 +124,7 @@ pnpm restart
 pnpm stop
 pnpm logs -- --lines 50 --follow
 
-# Quick setup wizard & active calibration
+# Standalone 5-step interactive wizard (or non-interactive CI/script preset) & active calibration
 pnpm setup
 pnpm calibrate
 

@@ -41,7 +41,10 @@ export function startRouterServer(overrides?: {
     );
   }
 
-  if (config.decisionModel.apiKeys.length === 0) {
+  if (
+    config.decisionModel.provider === "gemini" &&
+    config.decisionModel.apiKeys.length === 0
+  ) {
     console.warn(
       "[DecisionRouter] GEMINI_API_KEY not set — decision engine will run in fast-path + heuristic mode.",
     );

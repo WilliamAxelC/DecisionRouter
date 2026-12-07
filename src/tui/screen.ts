@@ -37,6 +37,8 @@ export type KeyName =
   | "enter"
   | "escape"
   | "ctrl-c"
+  | "ctrl-u"
+  | "ctrl-w"
   | "tab"
   | "shift-tab"
   | "backspace"
@@ -77,13 +79,56 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_STRIP_RE, "");
 }
 
+/**
+ * Computes terminal display column width (0 combining/VS16, 2 CJK/Emoji, 1 standard).
+ */
+export function charDisplayWidth(cp: number): number {
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    cp === 0x200d ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  ) {
+    return 0;
+  }
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6b) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
 export function visibleLength(text: string): number {
-  return [...stripAnsi(text)].length;
+  const plain = stripAnsi(text);
+  let width = 0;
+  for (const glyph of plain) {
+    const cp = glyph.codePointAt(0);
+    if (cp !== undefined) {
+      width += charDisplayWidth(cp);
+    }
+  }
+  return width;
 }
 
 /**
- * Truncates an ANSI-styled string to at most `maxWidth` visible columns without
- * leaving unclosed escape sequences.
+ * Truncates an ANSI-styled string to at most `maxWidth` visible display columns
+ * without leaving unclosed escape sequences or splitting wide glyphs past `maxWidth`.
  */
 export function truncateAnsi(
   text: string,
@@ -93,7 +138,8 @@ export function truncateAnsi(
   if (maxWidth <= 0) return "";
   if (visibleLength(text) <= maxWidth) return text;
 
-  const target = maxWidth > 1 ? maxWidth - 1 : maxWidth;
+  const ellipsisWidth = Math.max(1, visibleLength(ellipsis));
+  const target = maxWidth > ellipsisWidth ? maxWidth - ellipsisWidth : maxWidth;
   let visible = 0;
   let out = "";
   let hasAnsi = false;
@@ -121,13 +167,14 @@ export function truncateAnsi(
     const cp = text.codePointAt(i);
     if (cp === undefined) break;
     const ch = String.fromCodePoint(cp);
-    if (visible >= target) break;
+    const w = charDisplayWidth(cp);
+    if (visible + w > target) break;
     out += ch;
-    visible += 1;
+    visible += w;
     i += ch.length;
   }
 
-  if (maxWidth > 1) {
+  if (maxWidth > ellipsisWidth) {
     out += ellipsis;
   }
   if (hasAnsi) {
@@ -224,6 +271,16 @@ export function parseRawKeyBuffer(buf: Buffer): NormalizedKey[] {
 
     if (ch === "\x03") {
       keys.push({ name: "ctrl-c" });
+      i += 1;
+      continue;
+    }
+    if (ch === "\x15") {
+      keys.push({ name: "ctrl-u" });
+      i += 1;
+      continue;
+    }
+    if (ch === "\x17") {
+      keys.push({ name: "ctrl-w" });
       i += 1;
       continue;
     }

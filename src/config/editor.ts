@@ -165,6 +165,8 @@ export function updateClassifierSettings(
   const dm = asObject(next.decisionModel);
 
   if (patch.mode === "gemini-decisions") {
+    dm.provider = "gemini";
+    dm.baseUrl = "https://generativelanguage.googleapis.com/v1beta";
     dm.models = [
       {
         id: "gemini-decision-1",
@@ -182,6 +184,8 @@ export function updateClassifierSettings(
       dm.timeoutMs = 4000;
     }
   } else if (patch.mode === "gemini-flash") {
+    dm.provider = "gemini";
+    dm.baseUrl = "https://generativelanguage.googleapis.com/v1beta";
     dm.models = [
       { id: "gemini-2.5-flash-lite", api: "generateContent", rpm: 15, rpd: 1000 },
       { id: "gemini-2.5-flash", api: "generateContent", rpm: 10, rpd: 250 },
@@ -191,6 +195,7 @@ export function updateClassifierSettings(
       dm.apiKeys = ["${GEMINI_API_KEY:-}", "${GEMINI_API_KEY_2:-}"];
     }
   } else if (patch.mode === "heuristic-only") {
+    dm.provider = "heuristic";
     dm.apiKeys = [];
     dm.allowSelfAnswer = false;
   }

@@ -111,12 +111,15 @@ const THINKING_SUFFIX_MAP: Record<ThinkingLevel, string> = {
 
 /**
  * Maps a base model name and optional DecisionRouter ThinkingLevel into an Antigravity ACP modelId.
+ * Generic ACP agents (`appendSuffix = false`) keep the literal `model` name unmodified.
  */
 export function resolveAcpModelId(
   model: string,
   thinkingLevel?: ThinkingLevel,
+  appendSuffix = true,
 ): string {
   const trimmed = model.trim();
+  if (!appendSuffix) return trimmed;
   if (/-(?:minimal|low|medium|high|xhigh)$/i.test(trimmed)) {
     return trimmed;
   }
@@ -142,21 +145,29 @@ function getDefaultAcpBinDir(): string {
   return path.join(getDefaultBaseHome(), ".local", "bin");
 }
 
-function findExecutableInDir(dir: string, baseNames: string[]): string | null {
+function findExecutableInDir(
+  dir: string,
+  baseNames: string[],
+  platform: NodeJS.Platform = process.platform,
+  requireExecutable = false,
+): string | null {
   for (const name of baseNames) {
     const full = path.join(dir, name);
     try {
       if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        if (requireExecutable && platform !== "win32") {
+          fs.accessSync(full, fs.constants.X_OK);
+        }
         return full;
       }
     } catch {
-      // ignore unreadable candidates
+      // ignore unreadable or non-executable candidates
     }
   }
   return null;
 }
 
-function findCommandOnPath(
+export function findCommandOnPath(
   name: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -176,7 +187,7 @@ function findCommandOnPath(
       : [name];
 
   for (const dir of dirs) {
-    const found = findExecutableInDir(dir, candidates);
+    const found = findExecutableInDir(dir, candidates, platform, true);
     if (found) return found;
   }
   return null;
@@ -189,12 +200,14 @@ function findCommandOnPath(
  */
 export function resolveAcpBinary(
   profile: string,
-  binDir = getDefaultAcpBinDir(),
+  binDir?: string,
   homeDir = getDefaultBaseHome(),
   platform: NodeJS.Platform = process.platform,
 ): { command: string; env: NodeJS.ProcessEnv; profileName: string } {
   const isWin = platform === "win32";
   const pathApi = isWin ? path.win32 : path.posix;
+  const hasExplicitBinDir = binDir !== undefined;
+  const effectiveBinDir = binDir ?? getDefaultAcpBinDir();
 
   if (
     profile.includes("/") ||
@@ -237,7 +250,12 @@ export function resolveAcpBinary(
       : []),
   ];
   if (fs.existsSync(profileHome)) {
-    const isolatedBin = findExecutableInDir(binDir, isolatedNames);
+    const isolatedBin = findExecutableInDir(
+      effectiveBinDir,
+      isolatedNames,
+      platform,
+      false,
+    );
     if (isolatedBin) {
       return {
         command: isolatedBin,
@@ -251,7 +269,7 @@ export function resolveAcpBinary(
     profile,
     ...(isWin ? [`${profile}.exe`, `${profile}.cmd`, `${profile}.bat`] : []),
   ];
-  const directBin = findExecutableInDir(binDir, directNames);
+  const directBin = findExecutableInDir(effectiveBinDir, directNames, platform, false);
   if (directBin) {
     return {
       command: directBin,
@@ -260,7 +278,7 @@ export function resolveAcpBinary(
     };
   }
 
-  if (isWin) {
+  if (!hasExplicitBinDir) {
     const onPath = findCommandOnPath(profile, process.env, platform);
     if (onPath) {
       return {
@@ -932,6 +950,165 @@ function buildCanonicalResponseFromAcp(
   };
 }
 
+export interface AcpProbeResult {
+  ok: boolean;
+  models: Array<{ modelId: string; name?: string }>;
+  error?: string;
+  latencyMs: number;
+}
+
+/**
+ * Probes any ACP-compatible CLI agent over JSON-RPC stdio (`initialize` -> `session/new`)
+ * and extracts reported `availableModels` safely with bounded timeout and tree cleanup.
+ */
+export async function probeAcpAgentModels(opts: {
+  command: string;
+  args: string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  extraEnv?: Record<string, string>;
+  timeoutMs?: number;
+}): Promise<AcpProbeResult> {
+  const t0 = performance.now();
+  const cmd = opts.command.trim();
+  if (!cmd) {
+    return { ok: false, models: [], error: "Missing ACP command", latencyMs: 0 };
+  }
+  const cwd = opts.cwd ?? os.tmpdir();
+  try {
+    fs.mkdirSync(cwd, { recursive: true });
+  } catch {
+    // ignore mkdir error if tmpdir
+  }
+
+  const defaultTimeout = /(?:^|[/\\])npx(?:\.cmd)?$/i.test(cmd) ? 25_000 : 12_000;
+  const timeoutMs = opts.timeoutMs ?? defaultTimeout;
+  const childEnv: NodeJS.ProcessEnv = {
+    ...(opts.env ?? sanitizeAcpEnv(undefined)),
+    ...(opts.extraEnv ?? {}),
+  };
+
+  return await new Promise<AcpProbeResult>((resolve) => {
+    let settled = false;
+    let stderrTail = "";
+    const child = spawnAcpProcess(cmd, opts.args, { cwd, env: childEnv });
+
+    const finish = (res: Omit<AcpProbeResult, "latencyMs">) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        rl.close();
+      } catch {
+        // ignore
+      }
+      try {
+        child.stdin.end();
+      } catch {
+        // ignore
+      }
+      killProcessTree(child.pid);
+      resolve({
+        ...res,
+        latencyMs: Math.round(performance.now() - t0),
+      });
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        ok: false,
+        models: [],
+        error: `Timed out after ${timeoutMs}ms${stderrTail ? ` (${stderrTail.trim().slice(-120)})` : ""}`,
+      });
+    }, timeoutMs);
+    timer.unref();
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-600);
+    });
+
+    child.on("error", (err) => {
+      finish({ ok: false, models: [], error: err.message });
+    });
+
+    child.on("exit", (code) => {
+      finish({
+        ok: false,
+        models: [],
+        error: stderrTail.trim() || `Exited with code ${code ?? "null"}`,
+      });
+    });
+
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      if (settled || !line.trim()) return;
+      try {
+        const msg = JSON.parse(line) as {
+          id?: number;
+          error?: { message?: unknown };
+          result?: {
+            models?: { availableModels?: Array<{ modelId?: unknown; name?: unknown }> };
+            availableModels?: Array<{ modelId?: unknown; name?: unknown }>;
+          };
+        };
+        if (msg.error) {
+          finish({
+            ok: false,
+            models: [],
+            error: String(msg.error.message ?? "ACP JSON-RPC error"),
+          });
+          return;
+        }
+        if (msg.id === 1) {
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "session/new",
+              params: { cwd, mcpServers: [] },
+            }) + "\n",
+          );
+        } else if (msg.id === 2) {
+          const raw =
+            msg.result?.models?.availableModels ??
+            msg.result?.availableModels ??
+            [];
+          const models = raw
+            .map((m) => ({
+              modelId: String(m.modelId ?? "").trim(),
+              ...(m.name ? { name: String(m.name) } : {}),
+            }))
+            .filter((m) => m.modelId.length > 0);
+          finish({ ok: true, models });
+        }
+      } catch {
+        // ignore partial JSON or non-JSON stdout banner lines
+      }
+    });
+
+    try {
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: "decision-router-probe", version: "1" },
+          },
+        }) + "\n",
+      );
+    } catch (err) {
+      finish({
+        ok: false,
+        models: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+}
+
 interface ActiveWorkerSession {
   modelId: string;
   prompt: string;
@@ -964,6 +1141,7 @@ interface WorkerSpawnConfig {
   commandOverride?: string;
   argsOverride?: string[];
   envOverride?: NodeJS.ProcessEnv;
+  extraEnv?: Record<string, string>;
 }
 
 class WarmAcpWorker {
@@ -987,11 +1165,27 @@ class WarmAcpWorker {
       : null;
   }
 
-  matchesConfig(cfg: Pick<WorkerSpawnConfig, "cwd" | "binDir" | "dangerouslySkipPermissions">): boolean {
+  matchesConfig(
+    cfg: Pick<
+      WorkerSpawnConfig,
+      | "cwd"
+      | "binDir"
+      | "dangerouslySkipPermissions"
+      | "commandOverride"
+      | "argsOverride"
+      | "extraEnv"
+    >,
+  ): boolean {
     return (
       this.cfg.cwd === cfg.cwd &&
       this.cfg.binDir === cfg.binDir &&
-      Boolean(this.cfg.dangerouslySkipPermissions) === Boolean(cfg.dangerouslySkipPermissions)
+      Boolean(this.cfg.dangerouslySkipPermissions) ===
+        Boolean(cfg.dangerouslySkipPermissions) &&
+      this.cfg.commandOverride === cfg.commandOverride &&
+      JSON.stringify(this.cfg.argsOverride ?? null) ===
+        JSON.stringify(cfg.argsOverride ?? null) &&
+      JSON.stringify(this.cfg.extraEnv ?? {}) ===
+        JSON.stringify(cfg.extraEnv ?? {})
     );
   }
 
@@ -1069,7 +1263,10 @@ class WarmAcpWorker {
       "--disable-telemetry",
       ...(this.cfg.dangerouslySkipPermissions ? ["--dangerously-skip-permissions"] : []),
     ];
-    const env = this.cfg.envOverride ?? resolved.env;
+    const env = {
+      ...(this.cfg.envOverride ?? resolved.env),
+      ...(this.cfg.extraEnv ?? {}),
+    };
 
     const child = spawnAcpProcess(command, args, {
       cwd: this.cfg.cwd,
@@ -1181,6 +1378,21 @@ class WarmAcpWorker {
           return;
         }
         if (sess && !sess.settled) {
+          if (
+            msg.id === sess.setModelId &&
+            (errObj.code === -32601 || /method not found|unsupported/i.test(msgText))
+          ) {
+            this.send({
+              jsonrpc: "2.0",
+              id: sess.promptId,
+              method: "session/prompt",
+              params: {
+                sessionId: sess.sessionId,
+                prompt: [{ type: "text", text: sess.prompt }],
+              },
+            });
+            return;
+          }
           this.settleSessionFailure(sess, status, msgText, undefined, true);
         }
         return;
@@ -1204,12 +1416,24 @@ class WarmAcpWorker {
           return;
         }
         sess.sessionId = sessionId;
-        this.send({
-          jsonrpc: "2.0",
-          id: sess.setModelId,
-          method: "session/set_model",
-          params: { sessionId, modelId: sess.modelId },
-        });
+        if (!sess.modelId || sess.modelId === "default") {
+          this.send({
+            jsonrpc: "2.0",
+            id: sess.promptId,
+            method: "session/prompt",
+            params: {
+              sessionId,
+              prompt: [{ type: "text", text: sess.prompt }],
+            },
+          });
+        } else {
+          this.send({
+            jsonrpc: "2.0",
+            id: sess.setModelId,
+            method: "session/set_model",
+            params: { sessionId, modelId: sess.modelId },
+          });
+        }
       } else if (msg.id === sess.setModelId) {
         this.send({
           jsonrpc: "2.0",
@@ -1434,9 +1658,13 @@ export class AcpAdapter implements UpstreamAdapter {
   }
 
   private getProfilesForProvider(providerConfig: ProviderConfig): string[] {
-    return providerConfig.acpProfiles && providerConfig.acpProfiles.length > 0
-      ? providerConfig.acpProfiles
-      : ["agy"];
+    if (providerConfig.acpProfiles && providerConfig.acpProfiles.length > 0) {
+      return providerConfig.acpProfiles;
+    }
+    if (providerConfig.acpCommand && providerConfig.acpCommand.trim()) {
+      return [providerConfig.acpCommand.trim()];
+    }
+    return ["agy"];
   }
 
   private releaseProfile(st: ProfilePoolState): void {
@@ -1553,10 +1781,17 @@ export class AcpAdapter implements UpstreamAdapter {
     },
   ): Promise<AcpRunResult> {
     const cwd = providerConfig.acpCwd ?? DEFAULT_ACP_SANDBOX_DIR;
+    const commandOverride =
+      providerConfig.acpProfiles.length === 0 && providerConfig.acpCommand?.trim()
+        ? providerConfig.acpCommand.trim()
+        : undefined;
     const spawnCfg = {
       cwd,
       binDir: providerConfig.acpBinDir,
       dangerouslySkipPermissions: providerConfig.acpDangerouslySkipPermissions,
+      commandOverride,
+      argsOverride: providerConfig.acpArgs,
+      extraEnv: providerConfig.acpEnv,
     };
     if (!st.worker || !st.worker.matchesConfig(spawnCfg)) {
       st.worker?.shutdown();
@@ -1613,7 +1848,13 @@ export class AcpAdapter implements UpstreamAdapter {
     model: string,
   ): Promise<UpstreamResult> {
     const profiles = this.getProfilesForProvider(providerConfig);
-    const modelId = resolveAcpModelId(model, req.thinkingLevel);
+    const useThinkingSuffix =
+      providerConfig.acpThinkingSuffix ?? !providerConfig.acpCommand;
+    const modelId = resolveAcpModelId(
+      model,
+      req.thinkingLevel,
+      useThinkingSuffix,
+    );
     const prompt = formatCanonicalRequestAsAcpPrompt(req, {
       noTools: !providerConfig.acpDangerouslySkipPermissions,
     });

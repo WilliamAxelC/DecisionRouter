@@ -7,6 +7,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **5-Step ACP / API / 3-Tier / Classifier TUI Setup Wizard (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/tui/screen.ts`, `src/tui/setup.ts`)**:
+  - Replaced single-preset setup with a guided 5-step Terminal UI wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`) engineered cleanly for `80x24` terminals plus a split-pane **Live Draft Summary** sidebar at `>= 112` columns.
+  - Added Source Mode selection (**Hybrid ACP + API**, **ACP Agents Only**, **API Keys / Local Only**, and **Express Quick-Fill**), multi-field Form & Checklist modals (`Ctrl+U` clear field, `Ctrl+W` delete word), empty-start masked `.env` key modals, global `?` help overlay, unsafe-quit confirmation guard, Step 4 missing-key rescue, Step 5 preflight checks, in-memory `[t]` dry-run Test Route, `[h]` server host/port/auth modal, and `[g]` step jump.
+  - Added wide-glyph/combining-mark column width accounting (`visibleLength`/`truncateAnsi` in `src/tui/screen.ts`) using single-width box glyphs for crisp Windows Terminal, PowerShell, CMD, macOS, and Linux alignment.
+- **Generic ACP CLI Support & Live Model Probing (`src/config/schema.ts`, `src/providers/acp-adapter.ts`)**:
+  - Added `acpCommand`, `acpArgs`, `acpThinkingSuffix`, and `acpEnv` to `ProviderConfigSchema` so DecisionRouter drives any ACP-compatible stdio CLI (`agy` multi-profile pool, `@zed-industries/claude-agent-acp`, `codex-acp`, `opencode`, `gemini --experimental-acp`, `goose`, or custom binaries) with `-32601` `session/set_model` tolerance and opt-out thinking suffixes.
+  - Added `probeAcpAgentModels` and cross-platform `findCommandOnPath` (`X_OK` check on POSIX, `.exe/.cmd/.bat` on Windows) for live ACP `initialize` + `session/new` model discovery.
+- **Multi-Provider Decision Classifier (`src/config/schema.ts`, `src/router/gemini-classifier.ts`, `src/config/editor.ts`)**:
+  - Expanded `DecisionModelConfigSchema` (`provider: "gemini" | "openai" | "anthropic" | "heuristic"`, `authHeader`, `authPrefix`, `headers`, `queryParams`) so per-step classification supports Google AI Studio (`gemini-decision-1`, `gemini-2.5-flash-lite`), OpenAI-compatible/local servers (keyless Ollama/LM Studio/vLLM, OpenRouter, DeepSeek, Groq), Anthropic Messages API (`claude-haiku-4-5`), and zero-call `heuristic` mode.
+
+### Fixed
+- Fixed `resolveAcpBinary` (`src/providers/acp-adapter.ts`) so explicit `binDir` tests isolate cleanly without falling back to host `PATH` binaries while keeping runtime `PATH` lookup intact, and enforced executable permission bits only during `findCommandOnPath` lookup.
+- Fixed standalone `pnpm setup` cancellation propagation (`runControlCenterTui` returning `{ cancelled }`), legacy `providers.acp` multi-profile identity preservation (`usesProfiles`/`templateId`), and `gemini-flash` classifier model selection persistence.
+
+### Added (Terminal UI & Daemon Control Center)
 - **Terminal UI Control Center & Simplified Express Setup (`src/tui/app.ts`, `src/tui/screen.ts`, `src/tui/setup.ts`, `src/cli.ts`, `package.json`)**:
   - Added full-screen zero-dependency ANSI Control Center TUI (`decision-router` on interactive TTY, `decision-router ui`, `pnpm ui`) with 6 tabs: `[1] Dashboard` (start/stop/restart, inline test-route, active calibration, PowerShell/CMD/Bash client snippets, 24h stats + `AutoCalibrator` overview), `[2] Setup` (Express Auto-Setup preset picker, one-key `GEMINI_API_KEY` `.env` entry, live preview, Save & Start), `[3] Settings` (server, classifier, per-profile thresholds/toggles, circuit breaker, model intercepts), `[4] Models` (Tier Ladder & 14-provider toggle + custom endpoint builder), `[5] Keys` (`.env` masked secret editor + live connectivity probe), and `[6] Logs` (daemon log tail + recent SQLite decisions).
   - Simplified standalone `pnpm setup` with `Express Quick Setup` as option #1 (including inline `.env` key entry and immediate daemon startup).

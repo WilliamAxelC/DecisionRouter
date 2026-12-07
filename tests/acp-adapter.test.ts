@@ -12,6 +12,7 @@ import {
   detectAcpBannerError,
   formatCanonicalRequestAsAcpPrompt,
   parseAcpToolCallsFromText,
+  probeAcpAgentModels,
   resolveAcpBinary,
   resolveAcpModelId,
   runAcpPrompt,
@@ -648,5 +649,117 @@ describe("Antigravity ACP adapter and helpers", () => {
       if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = prevKey;
     }
+  });
+
+  it("supports generic ACP command+args, skips thinking suffixes when acpThinkingSuffix=false, and probes available models", async () => {
+    expect(resolveAcpModelId("claude-sonnet-4-6", "HIGH", false)).toBe(
+      "claude-sonnet-4-6",
+    );
+    expect(resolveAcpModelId("claude-sonnet-4-6", "HIGH", true)).toBe(
+      "claude-sonnet-4-6-high",
+    );
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-generic-acp-"));
+    tempDirs.push(dir);
+    const setModelLogPath = path.join(dir, "set-model.log");
+    const argFlagLogPath = path.join(dir, "args.log");
+    const scriptPath = path.join(dir, "generic-acp.cjs");
+
+    const scriptBody = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.writeFileSync(${JSON.stringify(argFlagLogPath)}, JSON.stringify(process.argv.slice(2)), "utf8");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  } else if (m.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: {
+        sessionId: "generic-sess-1",
+        models: {
+          availableModels: [
+            { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+            { modelId: "claude-opus-4-6", name: "Claude Opus 4.6" },
+          ],
+        },
+      },
+    });
+  } else if (m.method === "session/set_model") {
+    fs.appendFileSync(${JSON.stringify(setModelLogPath)}, String(m.params?.modelId ?? "") + "\\n");
+    // Simulate ACP servers that omit session/set_model (-32601)
+    send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Method not found" } });
+  } else if (m.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: m.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "generic-acp-ok" },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: { stopReason: "end_turn", usage: { inputTokens: 12, outputTokens: 8 } },
+    });
+  }
+});
+`;
+    fs.writeFileSync(scriptPath, scriptBody, "utf8");
+
+    const probe = await probeAcpAgentModels({
+      command: process.execPath,
+      args: [scriptPath, "--acp-mode"],
+      cwd: dir,
+      timeoutMs: 10_000,
+    });
+    expect(probe.ok).toBe(true);
+    expect(probe.models).toEqual([
+      { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+      { modelId: "claude-opus-4-6", name: "Claude Opus 4.6" },
+    ]);
+
+    const adapter = new AcpAdapter();
+    adaptersToShutdown.push(adapter);
+    const providerCfg = ProviderConfigSchema.parse({
+      type: "acp",
+      acpCommand: process.execPath,
+      acpArgs: [scriptPath, "--custom-flag"],
+      acpThinkingSuffix: false,
+      acpCwd: dir,
+      timeoutMs: 10_000,
+    });
+
+    const res = await adapter.send(
+      {
+        protocol: "openai",
+        requestedModel: "auto",
+        messages: [{ role: "user", content: [{ type: "text", text: "Ping" }] }],
+        thinkingLevel: "HIGH",
+        stream: false,
+        headers: {},
+      },
+      "custom_acp",
+      providerCfg,
+      "claude-sonnet-4-6",
+    );
+
+    expect(res.kind).toBe("response");
+    if (res.kind === "response") {
+      expect(res.response.content.map((b) => b.text).join("")).toBe("generic-acp-ok");
+    }
+    expect(JSON.parse(fs.readFileSync(argFlagLogPath, "utf8"))).toEqual([
+      "--custom-flag",
+    ]);
+    expect(fs.readFileSync(setModelLogPath, "utf8").trim()).toBe("claude-sonnet-4-6");
   });
 });

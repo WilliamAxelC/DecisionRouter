@@ -1,28 +1,19 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { config as loadDotenv } from "dotenv";
 import YAML from "yaml";
-import { resolveEnvPath, upsertEnvVars } from "../config/env-file.js";
+import { loadConfig } from "../config/loader.js";
 import { RouterConfigSchema, type RouterConfig } from "../config/schema.js";
-import { parseOpenAIRequest } from "../protocols/openai.js";
 import {
   killProcessTree,
   resolveAcpBinary,
   spawnAcpProcess,
 } from "../providers/acp-adapter.js";
-import { normalizeProbeHost, startDaemon } from "../runtime/daemon.js";
 import {
   AutoCalibrator,
   formatCandidateKey,
 } from "../router/auto-calibrator.js";
-import {
-  formatActiveCalibrationReport,
-  runActiveCalibration,
-} from "../router/calibration-suite.js";
-import { DecisionEngine } from "../router/engine.js";
-import { DecisionStore } from "../storage/db.js";
 import type { CandidateRef, ThinkingLevel } from "../types/ir.js";
 
 export type SetupPreset =
@@ -577,6 +568,7 @@ async function probeGeminiModels(apiKey: string): Promise<GeminiModelProbe[]> {
  */
 export async function discoverEnvironment(opts?: {
   probeLive?: boolean;
+  probeLocal?: boolean;
   binDir?: string;
   homeDir?: string;
   env?: Record<string, string | undefined>;
@@ -600,31 +592,38 @@ export async function discoverEnvironment(opts?: {
     };
   });
 
-  const shouldProbe = opts?.probeLive !== false;
+  const shouldProbeLive = opts?.probeLive !== false;
+  const shouldProbeLocal = opts?.probeLocal ?? shouldProbeLive;
   let acpAvailableModels: AcpModelEntry[] = [];
   let geminiModelProbes: GeminiModelProbe[] = [];
   let ollamaModels: string[] = [];
   let lmStudioModels: string[] = [];
 
-  if (shouldProbe) {
+  if (shouldProbeLive || shouldProbeLocal) {
     const firstAvailableAcp = acpProfiles.find((p) => p.available);
     const firstGeminiKey =
       envKeys.geminiKeyNames.length > 0 ? env[envKeys.geminiKeyNames[0]] : undefined;
 
     const [acpModels, geminiProbes, ollamaFound, lmStudioFound] =
       await Promise.all([
-        firstAvailableAcp
+        shouldProbeLive && firstAvailableAcp
           ? probeAcpAvailableModels(firstAvailableAcp, opts?.binDir, opts?.homeDir)
           : Promise.resolve([]),
-        firstGeminiKey ? probeGeminiModels(firstGeminiKey) : Promise.resolve([]),
-        probeLocalModels("http://127.0.0.1:11434/api/tags", (json) => {
-          const list = (json as { models?: Array<{ name?: unknown }> })?.models;
-          return Array.isArray(list) ? list.map((m) => String(m.name ?? "")) : [];
-        }),
-        probeLocalModels("http://127.0.0.1:1234/v1/models", (json) => {
-          const list = (json as { data?: Array<{ id?: unknown }> })?.data;
-          return Array.isArray(list) ? list.map((m) => String(m.id ?? "")) : [];
-        }),
+        shouldProbeLive && firstGeminiKey
+          ? probeGeminiModels(firstGeminiKey)
+          : Promise.resolve([]),
+        shouldProbeLocal
+          ? probeLocalModels("http://127.0.0.1:11434/api/tags", (json) => {
+              const list = (json as { models?: Array<{ name?: unknown }> })?.models;
+              return Array.isArray(list) ? list.map((m) => String(m.name ?? "")) : [];
+            })
+          : Promise.resolve([]),
+        shouldProbeLocal
+          ? probeLocalModels("http://127.0.0.1:1234/v1/models", (json) => {
+              const list = (json as { data?: Array<{ id?: unknown }> })?.data;
+              return Array.isArray(list) ? list.map((m) => String(m.id ?? "")) : [];
+            })
+          : Promise.resolve([]),
       ]);
     acpAvailableModels = acpModels;
     geminiModelProbes = geminiProbes;
@@ -1390,164 +1389,6 @@ function renderDiscoverySummary(disc: EnvDiscoveryResult): string {
   return lines.join("\n");
 }
 
-async function selectSingle<T>(
-  title: string,
-  items: Array<{ label: string; hint?: string; value: T }>,
-  defaultIdx = 0,
-): Promise<T> {
-  return await new Promise<T>((resolve, reject) => {
-    let idx = Math.max(0, Math.min(defaultIdx, items.length - 1));
-    let renderedLines = 0;
-
-    const render = () => {
-      if (renderedLines > 0) {
-        process.stdout.write(`\x1b[${renderedLines}A\x1b[J`);
-      }
-      const out: string[] = [
-        c(ANSI.bold, title) + c(ANSI.dim, "  (↑/↓ move, Enter confirm, Esc cancel)"),
-      ];
-      items.forEach((item, i) => {
-        const cursor = i === idx ? c(ANSI.cyan, "❯") : " ";
-        const text = i === idx ? c(ANSI.bold + ANSI.cyan, item.label) : item.label;
-        const hint = item.hint ? c(ANSI.dim, ` — ${item.hint}`) : "";
-        out.push(`  ${cursor} ${text}${hint}`);
-      });
-      const block = out.join("\n") + "\n";
-      renderedLines = out.length;
-      process.stdout.write(block);
-    };
-
-    const stdin = process.stdin;
-    const wasRaw = stdin.isRaw;
-    if (typeof stdin.setRawMode === "function") {
-      stdin.setRawMode(true);
-    }
-    stdin.resume();
-    process.stdout.write(ANSI.hideCursor);
-    render();
-
-    const cleanup = () => {
-      stdin.removeListener("data", onKey);
-      if (typeof stdin.setRawMode === "function") {
-        stdin.setRawMode(Boolean(wasRaw));
-      }
-      stdin.pause();
-      process.stdout.write(ANSI.showCursor);
-    };
-
-    const onKey = (buf: Buffer) => {
-      const s = buf.toString("utf8");
-      if (s === "\x03" || s === "\x1b") {
-        cleanup();
-        reject(new Error("SETUP_CANCELLED"));
-        return;
-      }
-      if (s === "\r" || s === "\n" || s === "\r\n") {
-        cleanup();
-        resolve(items[idx].value);
-        return;
-      }
-      if (s === "\x1b[A" || s === "\x1bOA" || s === "k") {
-        idx = (idx - 1 + items.length) % items.length;
-        render();
-      } else if (s === "\x1b[B" || s === "\x1bOB" || s === "j") {
-        idx = (idx + 1) % items.length;
-        render();
-      }
-    };
-
-    stdin.on("data", onKey);
-  });
-}
-
-async function selectMulti<T>(
-  title: string,
-  items: Array<{ label: string; value: T; checked?: boolean }>,
-): Promise<T[]> {
-  return await new Promise<T[]>((resolve, reject) => {
-    let idx = 0;
-    const selected = items.map((x) => Boolean(x.checked));
-    let renderedLines = 0;
-
-    const render = () => {
-      if (renderedLines > 0) {
-        process.stdout.write(`\x1b[${renderedLines}A\x1b[J`);
-      }
-      const out: string[] = [
-        c(ANSI.bold, title) + c(ANSI.dim, "  (↑/↓ move, Space toggle, Enter confirm)"),
-      ];
-      items.forEach((item, i) => {
-        const cursor = i === idx ? c(ANSI.cyan, "❯") : " ";
-        const box = selected[i] ? c(ANSI.green, "[x]") : "[ ]";
-        const text = i === idx ? c(ANSI.bold, item.label) : item.label;
-        out.push(`  ${cursor} ${box} ${text}`);
-      });
-      const block = out.join("\n") + "\n";
-      renderedLines = out.length;
-      process.stdout.write(block);
-    };
-
-    const stdin = process.stdin;
-    const wasRaw = stdin.isRaw;
-    if (typeof stdin.setRawMode === "function") {
-      stdin.setRawMode(true);
-    }
-    stdin.resume();
-    process.stdout.write(ANSI.hideCursor);
-    render();
-
-    const cleanup = () => {
-      stdin.removeListener("data", onKey);
-      if (typeof stdin.setRawMode === "function") {
-        stdin.setRawMode(Boolean(wasRaw));
-      }
-      stdin.pause();
-      process.stdout.write(ANSI.showCursor);
-    };
-
-    const onKey = (buf: Buffer) => {
-      const s = buf.toString("utf8");
-      if (s === "\x03" || s === "\x1b") {
-        cleanup();
-        reject(new Error("SETUP_CANCELLED"));
-        return;
-      }
-      if (s === "\r" || s === "\n" || s === "\r\n") {
-        cleanup();
-        const picked = items.filter((_, i) => selected[i]).map((x) => x.value);
-        resolve(picked);
-        return;
-      }
-      if (s === " ") {
-        selected[idx] = !selected[idx];
-        render();
-      } else if (s === "\x1b[A" || s === "\x1bOA" || s === "k") {
-        idx = (idx - 1 + items.length) % items.length;
-        render();
-      } else if (s === "\x1b[B" || s === "\x1bOB" || s === "j") {
-        idx = (idx + 1) % items.length;
-        render();
-      }
-    };
-
-    stdin.on("data", onKey);
-  });
-}
-
-async function promptLine(label: string, defaultValue: string): Promise<string> {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-  });
-  return await new Promise<string>((resolve) => {
-    rl.question(`${label} [${defaultValue}]: `, (ans) => {
-      rl.close();
-      const trimmed = ans.trim();
-      resolve(trimmed || defaultValue);
-    });
-  });
-}
-
 function buildPresetDefaultAnswers(
   disc: EnvDiscoveryResult,
   preset: SetupPreset,
@@ -1598,118 +1439,6 @@ function buildPresetDefaultAnswers(
   };
 }
 
-function parseCandidateInput(
-  raw: string,
-  fallback: CandidateRef,
-): CandidateRef {
-  const trimmed = raw.trim();
-  if (!trimmed) return fallback;
-  const slashIdx = trimmed.indexOf("/");
-  if (slashIdx <= 0) {
-    return { provider: fallback.provider, model: trimmed };
-  }
-  const provider = trimmed.slice(0, slashIdx).trim();
-  const rest = trimmed.slice(slashIdx + 1).trim();
-  const atIdx = rest.lastIndexOf("@");
-  if (atIdx > 0) {
-    const maybeLevel = rest.slice(atIdx + 1).toUpperCase();
-    if (
-      maybeLevel === "MINIMAL" ||
-      maybeLevel === "LOW" ||
-      maybeLevel === "MEDIUM" ||
-      maybeLevel === "HIGH" ||
-      maybeLevel === "XHIGH"
-    ) {
-      return {
-        provider,
-        model: rest.slice(0, atIdx),
-        thinkingLevel: maybeLevel,
-      };
-    }
-  }
-  return { provider, model: rest };
-}
-
-async function promptCandidateSelection(
-  title: string,
-  options: Array<{ label: string; hint?: string; value: CandidateRef }>,
-  fallback: CandidateRef,
-): Promise<CandidateRef> {
-  const sentinel: CandidateRef = { provider: "__custom__", model: "__custom__" };
-  const picked = await selectSingle<CandidateRef>(title, [
-    ...options,
-    {
-      label: "Enter custom model ID (provider/model[@LEVEL])...",
-      value: sentinel,
-    },
-  ]);
-  if (picked.provider === "__custom__") {
-    const defaultStr = formatCandidateKey(fallback);
-    const typed = await promptLine(`  Model for ${title}`, defaultStr);
-    return parseCandidateInput(typed, fallback);
-  }
-  return picked;
-}
-
-async function promptCustomProvider(): Promise<CustomProviderWizardSpec> {
-  const id = await promptLine(
-    "  Provider ID (e.g. azure, vllm, custom-oai)",
-    "custom-openai",
-  );
-  const type = await selectSingle<"openai" | "anthropic" | "gemini">(
-    `  Protocol format for ${id}:`,
-    [
-      { label: "OpenAI-compatible (/chat/completions)", value: "openai" },
-      { label: "Anthropic-compatible (/messages)", value: "anthropic" },
-      { label: "Gemini-compatible (/models/*:generateContent)", value: "gemini" },
-    ],
-  );
-  const baseUrl = await promptLine(
-    `  Base URL for ${id}`,
-    type === "anthropic"
-      ? "https://api.anthropic.com/v1"
-      : "http://127.0.0.1:8000/v1",
-  );
-  const apiKeyEnvVar = (
-    await promptLine(
-      `  API key env var name (or "none" for keyless local server)`,
-      "CUSTOM_API_KEY",
-    )
-  ).trim();
-  const authHeaderRaw = (
-    await promptLine(
-      `  Custom auth header override (leave blank for default, or e.g. api-key)`,
-      "",
-    )
-  ).trim();
-  const apiVersion = (
-    await promptLine(
-      `  Optional api-version query param (e.g. 2024-10-21, leave blank if none)`,
-      "",
-    )
-  ).trim();
-  const modelsRaw = await promptLine(
-    `  Comma-separated model IDs for ${id}`,
-    "default-model",
-  );
-  const models = modelsRaw
-    .split(",")
-    .map((m) => m.trim())
-    .filter(Boolean);
-
-  return {
-    id,
-    type,
-    baseUrl,
-    ...(apiKeyEnvVar && apiKeyEnvVar.toLowerCase() !== "none"
-      ? { apiKeyEnvVar }
-      : {}),
-    ...(authHeaderRaw ? { authHeader: authHeaderRaw } : {}),
-    ...(apiVersion ? { queryParams: { "api-version": apiVersion } } : {}),
-    models: models.length > 0 ? models : ["default-model"],
-  };
-}
-
 /**
  * Runs the DecisionRouter setup wizard (interactive ANSI TUI on TTY, or clean
  * non-interactive preset generation when `--non-interactive` or piped).
@@ -1718,6 +1447,30 @@ export async function runSetupTui(
   opts?: RunSetupTuiOptions,
 ): Promise<RunSetupTuiResult> {
   const targetConfigPath = opts?.configPath ?? "config.yaml";
+  const interactive = Boolean(
+    process.stdin.isTTY &&
+      typeof process.stdin.setRawMode === "function" &&
+      !opts?.nonInteractive,
+  );
+  if (interactive) {
+    const { runControlCenterTui } = await import("./app.js");
+    const res = await runControlCenterTui({
+      configPath: targetConfigPath,
+      initialTab: "setup",
+      standaloneSetup: true,
+    });
+    const absPath = path.resolve(targetConfigPath);
+    const savedCfg =
+      !res.cancelled && fs.existsSync(absPath)
+        ? loadConfig(absPath).config
+        : undefined;
+    return {
+      cancelled: res.cancelled,
+      preset: opts?.preset ?? "custom",
+      ...(savedCfg ? { config: savedCfg, writtenPath: absPath } : {}),
+    };
+  }
+
   const disc = await discoverEnvironment({
     probeLive: opts?.probeLive,
     binDir: opts?.binDir,
@@ -1741,328 +1494,15 @@ export async function runSetupTui(
             ? "acp-3tier"
             : "gemini-free");
 
-  const interactive = Boolean(
-    process.stdin.isTTY &&
-      typeof process.stdin.setRawMode === "function" &&
-      !opts?.nonInteractive,
-  );
   console.log("");
   console.log(c(ANSI.bold + ANSI.magenta, "DecisionRouter Interactive Setup"));
   console.log(renderDiscoverySummary(disc));
   console.log("");
 
-  let answers = buildPresetDefaultAnswers(disc, autoPreset);
-
-  if (interactive) {
-    try {
-      const pickedMode = await selectSingle<"express" | SetupPreset>(
-        "1. Choose routing setup mode:",
-        [
-          {
-            label: `★ Express Quick Setup (Recommended: ${autoPreset})`,
-            hint: "Auto-configure from detected keys/local models in 2 steps",
-            value: "express",
-          },
-          {
-            label: "3-Tier Hybrid (Gemini + ACP)",
-            hint: "3.5-flash-lite -> hydrogen@LOW -> neon@HIGH + claude-opus-5-5 coding specialist",
-            value: "hybrid-3tier",
-          },
-          {
-            label: "Local + Cloud Hybrid (Ollama / OpenRouter / DeepSeek)",
-            hint: "qwen3.5:9b local -> qwen-3.8 -> deepseek-v4-flash",
-            value: "local-cloud",
-          },
-          {
-            label: "Multi-API Cloud Auto-Mix",
-            hint: "Auto-wire detected API providers (OpenAI/Anthropic/DeepSeek/Groq/OpenRouter/Gemini)",
-            value: "multi-api",
-          },
-          {
-            label: "All-ACP 3-Tier",
-            hint: "hydrogen@LOW -> hydrogen@MEDIUM -> neon@HIGH over local agy profiles",
-            value: "acp-3tier",
-          },
-          {
-            label: "Free Gemini API Only",
-            hint: "3.5-flash-lite -> 3-flash-preview -> gemma-4-26b-a4b-it (no ACP)",
-            value: "gemini-free",
-          },
-          {
-            label: "Custom Multi-API / Custom Endpoint Setup",
-            hint: "Choose any providers, add custom URLs/headers, pick or type models",
-            value: "custom",
-          },
-        ],
-        0,
-      );
-
-      if (pickedMode === "express") {
-        answers.preset = autoPreset;
-        if (disc.envKeys.geminiKeyCount === 0) {
-          const enteredKey = (
-            await promptLine(
-              "Optional GEMINI_API_KEY to save into .env (Enter to skip)",
-              "",
-            )
-          ).trim();
-          if (enteredKey) {
-            upsertEnvVars(resolveEnvPath(targetConfigPath), {
-              GEMINI_API_KEY: enteredKey,
-            });
-            answers.geminiKeyNames = ["GEMINI_API_KEY"];
-            console.log(c(ANSI.green, "Saved GEMINI_API_KEY to .env"));
-          }
-        }
-      } else {
-        const preset = pickedMode;
-        answers.preset = preset;
-
-        if (preset === "custom" || preset === "multi-api") {
-          const defaultChecked = new Set(answers.detectedProviders ?? ["gemini"]);
-          const pickedProviders = await selectMulti<string>(
-            "1b. Select providers/APIs to enable:",
-            PROVIDER_CATALOG.map((p) => ({
-              label: p.label,
-              value: p.id,
-              checked:
-                defaultChecked.has(p.id) ||
-                (preset === "custom" && (p.id === "gemini" || p.id === "openai")),
-            })),
-          );
-          answers.enabledProviders = pickedProviders;
-
-          const customList: CustomProviderWizardSpec[] = [];
-          let addAnother = await selectSingle<boolean>(
-            "1c. Add a custom OpenAI/Anthropic/Gemini-compatible endpoint (e.g. Azure, vLLM, proxy)?",
-            [
-              { label: "No (use selected catalog providers)", value: false },
-              { label: "Yes, add custom endpoint", value: true },
-            ],
-          );
-          while (addAnother) {
-            customList.push(await promptCustomProvider());
-            addAnother = await selectSingle<boolean>("Add another custom endpoint?", [
-              { label: "No", value: false },
-              { label: "Yes", value: true },
-            ]);
-          }
-          if (customList.length > 0) {
-            answers.customProviders = customList;
-          }
-        }
-
-        if (preset === "custom") {
-          const poolOptions: Array<{ label: string; hint?: string; value: CandidateRef }> = [];
-          const activeIds = new Set(answers.enabledProviders ?? ["gemini"]);
-          for (const p of PROVIDER_CATALOG) {
-            if (!activeIds.has(p.id)) continue;
-            if (p.id === "ollama" && disc.ollamaModels.length > 0) {
-              for (const m of disc.ollamaModels) {
-                poolOptions.push({ label: `ollama/${m}`, hint: "running local", value: { provider: "ollama", model: m } });
-              }
-            }
-            if (p.id === "lmstudio" && disc.lmStudioModels.length > 0) {
-              for (const m of disc.lmStudioModels) {
-                poolOptions.push({ label: `lmstudio/${m}`, hint: "running local", value: { provider: "lmstudio", model: m } });
-              }
-            }
-            for (const m of p.defaultModels) {
-              const level: ThinkingLevel | undefined =
-                p.type === "acp"
-                  ? m.tierHint === "high" || m.tierHint === "coding"
-                    ? "HIGH"
-                    : "LOW"
-                  : undefined;
-              poolOptions.push({
-                label: formatCandidateKey({ provider: p.id, model: m.id, ...(level ? { thinkingLevel: level } : {}) }),
-                hint: m.tierHint,
-                value: { provider: p.id, model: m.id, ...(level ? { thinkingLevel: level } : {}) },
-              });
-            }
-          }
-          for (const cp of answers.customProviders ?? []) {
-            for (const m of cp.models) {
-              poolOptions.push({ label: `${cp.id}/${m}`, hint: cp.type, value: { provider: cp.id, model: m } });
-            }
-          }
-
-          const fallback1 = poolOptions[0]?.value ?? { provider: "gemini", model: "gemini-3.5-flash-lite" };
-          const fallback2 = poolOptions[1]?.value ?? fallback1;
-          const fallback3 = poolOptions[poolOptions.length - 1]?.value ?? fallback2;
-
-          const tier1 = await promptCandidateSelection("Pick Tier 1 (Light / Fast):", poolOptions, fallback1);
-          const tier2 = await promptCandidateSelection("Pick Tier 2 (Medium / Workhorse):", poolOptions, fallback2);
-          const tier3 = await promptCandidateSelection("Pick Tier 3 (High / Frontier):", poolOptions, fallback3);
-          const coding = await selectSingle<CandidateRef | null>(
-            "Pick Coding Specialist (optional):",
-            [
-              { label: formatCandidateKey(tier3), value: tier3 },
-              ...poolOptions.slice(0, 6).map((o) => ({ label: o.label, value: o.value })),
-              { label: "Disabled", value: null },
-            ],
-          );
-          answers.customTiers = { tier1, tier2, tier3 };
-          answers.includeCodingSpecialist = Boolean(coding);
-          if (coding) answers.codingSpecialistCandidate = coding;
-
-          answers.tierLayout = await selectSingle<"3tier-a" | "3tier-b">(
-            "Choose 3-tier mapping layout:",
-            [
-              {
-                label: "Layout A: trivial+standard=Low -> complex=Medium -> frontier=High",
-                hint: "Calibrates high + frontier boundaries (recommended)",
-                value: "3tier-a",
-              },
-              {
-                label: "Layout B: trivial=Low -> standard=Medium -> complex+frontier=High",
-                hint: "Calibrates standard + high boundaries separately",
-                value: "3tier-b",
-              },
-            ],
-          );
-
-          answers.classifierMode = await selectSingle<ClassifierSetupMode>(
-            "Choose per-step decision classifier:",
-            [
-              {
-                label: "gemini-decision-1 (Decisions API + inline self-answer)",
-                hint: "Requires GEMINI_API_KEY",
-                value: "gemini-decisions",
-              },
-              {
-                label: "gemini-2.5-flash-lite (GenerateContent classifier)",
-                hint: "Requires GEMINI_API_KEY",
-                value: "gemini-flash",
-              },
-              {
-                label: "Heuristic-only (<1ms local rules)",
-                hint: "Zero external classifier API calls",
-                value: "heuristic-only",
-              },
-            ],
-          );
-        }
-
-        if (usesProvider("acp", answers) && disc.acpProfiles.length > 0) {
-          const pickedProfiles = await selectMulti<string>(
-            "2. Select Antigravity ACP profiles to pool:",
-            disc.acpProfiles.map((p) => ({
-              label: `${p.profile} (${p.available ? p.command : "not found"})`,
-              value: p.profile,
-              checked: p.available,
-            })),
-          );
-          answers.acpProfiles =
-            pickedProfiles.length > 0 ? pickedProfiles : availableAcp.map((p) => p.profile);
-        }
-
-        answers.defaultProfile = await selectSingle<SetupWizardAnswers["defaultProfile"]>(
-          "3. Choose default routing profile (`model: \"auto\"`):",
-          [
-            { label: "auto:quality", hint: "High retention (~97%+), conservative escalation (0.30)", value: "auto:quality" },
-            { label: "auto:balanced", hint: "Balanced latency/cost/accuracy (0.45)", value: "auto:balanced" },
-            { label: "auto:eco", hint: "Maximum cost/speed savings (0.62)", value: "auto:eco" },
-            { label: "auto", hint: "Standard default (0.32)", value: "auto" },
-          ],
-        );
-
-        const featureFlags = await selectMulti<string>("4. Toggle smart routing features:", [
-          { label: "AutoCalibrator (capability-gap priors + online EWMA adaptation)", value: "autoCalibrate", checked: true },
-          { label: "Non-streaming structural cascade retries", value: "cascadeVerifyEnabled", checked: true },
-          { label: "Inline self-answer tier via gemini-decision-1", value: "allowSelfAnswer", checked: true },
-          { label: "Domain specialist routing (coding specialist tier)", value: "includeCodingSpecialist", checked: answers.includeCodingSpecialist },
-        ]);
-        answers.autoCalibrate = featureFlags.includes("autoCalibrate");
-        answers.cascadeVerifyEnabled = featureFlags.includes("cascadeVerifyEnabled");
-        answers.allowSelfAnswer = featureFlags.includes("allowSelfAnswer");
-        answers.includeCodingSpecialist = featureFlags.includes("includeCodingSpecialist");
-
-        answers.host = await promptLine("Server host", "127.0.0.1");
-        const portStr = await promptLine("Server port", "4000");
-        answers.port = Math.max(1, Math.min(65535, Number(portStr) || 4000));
-        const tokenChoice = await promptLine(
-          "Optional proxy bearer authToken (or keep env var placeholder)",
-          "${ROUTER_AUTH_TOKEN:-}",
-        );
-        answers.authToken = tokenChoice;
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message === "SETUP_CANCELLED") {
-        console.log(c(ANSI.yellow, "\nSetup cancelled; no files modified."));
-        return { cancelled: true, preset: answers.preset };
-      }
-      throw err;
-    }
-  }
-
+  const answers = buildPresetDefaultAnswers(disc, autoPreset);
   const { config, yaml } = buildConfigFromWizardAnswers(answers);
   console.log(renderSetupPreview(config, answers));
   console.log("");
-
-  if (interactive) {
-    try {
-      const action = await selectSingle<
-        "save_start" | "save_test" | "save_calibrate" | "save" | "cancel"
-      >(
-        `5. Write configuration to ${path.resolve(targetConfigPath)}?`,
-        [
-          { label: "Save & start background daemon now", value: "save_start" },
-          { label: "Save & run live test-route check", value: "save_test" },
-          { label: "Save & run active calibration (20 probes)", value: "save_calibrate" },
-          { label: "Save config only", value: "save" },
-          { label: "Cancel without saving", value: "cancel" },
-        ],
-      );
-      if (action === "cancel") {
-        console.log(c(ANSI.yellow, "Setup cancelled; no files modified."));
-        return { cancelled: true, preset: answers.preset };
-      }
-      const { writtenPath, backupPath } = writeSetupConfig(targetConfigPath, yaml);
-      console.log(c(ANSI.green, `Saved ${writtenPath}`) + (backupPath ? ` (backup: ${backupPath})` : ""));
-      if (action === "save_start") {
-        const daemon = await startDaemon({ configPath: writtenPath });
-        const connectHost = normalizeProbeHost(daemon.host);
-        console.log(
-          c(
-            ANSI.green,
-            `Started DecisionRouter daemon (PID ${daemon.pid}) at http://${connectHost}:${daemon.port}`,
-          ),
-        );
-      } else if (action === "save_test") {
-        const engine = new DecisionEngine(config);
-        const plan = await engine.decide(
-          parseOpenAIRequest({
-            model: "auto",
-            messages: [{ role: "user", content: "Write a concurrent LRU cache in TypeScript" }],
-          }),
-        );
-        console.log(
-          c(
-            ANSI.cyan,
-            `[test-route] tier=${plan.decision.tier}${plan.decision.specialist ? `:${plan.decision.specialist}` : ""} model=${plan.decision.selectedProvider}/${plan.decision.selectedModel} source=${plan.decision.source}`,
-          ),
-        );
-      } else if (action === "save_calibrate") {
-        const store = new DecisionStore(config.server.dbPath);
-        try {
-          console.log(c(ANSI.cyan, "Running 20-probe active calibration..."));
-          const report = await runActiveCalibration({ config, store });
-          console.log(formatActiveCalibrationReport(report));
-        } finally {
-          store.close();
-        }
-      }
-      console.log(`\nNext: run ${c(ANSI.bold, "pnpm ui")} (Control Center TUI) or ${c(ANSI.bold, "pnpm status")}.`);
-      return { cancelled: false, preset: answers.preset, config, writtenPath, backupPath };
-    } catch (err) {
-      if (err instanceof Error && err.message === "SETUP_CANCELLED") {
-        console.log(c(ANSI.yellow, "\nSetup cancelled; no files modified."));
-        return { cancelled: true, preset: answers.preset };
-      }
-      throw err;
-    }
-  }
 
   const { writtenPath, backupPath } = writeSetupConfig(targetConfigPath, yaml);
   console.log(`Saved ${writtenPath}${backupPath ? ` (backup: ${backupPath})` : ""}`);

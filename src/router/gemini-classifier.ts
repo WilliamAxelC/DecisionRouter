@@ -174,6 +174,91 @@ export function extractDiscreteChoiceQuestion(
   return null;
 }
 
+function parseStructuredClassifierJson(
+  rawText: string,
+  allowSelfAnswer: boolean,
+  classifierModel: string,
+): ClassifierDecision | null {
+  let cleaned = rawText.trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith("```")) {
+    cleaned = cleaned
+      .replace(/^```(?:json)?\s*\r?\n?/i, "")
+      .replace(/\r?\n?```$/i, "")
+      .trim();
+  }
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace > 0 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  let rawTier = String(parsed.tier ?? "").toLowerCase() as RoutingTier;
+  if (!VALID_TIERS.has(rawTier)) return null;
+
+  let directAnswer: string | undefined;
+  if (rawTier === "self") {
+    const candidateAns =
+      typeof parsed.directAnswer === "string"
+        ? parsed.directAnswer.trim()
+        : "";
+    if (!allowSelfAnswer || candidateAns.length === 0) {
+      rawTier = "trivial";
+    } else {
+      directAnswer = candidateAns;
+    }
+  }
+
+  const rawSpec = parsed.specialist
+    ? (String(parsed.specialist).toLowerCase() as SpecialistKind)
+    : undefined;
+  const specialist =
+    rawTier === "specialist" && rawSpec && VALID_SPECIALISTS.has(rawSpec)
+      ? rawSpec
+      : undefined;
+
+  if (rawTier === "specialist" && !specialist) {
+    return {
+      tier: "complex",
+      confidence: Number(parsed.confidence ?? 0.7),
+      reason: String(parsed.reason ?? `${classifierModel} specialist fallback`),
+      classifierModel,
+    };
+  }
+
+  return {
+    tier: rawTier,
+    specialist,
+    confidence: Math.min(1, Math.max(0, Number(parsed.confidence ?? 0.8))),
+    reason: String(parsed.reason ?? `${classifierModel} classifier`),
+    classifierModel,
+    ...(directAnswer !== undefined ? { directAnswer } : {}),
+  };
+}
+
+function buildJsonPromptInstruction(allowSelfAnswer: boolean): string {
+  const base = allowSelfAnswer
+    ? `${BASE_CLASSIFIER_SYSTEM_PROMPT}${SELF_ANSWER_ADDENDUM}`
+    : BASE_CLASSIFIER_SYSTEM_PROMPT;
+  const allowed = allowSelfAnswer
+    ? '"self"|"trivial"|"standard"|"complex"|"frontier"|"specialist"'
+    : '"trivial"|"standard"|"complex"|"frontier"|"specialist"';
+  return `${base}\nReturn ONLY raw JSON (no markdown fences) matching:\n{"tier":${allowed},"specialist":"vision"|"long_context"|"coding"|"reasoning" (optional),"confidence":0.0-1.0,"reason":"short reason"${allowSelfAnswer ? ',"directAnswer":"string if self"' : ""}}`;
+}
+
+function isLocalClassifierUrl(baseUrl: string): boolean {
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?\b/i.test(
+    baseUrl.trim(),
+  );
+}
+
 export class GeminiDecisionClassifier {
   private readonly buckets = new Map<string, BucketUsage>();
   private readonly disabledKeyIndices = new Set<number>();
@@ -533,7 +618,7 @@ export class GeminiDecisionClassifier {
     config: DecisionModelConfig,
     opts?: { allowSelfAnswer?: boolean },
   ): Promise<ClassifierDecision | null> {
-    if (config.apiKeys.length === 0 || config.models.length === 0) {
+    if (config.provider === "heuristic" || config.models.length === 0) {
       return null;
     }
 
@@ -550,6 +635,26 @@ export class GeminiDecisionClassifier {
       isToolLoopContinuation: features.isToolLoopContinuation,
       recentTurn: features.trimmedRecentTurn,
     });
+
+    if (config.provider === "openai") {
+      return await this.classifyViaOpenAICompat(
+        compactInput,
+        config,
+        allowSelfAnswer,
+      );
+    }
+
+    if (config.provider === "anthropic") {
+      return await this.classifyViaAnthropic(
+        compactInput,
+        config,
+        allowSelfAnswer,
+      );
+    }
+
+    if (config.apiKeys.length === 0) {
+      return null;
+    }
 
     const tierEnum = allowSelfAnswer
       ? ["self", "trivial", "standard", "complex", "frontier", "specialist"]
@@ -674,55 +779,207 @@ export class GeminiDecisionClassifier {
             .join("")
             .trim();
 
-          if (!text) continue;
-          const parsed = JSON.parse(text) as Record<string, unknown>;
-          let rawTier = String(parsed.tier ?? "").toLowerCase() as RoutingTier;
-          if (!VALID_TIERS.has(rawTier)) continue;
-
-          let directAnswer: string | undefined;
-          if (rawTier === "self") {
-            const candidateAns =
-              typeof parsed.directAnswer === "string"
-                ? parsed.directAnswer.trim()
-                : "";
-            if (!allowSelfAnswer || candidateAns.length === 0) {
-              rawTier = "trivial";
-            } else {
-              directAnswer = candidateAns;
-            }
-          }
-
-          const rawSpec = parsed.specialist
-            ? (String(parsed.specialist).toLowerCase() as SpecialistKind)
-            : undefined;
-          const specialist =
-            rawTier === "specialist" && rawSpec && VALID_SPECIALISTS.has(rawSpec)
-              ? rawSpec
-              : undefined;
-
-          if (rawTier === "specialist" && !specialist) {
-            return {
-              tier: "complex",
-              confidence: Number(parsed.confidence ?? 0.7),
-              reason: String(parsed.reason ?? "gemini specialist fallback"),
-              classifierModel: modelEntry.id,
-            };
-          }
-
-          return {
-            tier: rawTier,
-            specialist,
-            confidence: Math.min(1, Math.max(0, Number(parsed.confidence ?? 0.8))),
-            reason: String(parsed.reason ?? "gemini classifier"),
-            classifierModel: modelEntry.id,
-            ...(directAnswer !== undefined ? { directAnswer } : {}),
-          };
+          const parsed = parseStructuredClassifierJson(
+            text,
+            allowSelfAnswer,
+            modelEntry.id,
+          );
+          if (parsed) return parsed;
         } catch {
           continue;
         }
       }
     }
 
+    return null;
+  }
+
+  private async classifyViaOpenAICompat(
+    compactInput: string,
+    config: DecisionModelConfig,
+    allowSelfAnswer: boolean,
+  ): Promise<ClassifierDecision | null> {
+    const isLocal = isLocalClassifierUrl(config.baseUrl);
+    const keys =
+      config.apiKeys.length > 0 ? config.apiKeys : isLocal ? [""] : [];
+    if (keys.length === 0) return null;
+
+    const systemPrompt = buildJsonPromptInstruction(allowSelfAnswer);
+    const nowMs = Date.now();
+
+    for (const modelEntry of config.models) {
+      for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+        const apiKey = keys[keyIdx];
+        const bucket = this.getBucket(modelEntry.id, keyIdx, nowMs);
+        if (!this.canUseBucket(bucket, keyIdx, modelEntry.rpm, modelEntry.rpd)) {
+          continue;
+        }
+        bucket.minuteTimestamps.push(nowMs);
+        bucket.dayCount += 1;
+
+        try {
+          const url = joinUrl(
+            config.baseUrl,
+            "/chat/completions",
+            config.queryParams,
+          );
+          const headers: Record<string, string> = {
+            "content-type": "application/json",
+            ...(config.headers ?? {}),
+          };
+          if (apiKey) {
+            const hdrName = config.authHeader ?? "authorization";
+            const prefix =
+              config.authPrefix !== undefined
+                ? config.authPrefix
+                : config.authHeader
+                  ? ""
+                  : "Bearer ";
+            headers[hdrName] = `${prefix}${apiKey}`;
+          }
+
+          const body = {
+            model: modelEntry.id,
+            temperature: 0,
+            max_tokens: allowSelfAnswer ? 256 : 140,
+            response_format: { type: "json_object" },
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: compactInput },
+            ],
+          };
+
+          let res = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(config.timeoutMs),
+          });
+          if (res.status === 400) {
+            const txt = await res.text().catch(() => "");
+            if (/response_format/i.test(txt)) {
+              const { response_format: _drop, ...fallbackBody } = body;
+              res = await fetch(url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(fallbackBody),
+                signal: AbortSignal.timeout(config.timeoutMs),
+              });
+            } else {
+              continue;
+            }
+          }
+
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => "");
+            if (isAuthErrorResponse(res.status, errBody)) {
+              this.quarantineKey(keyIdx, res.status);
+            } else if (res.status === 429 || res.status >= 500) {
+              bucket.cooldownUntilMs = Date.now() + 60_000;
+            }
+            continue;
+          }
+
+          const json = (await res.json()) as {
+            choices?: Array<{ message?: { content?: unknown } }>;
+          };
+          const rawContent = json.choices?.[0]?.message?.content;
+          const text =
+            typeof rawContent === "string"
+              ? rawContent
+              : Array.isArray(rawContent)
+                ? rawContent
+                    .map((p) =>
+                      p && typeof p === "object" && "text" in p
+                        ? String((p as { text?: unknown }).text ?? "")
+                        : "",
+                    )
+                    .join("")
+                : "";
+
+          const parsed = parseStructuredClassifierJson(
+            text,
+            allowSelfAnswer,
+            modelEntry.id,
+          );
+          if (parsed) return parsed;
+        } catch {
+          continue;
+        }
+      }
+    }
+    return null;
+  }
+
+  private async classifyViaAnthropic(
+    compactInput: string,
+    config: DecisionModelConfig,
+    allowSelfAnswer: boolean,
+  ): Promise<ClassifierDecision | null> {
+    if (config.apiKeys.length === 0) return null;
+    const systemPrompt = buildJsonPromptInstruction(allowSelfAnswer);
+    const nowMs = Date.now();
+
+    for (const modelEntry of config.models) {
+      for (let keyIdx = 0; keyIdx < config.apiKeys.length; keyIdx++) {
+        const apiKey = config.apiKeys[keyIdx];
+        if (!apiKey) continue;
+        const bucket = this.getBucket(modelEntry.id, keyIdx, nowMs);
+        if (!this.canUseBucket(bucket, keyIdx, modelEntry.rpm, modelEntry.rpd)) {
+          continue;
+        }
+        bucket.minuteTimestamps.push(nowMs);
+        bucket.dayCount += 1;
+
+        try {
+          const url = joinUrl(config.baseUrl, "/messages", config.queryParams);
+          const res = await fetch(url, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-api-key": apiKey,
+              "anthropic-version": "2023-06-01",
+              ...(config.headers ?? {}),
+            },
+            body: JSON.stringify({
+              model: modelEntry.id,
+              max_tokens: allowSelfAnswer ? 256 : 140,
+              temperature: 0,
+              system: systemPrompt,
+              messages: [{ role: "user", content: compactInput }],
+            }),
+            signal: AbortSignal.timeout(config.timeoutMs),
+          });
+
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => "");
+            if (isAuthErrorResponse(res.status, errBody)) {
+              this.quarantineKey(keyIdx, res.status);
+            } else if (res.status === 429 || res.status >= 500) {
+              bucket.cooldownUntilMs = Date.now() + 60_000;
+            }
+            continue;
+          }
+
+          const json = (await res.json()) as {
+            content?: Array<{ type?: string; text?: string }>;
+          };
+          const text = (json.content ?? [])
+            .filter((b) => b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text ?? "")
+            .join("");
+
+          const parsed = parseStructuredClassifierJson(
+            text,
+            allowSelfAnswer,
+            modelEntry.id,
+          );
+          if (parsed) return parsed;
+        } catch {
+          continue;
+        }
+      }
+    }
     return null;
   }
 }

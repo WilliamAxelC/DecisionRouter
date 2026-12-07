@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { RouterConfigSchema } from "../src/config/schema.js";
 import {
   createInitialTuiState,
   renderTuiFrame,
@@ -18,6 +19,14 @@ import {
   visibleLength,
 } from "../src/tui/screen.js";
 import { buildConfigFromWizardAnswers, writeSetupConfig } from "../src/tui/setup.js";
+import {
+  autoPopulateTiersFromDraft,
+  buildConfigFromWizardDraft,
+  createSetupWizardState,
+  getWizardEnabledPool,
+  getWizardStepsForSource,
+  type WizardStep,
+} from "../src/tui/setup-wizard.js";
 
 const tempDirs: string[] = [];
 
@@ -92,6 +101,18 @@ describe("Terminal screen utilities & cross-platform key parser", () => {
 
     const pasted = parseRawKeyBuffer(Buffer.from("AIza Key1"));
     expect(pasted.map((k) => k.char).join("")).toBe("AIza Key1");
+
+    const ctrlEdits = parseRawKeyBuffer(Buffer.from("\x15\x17"));
+    expect(ctrlEdits.map((k) => k.name)).toEqual(["ctrl-u", "ctrl-w"]);
+  });
+
+  it("computes display column widths accurately for wide glyphs and combining marks", () => {
+    expect(visibleLength("ok✓")).toBe(3);
+    expect(visibleLength("中A")).toBe(3);
+    expect(visibleLength("e\u0301")).toBe(1);
+    const trunc = truncateAnsi("\x1b[36mHello世界\x1b[0m", 7);
+    expect(visibleLength(trunc)).toBeLessThanOrEqual(7);
+    expect(stripAnsi(trunc)).toBe("Hello…");
   });
 });
 
@@ -186,5 +207,238 @@ describe("Control Center TUI frame renderer", () => {
     for (const line of selectFrame) {
       expect(visibleLength(line)).toBeLessThanOrEqual(80);
     }
+  });
+});
+
+describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
+  it("adapts steps per source mode, builds validated ACP/Hybrid/API configs without secret leaks", () => {
+    expect(getWizardStepsForSource("acp")).toEqual([
+      "source",
+      "acp",
+      "tiers",
+      "classifier",
+      "review",
+    ]);
+    expect(getWizardStepsForSource("api")).toEqual([
+      "source",
+      "api",
+      "tiers",
+      "classifier",
+      "review",
+    ]);
+    expect(getWizardStepsForSource("hybrid")).toEqual([
+      "source",
+      "acp",
+      "api",
+      "tiers",
+      "classifier",
+      "review",
+    ]);
+
+    // 1. ACP-only generic agent (no thinking suffix) + heuristic classifier
+    const acpOnly = createSetupWizardState({
+      configExists: false,
+      discovery: null,
+      envValues: {},
+      binDir: os.tmpdir(),
+      homeDir: os.tmpdir(),
+    });
+    acpOnly.sourceMode = "acp";
+    acpOnly.acpAgents.forEach((a) => {
+      a.enabled = a.id === "claude-code-acp";
+    });
+    const claudeAcp = acpOnly.acpAgents.find((a) => a.id === "claude-code-acp")!;
+    claudeAcp.models = ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-6"];
+    acpOnly.classifierKind = "heuristic";
+    autoPopulateTiersFromDraft(acpOnly, true);
+
+    expect(getWizardEnabledPool(acpOnly).every((c) => c.ref.provider === "claude-code-acp")).toBe(true);
+    const acpBuilt = buildConfigFromWizardDraft(acpOnly, {});
+    expect(RouterConfigSchema.parse(acpBuilt.config)).toBeTruthy();
+    expect(acpBuilt.config.providers["claude-code-acp"].acpCommand).toBe(claudeAcp.command);
+    expect(acpBuilt.config.providers["claude-code-acp"].acpThinkingSuffix).toBe(false);
+    expect(acpBuilt.config.decisionModel.provider).toBe("heuristic");
+    expect(acpBuilt.preflight.ok).toBe(true);
+
+    // 2. Hybrid: ACP + Gemini + Custom OpenAI-compat + Ollama classifier
+    const hybrid = createSetupWizardState({
+      configExists: false,
+      discovery: {
+        discoveredAt: new Date().toISOString(),
+        envKeys: {
+          geminiKeyCount: 1,
+          geminiKeyNames: ["GEMINI_API_KEY"],
+          providers: {},
+          hasAnthropic: false,
+          hasOpenAI: false,
+        },
+        acpProfiles: [{ profile: "agy", command: "agy", available: true }],
+        acpAvailableModels: [],
+        ollamaModels: ["qwen3.5:9b"],
+        lmStudioModels: [],
+        geminiModelProbes: [],
+      },
+      envValues: { GEMINI_API_KEY: "AIza-SECRET-DO-NOT-LEAK" },
+    });
+    hybrid.sourceMode = "hybrid";
+    hybrid.acpAgents.find((a) => a.id === "agy")!.enabled = true;
+    hybrid.apiProviders.find((p) => p.id === "gemini")!.enabled = true;
+    hybrid.apiProviders.push({
+      id: "vllm-local",
+      label: "Custom vLLM",
+      type: "openai",
+      enabled: true,
+      baseUrl: "http://127.0.0.1:8000/v1",
+      envKeyName: "CUSTOM_KEY",
+      needsApiKey: true,
+      models: ["qwen2.5-coder:32b"],
+      liveModels: [],
+      custom: true,
+    });
+    hybrid.classifierKind = "openai-compat";
+    hybrid.classifierBaseUrl = "http://127.0.0.1:11434/v1";
+    hybrid.classifierModelId = "qwen3.5:9b";
+    hybrid.classifierEnvKey = undefined;
+    autoPopulateTiersFromDraft(hybrid, true);
+    hybrid.tier2 = [{ provider: "vllm-local", model: "qwen2.5-coder:32b" }];
+
+    const hybMissingBuilt = buildConfigFromWizardDraft(hybrid, {
+      GEMINI_API_KEY: "AIza-SECRET-DO-NOT-LEAK",
+    });
+    expect(hybMissingBuilt.preflight.requiredMissingKeys).toContain("CUSTOM_KEY");
+
+    const hybBuilt = buildConfigFromWizardDraft(hybrid, {
+      GEMINI_API_KEY: "AIza-SECRET-DO-NOT-LEAK",
+      CUSTOM_KEY: "sk-SECRET-CUSTOM",
+    });
+    expect(hybBuilt.yaml).not.toContain("AIza-SECRET-DO-NOT-LEAK");
+    expect(hybBuilt.yaml).not.toContain("sk-SECRET-CUSTOM");
+    expect(hybBuilt.yaml).toContain("${GEMINI_API_KEY:-}");
+    expect(hybBuilt.yaml).toContain("${CUSTOM_KEY:-}");
+    expect(hybBuilt.config.decisionModel.provider).toBe("openai");
+    expect(hybBuilt.preflight.requiredMissingKeys).toEqual([]);
+
+    // 3. API-only + Anthropic classifier
+    const apiOnly = createSetupWizardState({
+      configExists: false,
+      discovery: null,
+      envValues: { ANTHROPIC_API_KEY: "sk-ant-secret" },
+    });
+    apiOnly.sourceMode = "api";
+    apiOnly.apiProviders.find((p) => p.id === "anthropic")!.enabled = true;
+    apiOnly.classifierKind = "anthropic";
+    apiOnly.classifierModelId = "claude-haiku-4-5";
+    autoPopulateTiersFromDraft(apiOnly, true);
+
+    const apiBuilt = buildConfigFromWizardDraft(apiOnly, {
+      ANTHROPIC_API_KEY: "sk-ant-secret",
+    });
+    expect(apiBuilt.config.decisionModel.provider).toBe("anthropic");
+    expect(apiBuilt.preflight.ok).toBe(true);
+
+    // 4. Legacy `providers.acp` preserves `usesProfiles` & `templateId: "agy"`, and custom Flash model persists
+    const legacyAcpWiz = createSetupWizardState({
+      configExists: true,
+      discovery: null,
+      envValues: { GEMINI_API_KEY: "AIza-legacy" },
+      rawConfig: {
+        providers: {
+          acp: { type: "acp", acpProfiles: ["agy", "agy2"], models: { "gemini-4-hydrogen": {} } },
+          gemini: { type: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta", models: { "gemini-3.5-flash-lite": {} } },
+        },
+        decisionModel: {
+          provider: "gemini",
+          apiKeys: ["${GEMINI_API_KEY:-}"],
+          models: [{ id: "gemini-3.5-flash-lite", api: "generateContent", rpm: 15, rpd: 1000 }],
+        },
+      },
+    });
+    const legacyAcpAgent = legacyAcpWiz.acpAgents.find((a) => a.id === "acp")!;
+    expect(legacyAcpAgent).toBeDefined();
+    expect(legacyAcpAgent.usesProfiles).toBe(true);
+    expect(legacyAcpAgent.templateId).toBe("agy");
+    expect(legacyAcpWiz.classifierKind).toBe("gemini-flash");
+    expect(legacyAcpWiz.classifierModelId).toBe("gemini-3.5-flash-lite");
+    const legacyRebuilt = buildConfigFromWizardDraft(legacyAcpWiz, { GEMINI_API_KEY: "AIza-legacy" });
+    expect(legacyRebuilt.config.decisionModel.models[0].id).toBe("gemini-3.5-flash-lite");
+  });
+
+  it("renders all 6 wizard steps and form/checklist modals strictly within 80x24 and 120x36", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-wiz-tui-"));
+    tempDirs.push(dir);
+    const state = createInitialTuiState({
+      configPath: path.join(dir, "config.yaml"),
+      standaloneSetup: true,
+      unicode: true,
+    });
+    state.wizard.sourceMode = "hybrid";
+    state.wizard.acpAgents[0].enabled = true;
+    state.wizard.apiProviders[0].enabled = true;
+    autoPopulateTiersFromDraft(state.wizard, true);
+
+    const steps: WizardStep[] = ["source", "acp", "api", "tiers", "classifier", "review"];
+    for (const { cols, rows } of [
+      { cols: 80, rows: 24 },
+      { cols: 120, rows: 36 },
+    ]) {
+      for (const step of steps) {
+        state.modal = null;
+        state.wizard.step = step;
+        const frame = renderTuiFrame(state, cols, rows);
+        expect(frame.length).toBeLessThanOrEqual(rows);
+        for (const line of frame) {
+          expect(visibleLength(line)).toBeLessThanOrEqual(cols);
+        }
+        const joined = frame.map(stripAnsi).join("\n");
+        // Standalone setup omits main 6-tab bar
+        expect(joined).not.toContain("[1] Dashboard");
+        if (cols >= 112 && step !== "source") {
+          expect(joined).toContain("Live Draft Summary");
+        }
+        if (step === "review") {
+          expect(joined).toContain("[g] Jump Step");
+          expect(joined).toContain("(write config.yaml + .bak)");
+        }
+      }
+    }
+
+    // Form modal within 80x24
+    state.wizard.step = "acp";
+    state.modal = {
+      kind: "form",
+      id: "wizard-acp-form",
+      title: "Add Custom ACP Agent",
+      subtitle: "Specify any ACP CLI command + args + models",
+      fields: [
+        { key: "id", label: "Agent ID", value: "claude-code-acp" },
+        { key: "command", label: "Command", value: "npx" },
+        { key: "args", label: "Args", value: "-y @zed-industries/claude-agent-acp" },
+        { key: "models", label: "Models", value: "claude-sonnet-4-6, claude-opus-4-6" },
+        { key: "thinkingSuffix", label: "Think Sfx", kind: "enum", options: ["no", "yes"], value: "no" },
+      ],
+      focusIndex: 1,
+      buttonIndex: 0,
+    };
+    const formFrame = renderTuiFrame(state, 80, 24);
+    expect(formFrame.length).toBeLessThanOrEqual(24);
+    for (const l of formFrame) expect(visibleLength(l)).toBeLessThanOrEqual(80);
+    expect(formFrame.map(stripAnsi).join("\n")).toContain("Add Custom ACP Agent");
+
+    // Checklist modal within 80x24
+    state.modal = {
+      kind: "checklist",
+      id: "wizard-model-checklist",
+      title: "Models for ACP 'claude-code-acp'",
+      items: [
+        { label: "claude-sonnet-4-6", hint: "probed", value: "claude-sonnet-4-6", checked: true },
+        { label: "claude-opus-4-6", hint: "probed", value: "claude-opus-4-6", checked: false },
+      ],
+      selectedIndex: 0,
+      allowAddCustom: true,
+    };
+    const chkFrame = renderTuiFrame(state, 80, 24);
+    expect(chkFrame.length).toBeLessThanOrEqual(24);
+    for (const l of chkFrame) expect(visibleLength(l)).toBeLessThanOrEqual(80);
+    expect(chkFrame.map(stripAnsi).join("\n")).toContain("[x] claude-sonnet-4-6");
   });
 });

@@ -937,4 +937,153 @@ describe("DecisionRouter v2 multi-probe, smart escalation, inertia & cascade ret
     expect(trivialCodingPlan.decision.specialist).toBeUndefined();
     expect(trivialCodingPlan.decision.selectedModel).toBe("gemini-3.5-flash-lite");
   });
+
+  it("supports heuristic-only, keyless local OpenAI-compat, and Anthropic decision classifier modes", async () => {
+    // 1. Heuristic-only makes zero HTTP calls
+    let httpCalls = 0;
+    const unusedUrl = await startHttpServer((_req, _body, res) => {
+      httpCalls += 1;
+      res.writeHead(500).end("should not be called");
+    });
+    const heuristicCfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "heuristic",
+        baseUrl: unusedUrl,
+        apiKeys: [],
+        models: [],
+      },
+      providers: {
+        openai: { type: "openai", baseUrl: "http://127.0.0.1:1/v1", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "openai", model: "gpt-fast" }],
+        standard: [{ provider: "openai", model: "gpt-fast" }],
+        complex: [{ provider: "openai", model: "gpt-mid" }],
+        frontier: [{ provider: "openai", model: "gpt-top" }],
+      },
+    });
+    const hPlan = await new DecisionEngine(heuristicCfg).decide(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [
+          {
+            role: "user",
+            content:
+              "Summarize the architectural trade-offs between event sourcing and standard CRUD tables for mid-size ledgers.",
+          },
+        ],
+      }),
+    );
+    expect(httpCalls).toBe(0);
+    expect(hPlan.decision.source).toBe("heuristic");
+
+    // 2. OpenAI-compatible keyless localhost classifier (Ollama / LM Studio style)
+    let sawOpenAiReq = false;
+    const oaiUrl = await startHttpServer((req, _body, res) => {
+      sawOpenAiReq = req.url?.includes("/chat/completions") ?? false;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  tier: "frontier",
+                  riskScore: 0.91,
+                  confidence: 0.93,
+                  reason: "distributed concurrency problem",
+                }),
+              },
+            },
+          ],
+        }),
+      );
+    });
+    const oaiCfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "openai",
+        baseUrl: oaiUrl,
+        timeoutMs: 2000,
+        cacheTtlSec: 0,
+        apiKeys: [],
+        models: [{ id: "qwen3.5:9b", api: "generateContent", rpm: 100, rpd: 5000 }],
+      },
+      providers: {
+        local: { type: "openai", baseUrl: "http://127.0.0.1:1/v1", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "local", model: "llama-fast" }],
+        standard: [{ provider: "local", model: "llama-fast" }],
+        complex: [{ provider: "local", model: "qwen-mid" }],
+        frontier: [{ provider: "local", model: "qwen-frontier" }],
+      },
+    });
+    const oaiPlan = await new DecisionEngine(oaiCfg).decide(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: "Design linearizable consensus protocol" }],
+      }),
+    );
+    expect(sawOpenAiReq).toBe(true);
+    expect(oaiPlan.decision.tier).toBe("frontier");
+    expect(oaiPlan.decision.selectedModel).toBe("qwen-frontier");
+
+    // 3. Anthropic Messages API classifier (sends x-api-key + anthropic-version)
+    let antHeadersOk = false;
+    const antUrl = await startHttpServer((req, _body, res) => {
+      antHeadersOk =
+        req.headers["x-api-key"] === "ant-test-key" &&
+        req.headers["anthropic-version"] === "2023-06-01" &&
+        Boolean(req.url?.includes("/messages"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                tier: "specialist",
+                specialist: "coding",
+                riskScore: 0.68,
+                confidence: 0.89,
+                reason: "coding refactor task",
+              }),
+            },
+          ],
+        }),
+      );
+    });
+    const antCfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "anthropic",
+        baseUrl: antUrl,
+        timeoutMs: 2000,
+        cacheTtlSec: 0,
+        apiKeys: ["ant-test-key"],
+        models: [{ id: "claude-haiku-4-5", api: "generateContent", rpm: 100, rpd: 5000 }],
+      },
+      providers: {
+        ant: { type: "anthropic", baseUrl: "http://127.0.0.1:1/v1", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "ant", model: "claude-haiku-4-5" }],
+        standard: [{ provider: "ant", model: "claude-haiku-4-5" }],
+        complex: [{ provider: "ant", model: "claude-sonnet-4-6" }],
+        frontier: [{ provider: "ant", model: "claude-opus-4-6" }],
+        specialists: {
+          coding: [{ provider: "ant", model: "claude-sonnet-4-6" }],
+        },
+      },
+    });
+    const antPlan = await new DecisionEngine(antCfg).decide(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: "Implement B+ tree node splits in Rust" }],
+      }),
+    );
+    expect(antHeadersOk).toBe(true);
+    expect(antPlan.decision.tier).toBe("specialist");
+    expect(antPlan.decision.specialist).toBe("coding");
+    expect(antPlan.decision.selectedModel).toBe("claude-sonnet-4-6");
+  });
 });
