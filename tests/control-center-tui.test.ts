@@ -35,6 +35,7 @@ import {
   buildConfigFromWizardDraft,
   createSetupWizardState,
   discoverAcpAgentTemplates,
+  filterDiscoveredAcpModels,
   getWizardEnabledPool,
   getWizardStepsForSource,
   probeOpenAICompatModels,
@@ -564,7 +565,7 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     const qwen = discovered.find((a) => a.id === "qwenpaw")!;
     expect(qwen.availability).toBe("bin");
     expect(qwen.command).toBe("qwenpaw");
-    expect(qwen.args).toEqual(["acp", "--agent", "default"]);
+    expect(qwen.args).toEqual(["acp", "--agent", "default", "--local-diagnostics"]);
     expect(qwen.env).toEqual({
       PYTHONNOUSERSITE: "1",
     });
@@ -900,5 +901,24 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
     } finally {
       delete process.env[envVarName];
     }
+  });
+
+  it("filters large QwenPaw ACP catalogs to active and custom configured models cleanly", () => {
+    const bigCatalog = [
+      ...Array.from({ length: 24 }, (_, i) => ({ modelId: `github-models:m-${i}` })),
+      { modelId: "openai:o3" },
+      { modelId: "volcengine:doubao-pro" },
+      { modelId: "ascend:qwen4-35b-a3b" },
+      { modelId: "isdp:DeepSeek-V4-Flash" },
+    ];
+    const filtered = filterDiscoveredAcpModels(bigCatalog, {
+      isQwenPaw: true,
+      currentModelId: "ascend:qwen4-35b-a3b",
+    });
+    expect(filtered).toEqual([
+      "ascend:qwen4-35b-a3b",
+      "isdp:DeepSeek-V4-Flash",
+    ]);
+    expect(filtered).not.toContain("openai:o3");
   });
 });

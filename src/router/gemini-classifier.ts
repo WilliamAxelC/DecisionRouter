@@ -1,5 +1,10 @@
 import type { DecisionModelConfig } from "../config/schema.js";
-import { joinUrl } from "../providers/base.js";
+import {
+  joinUrl,
+  mergeHeadersCaseInsensitive,
+  parseRetryAfterMs,
+  setHeaderCaseInsensitive,
+} from "../providers/base.js";
 import type { RoutingTier, SpecialistKind } from "../types/ir.js";
 import type { RequestFeatures } from "./features.js";
 
@@ -259,9 +264,49 @@ function isLocalClassifierUrl(baseUrl: string): boolean {
   );
 }
 
+function buildClassifierHeaders(
+  config: DecisionModelConfig,
+  apiKey: string | undefined,
+  defaultAuthHeader: string,
+  extraHeaders?: Record<string, string>,
+): Record<string, string> {
+  const headers = mergeHeadersCaseInsensitive(
+    { "content-type": "application/json" },
+    extraHeaders,
+    config.headers,
+  );
+  if (apiKey) {
+    const headerName = (config.authHeader ?? defaultAuthHeader).trim();
+    const authPrefix =
+      config.authPrefix !== undefined
+        ? config.authPrefix
+        : headerName.toLowerCase() === "authorization"
+          ? "Bearer "
+          : "";
+    setHeaderCaseInsensitive(headers, headerName, `${authPrefix}${apiKey}`);
+  }
+  return headers;
+}
+
 export class GeminiDecisionClassifier {
   private readonly buckets = new Map<string, BucketUsage>();
   private readonly disabledKeyIndices = new Set<number>();
+  private lastError: { message: string; timestampMs: number } | null = null;
+
+  getLastError(): { message: string; timestampMs: number } | null {
+    return this.lastError ? { ...this.lastError } : null;
+  }
+
+  private recordError(message: string): void {
+    this.lastError = {
+      message: message.slice(0, 320),
+      timestampMs: Date.now(),
+    };
+  }
+
+  private clearError(): void {
+    this.lastError = null;
+  }
 
   private utcDayKey(nowMs: number): string {
     return new Date(nowMs).toISOString().slice(0, 10);
@@ -397,13 +442,10 @@ export class GeminiDecisionClassifier {
       features.trimmedRecentTurn,
     ].join("\n");
 
-    const url = joinUrl(config.baseUrl, "/decisions");
+    const url = joinUrl(config.baseUrl, "/decisions", config.queryParams);
     const res = await fetch(url, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
+      headers: buildClassifierHeaders(config, apiKey, "x-goog-api-key"),
       body: JSON.stringify({
         model: `models/${modelEntry.id}`,
         input: inputText,
@@ -414,10 +456,14 @@ export class GeminiDecisionClassifier {
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
+      this.recordError(
+        `decisions ${modelEntry.id} HTTP ${res.status}: ${errBody.slice(0, 180)}`,
+      );
       if (isAuthErrorResponse(res.status, errBody)) {
         this.quarantineKey(keyIdx, res.status);
       } else if (res.status === 429 || res.status >= 500) {
-        bucket.cooldownUntilMs = Date.now() + 60_000;
+        const retryMs = parseRetryAfterMs(res.headers.get("retry-after"), errBody);
+        bucket.cooldownUntilMs = Date.now() + (retryMs ?? 60_000);
       }
       return null;
     }
@@ -570,13 +616,10 @@ export class GeminiDecisionClassifier {
         bucket.dayCount += 1;
 
         try {
-          const url = joinUrl(config.baseUrl, "/decisions");
+          const url = joinUrl(config.baseUrl, "/decisions", config.queryParams);
           const res = await fetch(url, {
             method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-goog-api-key": apiKey,
-            },
+            headers: buildClassifierHeaders(config, apiKey, "x-goog-api-key"),
             body: JSON.stringify({
               model: `models/${modelEntry.id}`,
               input: `PROMPT:\n${prompt.slice(0, 1200)}\n\nDRAFT_ANSWER:\n${draftAnswer.slice(0, 800)}`,
@@ -592,6 +635,9 @@ export class GeminiDecisionClassifier {
           });
           if (!res.ok) {
             const errBody = await res.text().catch(() => "");
+            this.recordError(
+              `verifyDraftAnswer ${modelEntry.id} HTTP ${res.status}: ${errBody.slice(0, 180)}`,
+            );
             if (isAuthErrorResponse(res.status, errBody)) {
               this.quarantineKey(keyIdx, res.status);
             }
@@ -604,7 +650,10 @@ export class GeminiDecisionClassifier {
           if (typeof p === "number") {
             return { looksWrongProb: p };
           }
-        } catch {
+        } catch (err) {
+          this.recordError(
+            `verifyDraftAnswer ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
           continue;
         }
       }
@@ -736,31 +785,36 @@ export class GeminiDecisionClassifier {
               allowSelfAnswer,
               bucket,
             );
-            if (dec) return dec;
+            if (dec) {
+              this.clearError();
+              return dec;
+            }
             continue;
           }
 
           const url = joinUrl(
             config.baseUrl,
             `/models/${encodeURIComponent(modelEntry.id)}:generateContent`,
+            config.queryParams,
           );
 
           const res = await fetch(url, {
             method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-goog-api-key": apiKey,
-            },
+            headers: buildClassifierHeaders(config, apiKey, "x-goog-api-key"),
             body: JSON.stringify(requestBody),
             signal: AbortSignal.timeout(config.timeoutMs),
           });
 
           if (!res.ok) {
             const errBody = await res.text().catch(() => "");
+            this.recordError(
+              `gemini ${modelEntry.id} HTTP ${res.status}: ${errBody.slice(0, 180)}`,
+            );
             if (isAuthErrorResponse(res.status, errBody)) {
               this.quarantineKey(keyIdx, res.status);
             } else if (res.status === 429 || res.status >= 500) {
-              bucket.cooldownUntilMs = Date.now() + 60_000;
+              const retryMs = parseRetryAfterMs(res.headers.get("retry-after"), errBody);
+              bucket.cooldownUntilMs = Date.now() + (retryMs ?? 60_000);
             }
             continue;
           }
@@ -784,8 +838,15 @@ export class GeminiDecisionClassifier {
             allowSelfAnswer,
             modelEntry.id,
           );
-          if (parsed) return parsed;
-        } catch {
+          if (parsed) {
+            this.clearError();
+            return parsed;
+          }
+          this.recordError(`gemini ${modelEntry.id} returned unparseable classifier JSON`);
+        } catch (err) {
+          this.recordError(
+            `gemini ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
           continue;
         }
       }
@@ -823,20 +884,11 @@ export class GeminiDecisionClassifier {
             "/chat/completions",
             config.queryParams,
           );
-          const headers: Record<string, string> = {
-            "content-type": "application/json",
-            ...(config.headers ?? {}),
-          };
-          if (apiKey) {
-            const hdrName = config.authHeader ?? "authorization";
-            const prefix =
-              config.authPrefix !== undefined
-                ? config.authPrefix
-                : config.authHeader
-                  ? ""
-                  : "Bearer ";
-            headers[hdrName] = `${prefix}${apiKey}`;
-          }
+          const headers = buildClassifierHeaders(
+            config,
+            apiKey || undefined,
+            "authorization",
+          );
 
           const body = {
             model: modelEntry.id,
@@ -866,16 +918,23 @@ export class GeminiDecisionClassifier {
                 signal: AbortSignal.timeout(config.timeoutMs),
               });
             } else {
+              this.recordError(
+                `openai ${modelEntry.id} HTTP 400: ${txt.slice(0, 180)}`,
+              );
               continue;
             }
           }
 
           if (!res.ok) {
             const errBody = await res.text().catch(() => "");
+            this.recordError(
+              `openai ${modelEntry.id} HTTP ${res.status}: ${errBody.slice(0, 180)}`,
+            );
             if (isAuthErrorResponse(res.status, errBody)) {
               this.quarantineKey(keyIdx, res.status);
             } else if (res.status === 429 || res.status >= 500) {
-              bucket.cooldownUntilMs = Date.now() + 60_000;
+              const retryMs = parseRetryAfterMs(res.headers.get("retry-after"), errBody);
+              bucket.cooldownUntilMs = Date.now() + (retryMs ?? 60_000);
             }
             continue;
           }
@@ -902,8 +961,15 @@ export class GeminiDecisionClassifier {
             allowSelfAnswer,
             modelEntry.id,
           );
-          if (parsed) return parsed;
-        } catch {
+          if (parsed) {
+            this.clearError();
+            return parsed;
+          }
+          this.recordError(`openai ${modelEntry.id} returned unparseable classifier JSON`);
+        } catch (err) {
+          this.recordError(
+            `openai ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
           continue;
         }
       }
@@ -935,12 +1001,9 @@ export class GeminiDecisionClassifier {
           const url = joinUrl(config.baseUrl, "/messages", config.queryParams);
           const res = await fetch(url, {
             method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-api-key": apiKey,
+            headers: buildClassifierHeaders(config, apiKey, "x-api-key", {
               "anthropic-version": "2023-06-01",
-              ...(config.headers ?? {}),
-            },
+            }),
             body: JSON.stringify({
               model: modelEntry.id,
               max_tokens: allowSelfAnswer ? 256 : 140,
@@ -953,10 +1016,14 @@ export class GeminiDecisionClassifier {
 
           if (!res.ok) {
             const errBody = await res.text().catch(() => "");
+            this.recordError(
+              `anthropic ${modelEntry.id} HTTP ${res.status}: ${errBody.slice(0, 180)}`,
+            );
             if (isAuthErrorResponse(res.status, errBody)) {
               this.quarantineKey(keyIdx, res.status);
             } else if (res.status === 429 || res.status >= 500) {
-              bucket.cooldownUntilMs = Date.now() + 60_000;
+              const retryMs = parseRetryAfterMs(res.headers.get("retry-after"), errBody);
+              bucket.cooldownUntilMs = Date.now() + (retryMs ?? 60_000);
             }
             continue;
           }
@@ -974,8 +1041,15 @@ export class GeminiDecisionClassifier {
             allowSelfAnswer,
             modelEntry.id,
           );
-          if (parsed) return parsed;
-        } catch {
+          if (parsed) {
+            this.clearError();
+            return parsed;
+          }
+          this.recordError(`anthropic ${modelEntry.id} returned unparseable classifier JSON`);
+        } catch (err) {
+          this.recordError(
+            `anthropic ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
+          );
           continue;
         }
       }

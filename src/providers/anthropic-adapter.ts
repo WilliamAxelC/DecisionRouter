@@ -10,6 +10,7 @@ import type {
 import {
   fetchWithProviderKeys,
   joinUrl,
+  parseJsonUpstreamResponse,
   UpstreamError,
   type UpstreamAdapter,
   type UpstreamResult,
@@ -110,6 +111,19 @@ export function toAnthropicRequestBody(
     }));
   } else if (req.system) {
     body.system = req.system;
+  }
+  if (req.responseFormat) {
+    const jsonHint =
+      req.responseFormat.type === "json_schema"
+        ? `Return ONLY valid JSON matching schema ${JSON.stringify(req.responseFormat.jsonSchema ?? { type: "object" })}. Do not include markdown code fences or extra prose.`
+        : "Return ONLY valid JSON. Do not include markdown code fences or extra prose.";
+    if (Array.isArray(body.system)) {
+      body.system.push({ type: "text", text: jsonHint });
+    } else if (typeof body.system === "string" && body.system.trim()) {
+      body.system = `${body.system}\n\n${jsonHint}`;
+    } else {
+      body.system = jsonHint;
+    }
   }
   if (req.temperature !== undefined) body.temperature = req.temperature;
   if (req.topP !== undefined) body.top_p = req.topP;
@@ -335,7 +349,12 @@ export class AnthropicAdapter implements UpstreamAdapter {
       };
     }
 
-    const json = (await res.json()) as Record<string, unknown>;
+    const json = await parseJsonUpstreamResponse(res, {
+      provider: providerName,
+      model,
+      url,
+      expectKeys: ["content"],
+    });
     return {
       kind: "response",
       response: fromAnthropicResponse(json, model),

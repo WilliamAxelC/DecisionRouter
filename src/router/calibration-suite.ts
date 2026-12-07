@@ -1,5 +1,5 @@
 import type { ProfileConfig, RouterConfig } from "../config/schema.js";
-import type { UpstreamResult } from "../providers/base.js";
+import { UpstreamError, sleepAbortable, type UpstreamResult } from "../providers/base.js";
 import { getUpstreamAdapter } from "../providers/registry.js";
 import type { CalibrationRecord, DecisionStore } from "../storage/db.js";
 import type { BaseTier, CandidateRef, CanonicalRequest } from "../types/ir.js";
@@ -661,16 +661,33 @@ export async function runActiveCalibration(
         let passed = false;
         let error: string | undefined;
 
-        try {
-          const result = await raceWithAbort(
-            adapter.send(req, job.cand.provider, providerCfg, job.cand.model),
-            options.signal,
-          );
-          const text = await raceWithAbort(extractResultText(result), options.signal);
-          passed = job.probe.grade(text);
-        } catch (err) {
-          if (isAbortError(err)) return;
-          error = err instanceof Error ? err.message : String(err);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const result = await raceWithAbort(
+              adapter.send(req, job.cand.provider, providerCfg, job.cand.model),
+              options.signal,
+            );
+            const text = await raceWithAbort(extractResultText(result), options.signal);
+            passed = job.probe.grade(text);
+            error = undefined;
+            break;
+          } catch (err) {
+            if (isAbortError(err)) return;
+            error = err instanceof Error ? err.message : String(err);
+            if (
+              attempt === 0 &&
+              err instanceof UpstreamError &&
+              err.status === 429
+            ) {
+              await sleepAbortable(
+                Math.min(err.retryAfterMs ?? 3_000, 10_000),
+                options.signal,
+              );
+              if (options.signal?.aborted) return;
+              continue;
+            }
+            break;
+          }
         }
 
         if (options.signal?.aborted) return;

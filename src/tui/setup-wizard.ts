@@ -201,7 +201,7 @@ export const EXTRA_ACP_AGENT_PRESETS: ExtraAcpAgentPreset[] = [
     id: "qwenpaw",
     label: "QwenPaw / CoPaw ACP",
     defaultCommand: "qwenpaw",
-    defaultArgs: ["acp", "--agent", "default"],
+    defaultArgs: ["acp", "--agent", "default", "--local-diagnostics"],
     directCommands: ["qwenpaw", "copaw"],
     pythonNoUserSite: true,
     thinkingSuffix: false,
@@ -444,7 +444,16 @@ export async function probeOpenAICompatModels(opts: {
         latencyMs: Math.round(performance.now() - t0),
       };
     }
-    const json = (await res.json()) as { data?: Array<{ id?: unknown }> };
+    const rawText = await res.text();
+    if (/text\/html/i.test(res.headers.get("content-type") ?? "") || /^\s*(?:<!doctype\b|<html\b)/i.test(rawText)) {
+      return {
+        ok: false,
+        models: [],
+        error: `Returned HTML (${res.status}; check /v1 baseUrl or proxy/SSO gate)`,
+        latencyMs: Math.round(performance.now() - t0),
+      };
+    }
+    const json = JSON.parse(rawText) as { data?: Array<{ id?: unknown }> };
     const models = (json.data ?? [])
       .map((m) => String(m.id ?? "").trim())
       .filter(Boolean);
@@ -1154,6 +1163,77 @@ function buildModelMap(
     out.default = { contextWindow: 128_000, supportsTools: true };
   }
   return out;
+}
+
+const UNCONFIGURED_BUILTIN_ACP_PREFIXES = new Set([
+  "github-models",
+  "openai",
+  "azure-openai",
+  "anthropic",
+  "google",
+  "gemini",
+  "volcengine",
+  "volcengine-coding-plan",
+  "aliyun",
+  "aliyun-coding-plan",
+  "dashscope",
+  "deepseek",
+  "mistral",
+  "groq",
+  "together",
+  "openrouter",
+  "xai",
+  "cohere",
+  "fireworks",
+  "perplexity",
+  "bedrock",
+  "vertex",
+  "moonshot",
+  "zhipu",
+  "baichuan",
+  "minimax",
+  "yi",
+  "siliconflow",
+]);
+
+/**
+ * Filters large multi-backend QwenPaw catalogs down to `currentModelId` and configured
+ * custom provider prefixes while omitting unconfigured built-in catalog entries.
+ */
+export function filterDiscoveredAcpModels(
+  models: Array<{ modelId: string; name?: string }>,
+  opts?: { currentModelId?: string; isQwenPaw?: boolean },
+): string[] {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const m of models) {
+    const id = m.modelId?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+  }
+  if (!opts?.isQwenPaw || uniqueIds.length <= 25) {
+    return uniqueIds;
+  }
+
+  const prefixOf = (id: string): string | undefined => {
+    const idx = id.indexOf(":");
+    return idx > 0 ? id.slice(0, idx).toLowerCase() : undefined;
+  };
+  const activeId = opts.currentModelId?.trim();
+  const activePrefix = activeId ? prefixOf(activeId) : undefined;
+
+  const filtered = uniqueIds.filter((id) => {
+    if (activeId && id === activeId) return true;
+    const pref = prefixOf(id);
+    if (!pref) return true;
+    if (activePrefix && pref === activePrefix) return true;
+    return !UNCONFIGURED_BUILTIN_ACP_PREFIXES.has(pref);
+  });
+
+  if (filtered.length > 0) return filtered;
+  if (activeId && seen.has(activeId)) return [activeId];
+  return uniqueIds.slice(0, 12);
 }
 
 /**

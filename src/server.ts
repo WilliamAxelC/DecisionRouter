@@ -364,6 +364,7 @@ export function createApp(deps: AppDependencies): Hono {
       const acpAdapter = getUpstreamAdapter("acp");
       return {
         geminiQuota: engine.classifier.getQuotaStatus(config.decisionModel),
+        classifierLastError: engine.classifier.getLastError(),
         circuitBreakers: engine.breaker.getSnapshot(),
         calibration: engine.calibrator.getSnapshot(),
         acpProfiles:

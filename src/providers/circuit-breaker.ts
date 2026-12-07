@@ -43,14 +43,23 @@ export class CircuitBreaker {
     model: string,
     errorMessage?: string,
     nowMs = Date.now(),
+    opts?: { isRateLimit?: boolean; retryAfterMs?: number },
   ): void {
     const k = this.key(provider, model);
     const existing = this.states.get(k) ?? { failures: 0, openUntilMs: null };
     const failures = existing.failures + 1;
-    const openUntilMs =
-      failures >= this.failureThreshold
-        ? nowMs + this.cooldownSec * 1000
-        : existing.openUntilMs;
+    let openUntilMs = existing.openUntilMs;
+
+    if (opts?.isRateLimit && opts.retryAfterMs && opts.retryAfterMs > 0) {
+      openUntilMs = nowMs + Math.min(opts.retryAfterMs, 60_000);
+    } else {
+      const effectiveThreshold = opts?.isRateLimit
+        ? this.failureThreshold + 1
+        : this.failureThreshold;
+      if (failures >= effectiveThreshold) {
+        openUntilMs = nowMs + this.cooldownSec * 1000;
+      }
+    }
 
     this.states.set(k, {
       failures,

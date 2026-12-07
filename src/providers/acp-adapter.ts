@@ -202,13 +202,89 @@ export interface AcpAdapterOptions {
 export class AcpError extends Error {
   readonly status: number;
   readonly retryAfterMs?: number;
+  readonly scope: "process" | "session";
 
-  constructor(status: number, message: string, retryAfterMs?: number) {
+  constructor(
+    status: number,
+    message: string,
+    retryAfterMs?: number,
+    scope: "process" | "session" = "process",
+  ) {
     super(message);
     this.name = "AcpError";
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.scope = scope;
   }
+}
+
+function isQwenPawCommand(
+  command: string,
+  extraEnv?: Record<string, string>,
+): boolean {
+  if (/qwenpaw|copaw/i.test(command)) return true;
+  if (extraEnv) {
+    for (const k of Object.keys(extraEnv)) {
+      if (k.startsWith("QWENPAW_") || k.startsWith("COPAW_")) return true;
+    }
+  }
+  return false;
+}
+
+function formatAcpRpcError(
+  errObj: { message?: unknown; code?: unknown; data?: unknown },
+  lastErrorText: string,
+  stderrTail: string,
+): { status: number; message: string } {
+  const baseMsg = String(
+    errObj.message ??
+      (stderrTail.trim() || `ACP JSON-RPC error ${errObj.code ?? ""}`),
+  );
+  let dataStr = "";
+  if (errObj.data !== undefined && errObj.data !== null) {
+    if (typeof errObj.data === "string") {
+      dataStr = errObj.data;
+    } else if (typeof errObj.data === "object") {
+      const rec = errObj.data as Record<string, unknown>;
+      const parts = [rec.details, rec.message, rec.reason, rec.model_id]
+        .filter((v) => v !== undefined && v !== null && String(v).trim() !== "")
+        .map((v) => String(v));
+      dataStr = parts.length > 0 ? parts.join(" | ") : JSON.stringify(rec);
+    } else {
+      dataStr = String(errObj.data);
+    }
+  }
+  const chunks: string[] = [baseMsg];
+  if (dataStr && !baseMsg.includes(dataStr)) {
+    chunks.push(dataStr.slice(0, 280));
+  }
+  const errTail = lastErrorText.trim();
+  if (errTail && !baseMsg.includes(errTail) && !dataStr.includes(errTail)) {
+    chunks.push(errTail.slice(0, 280));
+  }
+  const message = chunks.join(" — ");
+  const codeNum = Number(errObj.code);
+  const status = codeNum === -32602 ? 400 : classifyAcpErrorStatus(message);
+  return { status, message };
+}
+
+function extractMetaUsage(meta: unknown): {
+  promptTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+} | null {
+  if (!meta || typeof meta !== "object") return null;
+  const usage = (meta as Record<string, unknown>).usage;
+  if (!usage || typeof usage !== "object") return null;
+  const u = usage as Record<string, unknown>;
+  const promptTokens = Number(u.inputTokens ?? u.input_tokens ?? u.promptTokens ?? 0);
+  const thinkingTokens = Number(u.thoughtTokens ?? u.thought_tokens ?? 0);
+  const rawOut = Number(u.outputTokens ?? u.output_tokens ?? u.completionTokens ?? 0);
+  const outputTokens = Math.max(0, rawOut - thinkingTokens);
+  if (promptTokens === 0 && outputTokens === 0 && thinkingTokens === 0) {
+    return null;
+  }
+  return { promptTokens, outputTokens, thinkingTokens };
 }
 
 const THINKING_SUFFIX_MAP: Record<ThinkingLevel, string> = {
@@ -601,6 +677,19 @@ export function detectAcpBannerError(
     trimmed.length < 400 &&
     ((outputTokens === 0 && thinkingTokens === 0) || /^⚠/.test(trimmed))
   ) {
+    const isExplicitBanner =
+      /^⚠/.test(trimmed) ||
+      /^(?:error|warning|fatal|quota|rate limit|unauthorized|authentication|forbidden)\s*[:!\-]/i.test(
+        trimmed,
+      ) ||
+      (trimmed.length < 200 &&
+        !/\b(?:means|stands for|code|is an http|http status|explanation|example)\b/i.test(
+          trimmed,
+        ));
+    if (!isExplicitBanner) {
+      return null;
+    }
+
     if (
       /(?:individual quota reached|quota exceeded|rate limit(?:ed)?|usage limit reached|too many requests|out of quota|model capacity exhausted|no capacity available)/i.test(
         trimmed,
@@ -872,6 +961,10 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
     let sessionId = "";
     let text = "";
     let thinkingText = "";
+    let lastErrorText = "";
+    let metaPromptTokens = 0;
+    let metaOutputTokens = 0;
+    let metaThinkingTokens = 0;
     let closeTimer: ReturnType<typeof setTimeout> | undefined;
     let promptDoneResult: AcpRunResult | undefined;
 
@@ -932,10 +1025,23 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
         const params = msg.params as { update?: Record<string, unknown> } | undefined;
         const update = params?.update;
         if (!update) return;
+        const meta = (update._meta ?? update.field_meta) as
+          | Record<string, unknown>
+          | undefined;
+        const metaUsage = extractMetaUsage(meta);
+        if (metaUsage) {
+          metaPromptTokens = metaUsage.promptTokens || metaPromptTokens;
+          metaOutputTokens = metaUsage.outputTokens || metaOutputTokens;
+          metaThinkingTokens = metaUsage.thinkingTokens || metaThinkingTokens;
+        }
         const kind = update.sessionUpdate ?? update.session_update;
         const content = update.content as { text?: unknown } | undefined;
         const delta = typeof content?.text === "string" ? content.text : "";
         if (!delta) return;
+        if (meta?.["qwenpaw.error"] === true) {
+          lastErrorText += delta;
+          return;
+        }
 
         if (kind === "agent_message_chunk") {
           text += delta;
@@ -963,12 +1069,23 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
         return;
       }
 
+      if (typeof msg.method === "string" && msg.id !== undefined) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+        });
+        return;
+      }
+
       if (msg.error && typeof msg.error === "object") {
-        const errObj = msg.error as { message?: unknown; code?: unknown };
-        const msgText = String(
-          errObj.message ?? stderrTail.trim() ?? `ACP JSON-RPC error ${errObj.code ?? ""}`,
-        );
-        fail(classifyAcpErrorStatus(msgText), msgText);
+        if (promptDoneResult && msg.id === 5) {
+          finishSuccess(promptDoneResult);
+          return;
+        }
+        const errObj = msg.error as { message?: unknown; code?: unknown; data?: unknown };
+        const parsedErr = formatAcpRpcError(errObj, lastErrorText, stderrTail);
+        fail(parsedErr.status, parsedErr.message);
         return;
       }
 
@@ -977,7 +1094,13 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
           jsonrpc: "2.0",
           id: 2,
           method: "session/new",
-          params: { cwd, mcpServers: [] },
+          params: {
+            cwd,
+            mcpServers: [],
+            ...(isQwenPawCommand(command, opts.extraEnv)
+              ? { _meta: { "qwenpaw.ephemeral": true } }
+              : {}),
+          },
         });
       } else if (msg.id === 2) {
         const res = (msg.result ?? {}) as { sessionId?: unknown; session_id?: unknown };
@@ -1014,11 +1137,14 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
           usage?: Record<string, unknown>;
         };
         const u = res.usage ?? {};
-        const promptTokens = Number(u.inputTokens ?? u.input_tokens ?? 0);
-        const thinkingTokens = Number(u.thoughtTokens ?? u.thought_tokens ?? 0);
+        const promptTokens =
+          Number(u.inputTokens ?? u.input_tokens ?? 0) || metaPromptTokens;
+        const thinkingTokens =
+          Number(u.thoughtTokens ?? u.thought_tokens ?? 0) || metaThinkingTokens;
         const totalOut = Number(u.outputTokens ?? u.output_tokens ?? 0);
         // ACP usage.outputTokens includes thoughtTokens; subtract to avoid double counting.
-        const outputTokens = Math.max(0, totalOut - thinkingTokens);
+        const outputTokens =
+          totalOut > 0 ? Math.max(0, totalOut - thinkingTokens) : metaOutputTokens;
         const bannerErr = detectAcpBannerError(text, outputTokens, thinkingTokens);
         if (bannerErr) {
           send({
@@ -1496,6 +1622,10 @@ interface ActiveWorkerSession {
   sessionId: string;
   text: string;
   thinkingText: string;
+  lastErrorText: string;
+  metaPromptTokens: number;
+  metaOutputTokens: number;
+  metaThinkingTokens: number;
   t0: number;
   promptDoneResult?: AcpRunResult;
   onTextDelta?: (text: string) => void;
@@ -1603,6 +1733,7 @@ class WarmAcpWorker {
     message: string,
     retryAfterMs?: number,
     killProcess = true,
+    scope: "process" | "session" = "process",
   ): void {
     if (sess.settled) return;
     sess.settled = true;
@@ -1614,7 +1745,7 @@ class WarmAcpWorker {
     } else if (!this.dead) {
       this.armIdleTimer();
     }
-    sess.reject(new AcpError(status, message, retryAfterMs));
+    sess.reject(new AcpError(status, message, retryAfterMs, scope));
   }
 
   private async ensureReady(timeoutMs: number): Promise<void> {
@@ -1710,10 +1841,23 @@ class WarmAcpWorker {
         const params = msg.params as { update?: Record<string, unknown> } | undefined;
         const update = params?.update;
         if (!update) return;
+        const meta = (update._meta ?? update.field_meta) as
+          | Record<string, unknown>
+          | undefined;
+        const metaUsage = extractMetaUsage(meta);
+        if (metaUsage) {
+          sess.metaPromptTokens = metaUsage.promptTokens || sess.metaPromptTokens;
+          sess.metaOutputTokens = metaUsage.outputTokens || sess.metaOutputTokens;
+          sess.metaThinkingTokens = metaUsage.thinkingTokens || sess.metaThinkingTokens;
+        }
         const kind = update.sessionUpdate ?? update.session_update;
         const content = update.content as { text?: unknown } | undefined;
         const delta = typeof content?.text === "string" ? content.text : "";
         if (!delta) return;
+        if (meta?.["qwenpaw.error"] === true) {
+          sess.lastErrorText += delta;
+          return;
+        }
         if (kind === "agent_message_chunk") {
           sess.text += delta;
           sess.onTextDelta?.(delta);
@@ -1740,23 +1884,47 @@ class WarmAcpWorker {
         return;
       }
 
+      if (typeof msg.method === "string" && msg.id !== undefined) {
+        this.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: `Unsupported client method: ${msg.method}` },
+        });
+        return;
+      }
+
       if (msg.error && typeof msg.error === "object") {
-        const errObj = msg.error as { message?: unknown; code?: unknown };
-        const msgText = String(
-          errObj.message ?? this.stderrTail.trim() ?? `ACP JSON-RPC error ${errObj.code ?? ""}`,
+        if (sess && sess.promptDoneResult && msg.id === sess.closeId) {
+          this.settleSessionSuccess(sess, sess.promptDoneResult);
+          return;
+        }
+        const errObj = msg.error as { message?: unknown; code?: unknown; data?: unknown };
+        const parsedErr = formatAcpRpcError(
+          errObj,
+          sess?.lastErrorText ?? "",
+          this.stderrTail,
         );
-        const status = classifyAcpErrorStatus(msgText);
         if (this.initWaiter && msg.id === this.initWaiter.id) {
           const w = this.initWaiter;
           this.initWaiter = null;
           this.shutdown();
-          w.reject(new AcpError(status, msgText));
+          w.reject(new AcpError(parsedErr.status, parsedErr.message, undefined, "process"));
           return;
         }
-        if (sess && !sess.settled) {
+        const isActiveSessionMsg =
+          sess &&
+          !sess.settled &&
+          (msg.id === undefined ||
+            msg.id === null ||
+            msg.id === sess.sessionNewId ||
+            msg.id === sess.setModelId ||
+            msg.id === sess.promptId ||
+            (sess.closeId !== undefined && msg.id === sess.closeId));
+        if (isActiveSessionMsg) {
+          const rawBaseMsg = String(errObj.message ?? "");
           if (
             msg.id === sess.setModelId &&
-            (errObj.code === -32601 || /method not found|unsupported/i.test(msgText))
+            (errObj.code === -32601 || /method not found|unsupported/i.test(rawBaseMsg))
           ) {
             this.send({
               jsonrpc: "2.0",
@@ -1769,7 +1937,22 @@ class WarmAcpWorker {
             });
             return;
           }
-          this.settleSessionFailure(sess, status, msgText, undefined, true);
+          if (sess.sessionId) {
+            this.send({
+              jsonrpc: "2.0",
+              id: this.nextId++,
+              method: "session/close",
+              params: { sessionId: sess.sessionId },
+            });
+          }
+          this.settleSessionFailure(
+            sess,
+            parsedErr.status,
+            parsedErr.message,
+            undefined,
+            false,
+            "session",
+          );
         }
         return;
       }
@@ -1832,11 +2015,14 @@ class WarmAcpWorker {
           usage?: Record<string, unknown>;
         };
         const u = res.usage ?? {};
-        const promptTokens = Number(u.inputTokens ?? u.input_tokens ?? 0);
-        const thinkingTokens = Number(u.thoughtTokens ?? u.thought_tokens ?? 0);
+        const promptTokens =
+          Number(u.inputTokens ?? u.input_tokens ?? 0) || sess.metaPromptTokens;
+        const thinkingTokens =
+          Number(u.thoughtTokens ?? u.thought_tokens ?? 0) || sess.metaThinkingTokens;
         const totalOut = Number(u.outputTokens ?? u.output_tokens ?? 0);
         // ACP usage.outputTokens includes thoughtTokens; subtract to avoid double counting.
-        const outputTokens = Math.max(0, totalOut - thinkingTokens);
+        const outputTokens =
+          totalOut > 0 ? Math.max(0, totalOut - thinkingTokens) : sess.metaOutputTokens;
         const bannerErr = detectAcpBannerError(sess.text, outputTokens, thinkingTokens);
         const closeId = this.nextId++;
         sess.closeId = closeId;
@@ -1853,7 +2039,8 @@ class WarmAcpWorker {
             bannerErr.status,
             bannerErr.message,
             bannerErr.retryAfterMs,
-            bannerErr.status === 401 || bannerErr.status === 403,
+            false,
+            "session",
           );
           return;
         }
@@ -1923,11 +2110,15 @@ class WarmAcpWorker {
     }
 
     const t0 = performance.now();
-    await this.ensureReady(Math.min(opts.timeoutMs, 30_000));
+    await this.ensureReady(Math.min(Math.max(opts.timeoutMs, 30_000), 45_000));
 
     const sessionNewId = this.nextId++;
     const setModelId = this.nextId++;
     const promptId = this.nextId++;
+    const isQwenPaw = isQwenPawCommand(
+      this.cfg.commandOverride ?? this.cfg.profile,
+      this.cfg.extraEnv,
+    );
 
     return await new Promise<AcpRunResult>((resolve, reject) => {
       const timeoutTimer = setTimeout(() => {
@@ -1938,6 +2129,7 @@ class WarmAcpWorker {
             `ACP prompt timed out after ${opts.timeoutMs}ms`,
             undefined,
             true,
+            "process",
           );
         }
       }, opts.timeoutMs);
@@ -1953,6 +2145,10 @@ class WarmAcpWorker {
         sessionId: "",
         text: "",
         thinkingText: "",
+        lastErrorText: "",
+        metaPromptTokens: 0,
+        metaOutputTokens: 0,
+        metaThinkingTokens: 0,
         t0,
         onTextDelta: opts.onTextDelta,
         onThoughtDelta: opts.onThoughtDelta,
@@ -1967,7 +2163,11 @@ class WarmAcpWorker {
         jsonrpc: "2.0",
         id: sessionNewId,
         method: "session/new",
-        params: { cwd: this.cfg.cwd, mcpServers: [] },
+        params: {
+          cwd: this.cfg.cwd,
+          mcpServers: [],
+          ...(isQwenPaw ? { _meta: { "qwenpaw.ephemeral": true } } : {}),
+        },
       });
     });
   }
@@ -2142,9 +2342,13 @@ export class AcpAdapter implements UpstreamAdapter {
       const st = this.profileStates.get(`${providerName}::${p}`);
       return Boolean(st && st.consecutiveErrors > 0);
     });
-    const waitCapMs = anyRecentError
-      ? Math.min(timeoutMs, this.maxBusyWaitMs, 10_000)
-      : Math.min(timeoutMs, this.maxBusyWaitMs);
+    const singleBusyWaitCap = Math.min(timeoutMs, Math.max(this.maxBusyWaitMs, 60_000));
+    const waitCapMs =
+      profiles.length > 1 && anyRecentError
+        ? Math.min(timeoutMs, this.maxBusyWaitMs, 10_000)
+        : profiles.length === 1
+          ? singleBusyWaitCap
+          : Math.min(timeoutMs, this.maxBusyWaitMs);
     const deadline = Date.now() + waitCapMs;
 
     while (true) {
@@ -2327,7 +2531,23 @@ export class AcpAdapter implements UpstreamAdapter {
         } catch (err) {
           const status = err instanceof AcpError ? err.status : 500;
           const retryAfterMs = err instanceof AcpError ? err.retryAfterMs : undefined;
+          const scope = err instanceof AcpError ? err.scope : "process";
+          const isMultiModelCommand = Boolean(
+            providerConfig.acpCommand && providerConfig.acpProfiles.length === 0,
+          );
           const message = err instanceof Error ? err.message : String(err);
+
+          if (isMultiModelCommand && scope === "session") {
+            throw new UpstreamError({
+              status,
+              retryable: isRetryableStatus(status),
+              provider: providerName,
+              model,
+              message: `[${st.profile}] (${status}) ${message}`,
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+            });
+          }
+
           this.markProfileFailure(st, status, message, retryAfterMs);
           lastStatus = status;
           lastMessage = message;
@@ -2344,6 +2564,7 @@ export class AcpAdapter implements UpstreamAdapter {
                 attemptErrors.length > 1
                   ? `All ACP profiles failed for "${providerName}": ${attemptErrors.join(" | ")}`
                   : attemptErrors[0],
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
             });
           }
         } finally {
@@ -2546,14 +2767,20 @@ export class AcpAdapter implements UpstreamAdapter {
         } catch (err) {
           const status = err instanceof AcpError ? err.status : 500;
           const retryAfterMs = err instanceof AcpError ? err.retryAfterMs : undefined;
+          const scope = err instanceof AcpError ? err.scope : "process";
+          const isMultiModelCommand = Boolean(
+            providerConfig.acpCommand && providerConfig.acpProfiles.length === 0,
+          );
           const message = err instanceof Error ? err.message : String(err);
           attemptErrors.push(`[${st.profile}] (${status}) ${message}`);
-          this.markProfileFailure(st, status, message, retryAfterMs);
+          if (!(isMultiModelCommand && scope === "session")) {
+            this.markProfileFailure(st, status, message, retryAfterMs);
+          }
 
           const canFailover =
             !emittedAnyChunk &&
             (isRetryableStatus(status) || status === 401 || status === 403);
-          if (!canFailover) {
+          if (!canFailover || (isMultiModelCommand && scope === "session")) {
             push({ type: "error", message });
             return;
           }

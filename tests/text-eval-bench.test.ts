@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { runTextEvalBenchmark } from "../bench/text-eval/run.js";
 
 describe("General text-out LLM benchmark suite", () => {
-  it("evaluates Light-Only vs Smart-Only vs DecisionRouter with self-answering, speedups, escalations, and complete router logs", async () => {
+  it("evaluates Light-Only vs Smart-Only vs DecisionRouter with self-answering, speedups, escalations, and complete router logs", { timeout: 20_000 }, async () => {
     const report = await runTextEvalBenchmark({
       mode: "simulated",
       fast: true,

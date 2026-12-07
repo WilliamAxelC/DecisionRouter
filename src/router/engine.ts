@@ -920,16 +920,23 @@ export class DecisionEngine {
         const msg = err instanceof Error ? err.message : String(err);
         const status = err instanceof UpstreamError ? err.status : 500;
         const retryable = err instanceof UpstreamError ? err.retryable : true;
+        const retryAfterMs =
+          err instanceof UpstreamError ? err.retryAfterMs : undefined;
         attemptErrors.push(`${candidate.provider}/${candidate.model}: ${msg}`);
-        this.breaker.recordFailure(candidate.provider, candidate.model, msg);
+        this.breaker.recordFailure(
+          candidate.provider,
+          candidate.model,
+          msg,
+          Date.now(),
+          { isRateLimit: status === 429, retryAfterMs },
+        );
 
-        if (
-          providerCfg.type === "acp" &&
-          (status === 401 ||
-            status === 403 ||
-            status === 503 ||
-            /All ACP profiles/i.test(msg))
-        ) {
+        const isAcpPoolExhaustion =
+          (providerCfg.acpProfiles.length > 0 && !providerCfg.acpCommand) ||
+          /All ACP profiles|Failed to spawn ACP|ACP process exited|ACP initialize timed out/i.test(
+            msg,
+          );
+        if (providerCfg.type === "acp" && isAcpPoolExhaustion) {
           failedAcpProviders.add(candidate.provider);
         }
 

@@ -283,6 +283,7 @@ export interface DiagnosticBundle {
   calibration: CalibrationRecord[];
   status?: {
     geminiQuota?: unknown[];
+    classifierLastError?: { message: string; timestampMs: number } | null;
     circuitBreakers?: unknown[];
     calibration?: CalibrationRecord[];
     acpProfiles?: unknown[];
@@ -377,6 +378,16 @@ export function formatDiagnosticMarkdown(bundle: DiagnosticBundle): string {
       );
     }
     md.push("");
+  }
+
+  if (bundle.status?.classifierLastError) {
+    const ce = bundle.status.classifierLastError;
+    md.push(
+      "## Classifier Diagnostics",
+      "",
+      `- **Last Error (${new Date(ce.timestampMs).toISOString()}):** ${ce.message}`,
+      "",
+    );
   }
 
   if (bundle.status?.circuitBreakers && bundle.status.circuitBreakers.length > 0) {

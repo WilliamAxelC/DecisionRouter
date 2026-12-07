@@ -11,7 +11,12 @@ import type {
 import {
   isRetryableStatus,
   joinUrl,
+  mergeHeadersCaseInsensitive,
+  parseJsonUpstreamResponse,
+  parseRetryAfterMs,
+  setHeaderCaseInsensitive,
   UpstreamError,
+  waitForProviderRpmSlot,
   type UpstreamAdapter,
   type UpstreamResult,
 } from "./base.js";
@@ -419,8 +424,24 @@ export class GeminiAdapter implements UpstreamAdapter {
     const endpoint = req.stream
       ? `/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
       : `/models/${encodeURIComponent(model)}:generateContent`;
-    const url = joinUrl(providerConfig.baseUrl, endpoint);
+    const url = joinUrl(
+      providerConfig.baseUrl,
+      endpoint,
+      providerConfig.queryParams,
+    );
     const body = toGeminiRequestBody(req);
+
+    const effectiveRpm =
+      providerConfig.rateLimitPerMin ??
+      providerConfig.rpm ??
+      providerConfig.models[model]?.rpm;
+    const headerName = (providerConfig.authHeader ?? "x-goog-api-key").trim();
+    const authPrefix =
+      providerConfig.authPrefix !== undefined
+        ? providerConfig.authPrefix
+        : headerName.toLowerCase() === "authorization"
+          ? "Bearer "
+          : "";
 
     const keys = getProviderApiKeys(providerConfig);
     const keySlots = keys.length > 0 ? keys : [""];
@@ -465,12 +486,20 @@ export class GeminiAdapter implements UpstreamAdapter {
       const apiKey = keySlots[keyIdx];
       pool.cursor = (keyIdx + 1) % keySlots.length;
 
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-        ...providerConfig.headers,
-      };
+      if (effectiveRpm) {
+        await waitForProviderRpmSlot(
+          providerName,
+          effectiveRpm,
+          Math.max(0, Math.min(providerConfig.timeoutMs, 15_000)),
+        );
+      }
+
+      const headers = mergeHeadersCaseInsensitive(
+        { "content-type": "application/json" },
+        providerConfig.headers,
+      );
       if (apiKey) {
-        headers["x-goog-api-key"] = apiKey;
+        setHeaderCaseInsensitive(headers, headerName, `${authPrefix}${apiKey}`);
       }
 
       let res: Response;
@@ -514,12 +543,12 @@ export class GeminiAdapter implements UpstreamAdapter {
         }
 
         if (res.status === 429) {
+          const parsedRetryMs = parseRetryAfterMs(
+            res.headers.get("retry-after"),
+            errText,
+          );
           if (keySlots.length > 1) {
-            const retryHdr = res.headers.get("retry-after");
-            const coolMs =
-              retryHdr !== null && Number.isFinite(Number(retryHdr))
-                ? Math.max(0, Number(retryHdr) * 1000)
-                : 60_000;
+            const coolMs = parsedRetryMs ?? 60_000;
             if (coolMs > 0) {
               pool.cooldownUntilByKeyModel.set(`${keyIdx}:${model}`, Date.now() + coolMs);
             }
@@ -530,6 +559,7 @@ export class GeminiAdapter implements UpstreamAdapter {
             provider: providerName,
             model,
             message: `${providerName} (${model}) returned HTTP 429: ${errText.slice(0, 300)}`,
+            ...(parsedRetryMs !== undefined ? { retryAfterMs: parsedRetryMs } : {}),
           });
           continue;
         }
@@ -566,7 +596,12 @@ export class GeminiAdapter implements UpstreamAdapter {
         };
       }
 
-      const json = (await res.json()) as Record<string, unknown>;
+      const json = await parseJsonUpstreamResponse(res, {
+        provider: providerName,
+        model,
+        url,
+        expectKeys: ["candidates"],
+      });
       return {
         kind: "response",
         response: fromGeminiResponse(json, model),
