@@ -146,6 +146,7 @@ export const MANAGED_ENV_KEYS: Array<{
   { key: "XAI_API_KEY", label: "xAI (Grok) API Key", provider: "xai" },
   { key: "MISTRAL_API_KEY", label: "Mistral AI API Key", provider: "mistral" },
   { key: "AZURE_OPENAI_API_KEY", label: "Azure OpenAI API Key", provider: "azure" },
+  { key: "HUAWEI_ASCEND_API_KEY", label: "Huawei Ascend API (models.ascend.huawei.com)", provider: "huawei-ascend" },
   { key: "ROUTER_AUTH_TOKEN", label: "Optional Proxy Bearer Auth Token" },
 ];
 
@@ -2507,7 +2508,7 @@ export async function runControlCenterTui(opts?: {
             key: "id",
             label: "Agent ID",
             value: src?.id ?? "",
-            placeholder: "e.g. qwenpaw, claude-code, my-agent",
+            placeholder: "e.g. noc-cowork, gdeclaw, csio-codev, claude-code",
           },
           {
             key: "command",
@@ -2801,7 +2802,7 @@ export async function runControlCenterTui(opts?: {
       title: existingId
         ? `Edit Custom Provider: ${existingId}`
         : "Add Custom API / Local Provider",
-      subtitle: "OpenAI-compat, Anthropic-compat, or Gemini-compat endpoint",
+      subtitle: "OpenAI/Anthropic/Gemini endpoint (need an API? models.ascend.huawei.com)",
       fields: [
         {
           key: "id",
@@ -2907,7 +2908,7 @@ export async function runControlCenterTui(opts?: {
         kind: "form",
         id: "wizard-api-form",
         title: "Add Custom API / Local Provider",
-        subtitle: "OpenAI-compat, Anthropic-compat, or Gemini-compat endpoint",
+        subtitle: "OpenAI/Anthropic/Gemini endpoint (need an API? models.ascend.huawei.com)",
         fields: [
           {
             key: "id",
@@ -5171,17 +5172,20 @@ export async function runControlCenterTui(opts?: {
                 const isQwenPaw =
                   /qwenpaw|copaw/i.test(res.agentInfo?.name ?? "") ||
                   /qwenpaw|copaw/i.test(agent.command) ||
+                  agent.id === "noc-cowork" ||
+                  agent.id === "gdeclaw" ||
+                  agent.id === "csio-codev" ||
                   agent.id === "qwenpaw";
                 const agentTag = res.agentInfo?.name
                   ? `${res.agentInfo.name}${res.agentInfo.version ? ` ${res.agentInfo.version}` : ""}`
                   : agent.id;
                 agent.probeNote = isQwenPaw
-                  ? `Connected (${agentTag}, ${res.latencyMs}ms): 0 models — set agent active_model or --runtime-provider openai-env`
+                  ? `Connected (${agentTag}): 0 models — set active_model, --runtime-provider openai-env, or models.ascend.huawei.com`
                   : `Handshake OK (${agentTag}, ${res.latencyMs}ms); agent returned 0 models`;
                 setToast(
                   "info",
                   isQwenPaw
-                    ? `${agent.id}: ACP handshake OK (0 models; set active_model or --runtime-provider openai-env)`
+                    ? `${agent.id}: ACP OK (0 models; set active_model / models.ascend.huawei.com)`
                     : `${agent.id}: connected (keeping configured model list)`,
                 );
               } else {

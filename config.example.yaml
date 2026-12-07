@@ -214,20 +214,36 @@ providers:
   # # complex: acp/gemini-4-hydrogen (thinkingLevel: LOW)
   # # frontier: acp/gemini-4-neon (thinkingLevel: HIGH)
 
-  # Example QwenPaw / CoPaw ACP target:
+  # Example QwenPaw / CoPaw-based Huawei ACP targets (NOC Cowork / GDEClaw / CSIO CoDev Studio):
   # DecisionRouter automatically prepends Scripts + parent install dir to PATH and sets PYTHONNOUSERSITE=1.
-  # qwenpaw:
+  # noc-cowork:
   #   type: "acp"
-  #   acpCommand: "qwenpaw"
+  #   acpCommand: "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe"
   #   acpArgs: ["acp", "--agent", "default"]
   #   acpEnv:
-  #     QWENPAW_WORKING_DIR: "${USERPROFILE}/.qwenpaw"
-  #     QWENPAW_SECRET_DIR: "${USERPROFILE}/.qwenpaw.secret"
+  #     QWENPAW_WORKING_DIR: "${USERPROFILE}/.noccowork"
+  #     QWENPAW_SECRET_DIR: "${USERPROFILE}/.noccowork.secret"
   #   acpThinkingSuffix: false
   #   timeoutMs: 300000
   #   models:
   #     default:
   #       contextWindow: 128000
+  #       supportsTools: true
+
+  # Huawei Ascend Model Studio API (Need an API? Create keys and browse models at https://models.ascend.huawei.com):
+  # huawei-ascend:
+  #   type: "openai"
+  #   baseUrl: "https://models.ascend.huawei.com/v1"
+  #   apiKey: "${HUAWEI_ASCEND_API_KEY:-}"
+  #   models:
+  #     DeepSeek-R1:
+  #       contextWindow: 131072
+  #       supportsTools: true
+  #     DeepSeek-V3:
+  #       contextWindow: 131072
+  #       supportsTools: true
+  #     Qwen3-32B:
+  #       contextWindow: 131072
   #       supportsTools: true
 
   # Example custom OpenAI-compatible gateway (Azure / vLLM / LiteLLM with authHeader & queryParams):

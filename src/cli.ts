@@ -459,7 +459,7 @@ async function main() {
 
     const targets: ProbeTarget[] = [];
     const presetIds = new Set(EXTRA_ACP_AGENT_PRESETS.map((p) => p.id));
-    const qwenPawFamily = new Set(["qwenpaw"]);
+    const qwenPawFamily = new Set(["noc-cowork", "gdeclaw", "csio-codev", "qwenpaw"]);
 
     const makeArgsAndEnv = (baseArgs: string[], baseEnv: Record<string, string>) => {
       const args = flags.args

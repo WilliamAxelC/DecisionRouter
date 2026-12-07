@@ -3,6 +3,8 @@
 A local-first, cross-protocol LLM model router HTTP proxy (`OpenAI` + `Anthropic` endpoints) that routes every LLM step using Google AI Studio's free Gemini tier, prompt-cache stickiness, automatic error escalation, and pre-stream circuit-breaker failover.
 
 > **Technical Whitepaper:** Read [WHITEPAPER.md](WHITEPAPER.md) for architecture details, `AutoCalibrator` threshold math, and full 84-task + 80-task live benchmarks.
+>
+> **Huawei Edition (`huawei` branch):** Includes built-in ACP discovery & launcher presets for **NOC Cowork**, **GDEClaw**, and **CSIO CoDev Studio** plus preconfigured **Huawei Ascend API** (`huawei-ascend` at [`https://models.ascend.huawei.com`](https://models.ascend.huawei.com) via `HUAWEI_ASCEND_API_KEY`). If you need an API key/endpoint for routing or an agent, get one at **[models.ascend.huawei.com](https://models.ascend.huawei.com)**.
 
 ## Features
 
@@ -31,7 +33,7 @@ Requires **Node.js 22+** (built-in `node:sqlite` — zero native C++ build tools
    ```
    On first run (when `config.yaml` doesn't exist yet), or via `pnpm setup`, the Control Center opens the **5-step Setup Wizard**:
    1. **Choose Model Sources** — **Hybrid (ACP + API)**, **ACP Agents Only (Any ACP CLI)**, **API Keys / Local Servers Only**, or **Express Quick-Fill**
-   2. **ACP Agents & API/Local Providers** — enable/add any ACP agent (`agy`, `@zed-industries/claude-agent-acp`, `codex-acp`, `opencode`, `gemini --experimental-acp`, `goose`, `qwenpaw`/`copaw`, plus **Kimi**, **Kiro**, **Auggie**, **Cline**, or custom `command + args + acpEnv`), edit per-agent env (`[v]`), add/edit custom APIs with custom `authHeader`/`authPrefix`/`queryParams`/`headers` (`[a]`/`[h]`), and run fast `Esc`-cancellable model probing (`[p]`)
+   2. **ACP Agents & API/Local Providers** — enable/add any ACP agent (`agy`, `@zed-industries/claude-agent-acp`, `codex-acp`, `opencode`, `gemini --experimental-acp`, `goose`, `qwenpaw`/`copaw` including Windows installs like **NOC Cowork**, **GDEClaw**, **CSIO CoDev Studio**, plus **Kimi**, **Kiro**, **Auggie**, **Cline**, or custom `command + args + acpEnv`), edit per-agent env (`[v]`), select **Huawei Ascend API (`models.ascend.huawei.com`)** or add custom APIs with `authHeader`/`authPrefix`/`queryParams`/`headers` (`[a]`/`[h]`), and run fast `Esc`-cancellable model probing (`[p]`)
    3. **3 Tiers & Specialist** — assign your own Tier 1/2/3 models (+ optional Coding Specialist, thinking level, fallbacks, and Layout A/B mapping)
    4. **Decision Classifier** — choose **Gemini Decisions API**, **Gemini Flash Lite**, **OpenAI-Compat / Local** (Ollama, LM Studio, vLLM, OpenRouter, DeepSeek, Groq), **Anthropic Haiku**, or **Heuristic-Only (`<1ms`, zero keys)**
    5. **Review & Apply** — dry-run route tester (`t`), server host/port/auth (`h`), preflight `.env` key check, and **Save & Start** / **Calibrate**
@@ -128,8 +130,8 @@ pnpm logs -- --lines 50 --follow
 pnpm setup
 pnpm calibrate
 
-# Probe ACP agent models directly (including QwenPaw / CoPaw, Kimi, Kiro, Auggie, Cline)
-pnpm cli probe-acp qwenpaw
+# Probe ACP agent models directly (including Windows NOC Cowork / GDEClaw / CSIO CoDev Studio)
+pnpm cli probe-acp noc-cowork
 pnpm cli probe-acp --all --json
 
 # Preview routing decision without sending an upstream LLM call

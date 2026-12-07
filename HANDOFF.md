@@ -3,7 +3,7 @@
 ## Last updated
 - Date: 2026-12-07
 - Agent/model: Antigravity
-- Branch @ commit: `main` (TUI/Web/CLI debug & report exporting with secret redaction, non-blocking calibration/benchmark suite, custom APIs, and client model hints)
+- Branch @ commit: `huawei` (Huawei ACP presets: NOC Cowork, GDEClaw, CSIO CoDev Studio + Huawei Ascend API `models.ascend.huawei.com`, plus TUI/Web/CLI debug & report exporting, non-blocking calibration/benchmark suite, custom APIs, and client model hints)
 
 ## Current state
 - **Report & Diagnostic Exporting (`src/utils/report-export.ts`, `src/tui/app.ts`, `src/server.ts`, `src/dashboard/ui.ts`, `src/cli.ts`)**:
@@ -15,6 +15,7 @@
   - Built-in 32-task stratified Benchmark Suite supports `fast` (8 tasks), `balanced` (16 tasks), and `complete` (32 tasks) presets across `router-only`, `ab-compare`, and `routing-only` modes with configurable profile, classifier toggle, concurrency, and `data/benchmarks/` JSON/Markdown artifact saving (`[b]` in TUI Dashboard or `decision-router benchmark` / `pnpm benchmark`).
 - **5-Step Interactive Setup Wizard & Custom API Options (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/config/editor.ts`, `src/tui/setup.ts`)**:
   - First run or `pnpm setup` opens the standalone 5-step wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`); `pnpm ui` / `decision-router` opens the full 6-tab Control Center (`Dashboard`, `Setup`, `Settings`, `Models`, `Keys`, `Logs`).
+  - `PROVIDER_CATALOG` (`src/tui/setup.ts`) and `MANAGED_ENV_KEYS` (`src/tui/app.ts`) include `huawei-ascend` (`https://models.ascend.huawei.com/v1`, `HUAWEI_ASCEND_API_KEY`), and Setup/API forms point users to `https://models.ascend.huawei.com` if they need an API.
   - Explicit `[+]` Add Custom actions exist at top of Step 2a ACP, Step 2b APIs, `[4] Models -> Providers`, `[5] Keys`, and `[a]` on `[1] Dashboard`.
   - `[4] Models -> Providers` supports `[h]` `authHeader`/`authPrefix`/`queryParams`/`headers` editing (`upsertProviderAuthHeadersRaw`, preserved on `upsertCustomProviderRaw` edits) and `Esc`-cancellable `[p]` `/models` live probing.
   - `[3] Settings -> Classifier Mode` supports `custom-api` (`openai`/`anthropic`/`gemini` custom base URL, model ID, optional `.env` key) and accurately displays `custom-api (<provider>: <model>)` instead of mislabeling keyless/custom classifiers.
@@ -44,11 +45,11 @@
 - Benchmark suite: `pnpm benchmark -- --preset fast --mode router-only` (or `--preset complete --mode ab-compare`, `--mode routing-only`)
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
 - Export debug bundle: `pnpm cli export` (or `--format json|md|csv --out path`)
-- Standalone ACP model probe: `decision-router probe-acp qwenpaw` (or `kimi`, `kiro-cli`, `--all`, `--runtime-provider openai-env`, `--json`)
+- Standalone ACP model probe: `decision-router probe-acp noc-cowork` (or `gdeclaw`, `csio-codev`, `qwenpaw`, `--all`, `--runtime-provider openai-env`, `--json`)
 - Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `15/15` files / `79/79` tests passing)
 
 ## Gotchas
-- Windows `Scripts\qwenpaw.exe` / `Scripts\copaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` and requires `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
+- Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` `Scripts\qwenpaw.exe` (and `Scripts\copaw.exe`) pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` and requires per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` + `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
 - Cold-headless QwenPaw `default` agents without configured `providers`/`active_model` return `0` `available_models` (and `qwenpaw 2.2.1rc0+htrunk14` `--runtime-provider openai-env` may still need verification against the target Windows build if not surfaced in `session/new`).
 - Do NOT mix `PATH` and `Path` keys in Windows `spawn` `env` objects; `mergeAcpEnv` consolidates into one case-preserving key.
 - `resolveAcpBinary` isolates temp `binDir` test runs (`hasExplicitBinDir`) while discovering `PATH` binaries normally at runtime.

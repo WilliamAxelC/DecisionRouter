@@ -198,6 +198,48 @@ export interface ExtraAcpAgentPreset {
 
 export const EXTRA_ACP_AGENT_PRESETS: ExtraAcpAgentPreset[] = [
   {
+    id: "noc-cowork",
+    label: "NOC Cowork (qwenpaw acp)",
+    defaultCommand: "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+    defaultArgs: ["acp", "--agent", "default"],
+    directCommands: ["noc-cowork"],
+    installDirNames: ["NOC Cowork"],
+    relativeExe: "Scripts\\qwenpaw.exe",
+    workingSubdir: ".noccowork",
+    secretSubdir: ".noccowork.secret",
+    pythonNoUserSite: true,
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "gdeclaw",
+    label: "GDEClaw (qwenpaw acp)",
+    defaultCommand: "D:\\Program Files\\GDEClaw\\Scripts\\qwenpaw.exe",
+    defaultArgs: ["acp", "--agent", "default"],
+    directCommands: ["gdeclaw"],
+    installDirNames: ["GDEClaw"],
+    relativeExe: "Scripts\\qwenpaw.exe",
+    workingSubdir: ".gdeclaw",
+    secretSubdir: ".gdeclaw.secret",
+    pythonNoUserSite: true,
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
+    id: "csio-codev",
+    label: "CSIO CoDev Studio (qwenpaw acp)",
+    defaultCommand: "D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\qwenpaw.exe",
+    defaultArgs: ["acp", "--agent", "default"],
+    directCommands: ["csio-codev"],
+    installDirNames: ["CSIO_CoDev_Studio", "CSIO CoDev Studio"],
+    relativeExe: "Scripts\\qwenpaw.exe",
+    workingSubdir: ".saworkbench",
+    secretSubdir: ".saworkbench.secret",
+    pythonNoUserSite: true,
+    thinkingSuffix: false,
+    defaultModels: ["default"],
+  },
+  {
     id: "qwenpaw",
     label: "QwenPaw / CoPaw ACP",
     defaultCommand: "qwenpaw",
@@ -350,7 +392,7 @@ function buildPresetEnv(
 
 /**
  * Instantiates a WizardAcpAgent pre-populated from `EXTRA_ACP_AGENT_PRESETS`
- * (e.g., QwenPaw, Kimi, Kiro, Auggie, Cline).
+ * (e.g., NOC Cowork, GDEClaw, CSIO CoDev Studio, QwenPaw, Kimi, Kiro, Auggie, Cline).
  */
 export function buildAcpAgentFromExtraPreset(
   presetId: string,
@@ -1835,7 +1877,7 @@ export function renderSetupWizardBody(
       },
       {
         label: `API Keys / Local Servers Only${recTag(!anyAcp)}`,
-        desc: "Cloud APIs, Custom OpenAI/Anthropic/Gemini URLs & Ollama",
+        desc: "Huawei Ascend (models.ascend.huawei.com), cloud/custom APIs & Ollama",
       },
       {
         label: "Express Quick-Fill from Detected -> Review",
@@ -1927,7 +1969,7 @@ export function renderSetupWizardBody(
         ? `Cmd: ${focused.command} ${focused.args.join(" ")}${focused.profiles.length > 0 ? ` (prof: ${focused.profiles.join(",")})` : ""}${envCount > 0 ? ` [Env:${envCount}]` : ""}`
         : "";
     const mdlLine = focusedRow?.isAdd
-      ? "Presets: QwenPaw / CoPaw, Kimi, Kiro, Auggie, Cline..."
+      ? "Presets: NOC Cowork, GDEClaw, CSIO CoDev Studio, Kimi, Kiro, Cline..."
       : focused
         ? focused.probeNote
           ? `Probe: ${focused.probeNote}`
@@ -2014,7 +2056,7 @@ export function renderSetupWizardBody(
         ? `URL: ${focused.baseUrl}${focused.envKeyName ? ` | Env: ${focused.envKeyName}` : " (keyless)"}`
         : "";
     const line2 = focusedRow?.isAdd
-      ? "Supports: OpenAI-compat (/v1), Anthropic-compat, Gemini-compat & headers"
+      ? "Need an API? Get keys at https://models.ascend.huawei.com (OpenAI-compat)"
       : focused
         ? `Models: ${focused.models.slice(0, 4).join(", ")}${focused.models.length > 4 ? ` (+${focused.models.length - 4})` : ""}`
         : "";

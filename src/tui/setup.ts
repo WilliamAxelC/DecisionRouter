@@ -109,6 +109,19 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     ],
   },
   {
+    id: "huawei-ascend",
+    label: "Huawei Ascend API (models.ascend.huawei.com)",
+    type: "openai",
+    baseUrl: "https://models.ascend.huawei.com/v1",
+    envKeyName: "HUAWEI_ASCEND_API_KEY",
+    needsApiKey: true,
+    defaultModels: [
+      { id: "DeepSeek-R1", tierHint: "high", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
+      { id: "DeepSeek-V3", tierHint: "medium", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
+      { id: "Qwen3-32B", tierHint: "low", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
+    ],
+  },
+  {
     id: "deepseek",
     label: "DeepSeek API (V4 Flash / Chat / Reasoner)",
     type: "openai",
