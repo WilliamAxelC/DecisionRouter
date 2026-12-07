@@ -479,7 +479,7 @@ function sendWorkerPing(reportData: HardBenchmarkReportData, status: "done" | "b
     detail;
   try {
     execFileSync(
-      "python3",
+      process.platform === "win32" ? "python" : "python3",
       [
         script,
         "--status",

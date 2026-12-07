@@ -8,7 +8,7 @@ import type {
   CanonicalStreamEvent,
 } from "../types/ir.js";
 import {
-  isRetryableStatus,
+  fetchWithProviderKeys,
   joinUrl,
   UpstreamError,
   type UpstreamAdapter,
@@ -31,6 +31,7 @@ function mapStopReasonFromAnthropic(reason: unknown): CanonicalStopReason {
 export function toAnthropicRequestBody(
   req: CanonicalRequest,
   model: string,
+  providerConfig?: ProviderConfig,
 ): Record<string, unknown> {
   const rawMsgs: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = [];
 
@@ -130,6 +131,13 @@ export function toAnthropicRequestBody(
     else if (req.toolChoice.type === "none") body.tool_choice = { type: "none" };
     else if (req.toolChoice.type === "tool") {
       body.tool_choice = { type: "tool", name: req.toolChoice.name };
+    }
+  }
+
+  if (providerConfig?.extraBody) {
+    for (const [k, v] of Object.entries(providerConfig.extraBody)) {
+      if (k === "model" || k === "messages" || k === "stream") continue;
+      body[k] = v;
     }
   }
 
@@ -291,47 +299,25 @@ export class AnthropicAdapter implements UpstreamAdapter {
     providerConfig: ProviderConfig,
     model: string,
   ): Promise<UpstreamResult> {
-    const url = joinUrl(providerConfig.baseUrl, "/messages");
-    const body = toAnthropicRequestBody(req, model);
+    const url = joinUrl(
+      providerConfig.baseUrl,
+      "/messages",
+      providerConfig.queryParams,
+    );
+    const body = toAnthropicRequestBody(req, model, providerConfig);
 
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      "anthropic-version":
-        req.headers["anthropic-version"] ?? "2023-06-01",
-      ...providerConfig.headers,
-    };
-    if (providerConfig.apiKey) {
-      headers["x-api-key"] = providerConfig.apiKey;
-    }
-
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(providerConfig.timeoutMs),
-      });
-    } catch (err) {
-      throw new UpstreamError({
-        status: 504,
-        retryable: true,
-        provider: providerName,
-        model,
-        message: `Network/timeout error calling ${providerName}: ${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new UpstreamError({
-        status: res.status,
-        retryable: isRetryableStatus(res.status),
-        provider: providerName,
-        model,
-        message: `${providerName} (${model}) returned HTTP ${res.status}: ${errText.slice(0, 300)}`,
-      });
-    }
+    const res = await fetchWithProviderKeys({
+      url,
+      body,
+      providerName,
+      providerConfig,
+      model,
+      defaultAuthHeader: "x-api-key",
+      extraHeaders: {
+        "anthropic-version":
+          req.headers["anthropic-version"] ?? "2023-06-01",
+      },
+    });
 
     if (req.stream) {
       if (!res.body) {

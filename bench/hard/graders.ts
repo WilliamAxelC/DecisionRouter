@@ -14,9 +14,59 @@ export type DecisionNoulJudgeFn = (
   instruction: string,
 ) => Promise<number | null>;
 
-function resolveBenchPython(): string {
-  const venvPy = path.resolve(".venv-bench/bin/python");
+export function resolveBenchPython(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    const venvPy = path.resolve(".venv-bench", "Scripts", "python.exe");
+    return fs.existsSync(venvPy) ? venvPy : "python";
+  }
+  const venvPy = path.resolve(".venv-bench", "bin", "python");
   return fs.existsSync(venvPy) ? venvPy : "python3";
+}
+
+/**
+ * Builds an isolated allowlisted environment for sandboxed Python execution across
+ * POSIX and Windows without leaking host secrets, tokens, or user profiles.
+ */
+export function buildPythonSandboxEnv(
+  tmpDir: string,
+  hostEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const isWin = platform === "win32";
+  const env: NodeJS.ProcessEnv = {
+    PATH: hostEnv.PATH ?? hostEnv.Path ?? (isWin ? "" : "/usr/bin:/bin"),
+    HOME: tmpDir,
+    USERPROFILE: tmpDir,
+    TMPDIR: tmpDir,
+    TEMP: tmpDir,
+    TMP: tmpDir,
+    MPLBACKEND: "Agg",
+    PYTHONDONTWRITEBYTECODE: "1",
+    PYTHONIOENCODING: "utf-8",
+    LANG: "C.UTF-8",
+  };
+  if (isWin) {
+    for (const key of [
+      "SystemRoot",
+      "SYSTEMROOT",
+      "windir",
+      "WINDIR",
+      "COMSPEC",
+      "ComSpec",
+      "PATHEXT",
+      "OS",
+      "NUMBER_OF_PROCESSORS",
+      "PROCESSOR_ARCHITECTURE",
+    ]) {
+      const val = hostEnv[key];
+      if (val !== undefined) {
+        env[key] = val;
+      }
+    }
+  }
+  return env;
 }
 
 export function extractPythonCode(raw: string): string {
@@ -62,31 +112,35 @@ export function gradeBigCodeBenchHard(
       encoding: "utf8",
       timeout: 15_000,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
-        HOME: tmpDir,
-        TMPDIR: tmpDir,
-        MPLBACKEND: "Agg",
-        PYTHONDONTWRITEBYTECODE: "1",
-        PYTHONIOENCODING: "utf-8",
-        LANG: "C.UTF-8",
-      },
+      env: buildPythonSandboxEnv(tmpDir),
     });
     return { passed: true, detail: `pytest/unittest passed (${grader.entryPoint})` };
   } catch (err) {
-    const e = err as { status?: number; killed?: boolean; signal?: string; stderr?: string; stdout?: string };
-    if (e.killed || e.signal === "SIGTERM") {
+    const e = err as {
+      status?: number;
+      code?: string;
+      killed?: boolean;
+      signal?: string;
+      stderr?: string;
+      stdout?: string;
+    };
+    if (e.killed || e.signal === "SIGTERM" || e.code === "ETIMEDOUT") {
       return { passed: false, detail: "execution timed out (>15s)" };
     }
     const msg = String(e.stderr || e.stdout || "unittest failed")
-      .split("\n")
+      .split(/\r?\n/)
       .filter((l) => l.trim().length > 0)
       .slice(-3)
       .join(" | ")
       .slice(0, 180);
     return { passed: false, detail: `python test failed: ${msg}` };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 50,
+    });
   }
 }
 

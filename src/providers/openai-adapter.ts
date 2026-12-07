@@ -8,7 +8,7 @@ import type {
   CanonicalStreamEvent,
 } from "../types/ir.js";
 import {
-  isRetryableStatus,
+  fetchWithProviderKeys,
   joinUrl,
   UpstreamError,
   type UpstreamAdapter,
@@ -27,9 +27,22 @@ function mapStopReasonFromOpenAI(reason: unknown): CanonicalStopReason {
   }
 }
 
+function isOpenAIReasoningModel(model: string): boolean {
+  return /^(?:openai\/)?(?:o[134](?:-|$)|gpt-5)/i.test(model);
+}
+
+function mapReasoningEffort(
+  level: NonNullable<CanonicalRequest["thinkingLevel"]>,
+): "low" | "medium" | "high" {
+  if (level === "MINIMAL" || level === "LOW") return "low";
+  if (level === "MEDIUM") return "medium";
+  return "high";
+}
+
 export function toOpenAIRequestBody(
   req: CanonicalRequest,
   model: string,
+  providerConfig?: ProviderConfig,
 ): Record<string, unknown> {
   const messages: Array<Record<string, unknown>> = [];
 
@@ -121,10 +134,24 @@ export function toOpenAIRequestBody(
     stream: req.stream,
   };
 
-  if (req.stream) {
+  if (req.stream && providerConfig?.includeStreamUsage !== false) {
     body.stream_options = { include_usage: true };
   }
-  if (req.maxTokens !== undefined) body.max_tokens = req.maxTokens;
+  const reasoningModel = isOpenAIReasoningModel(model);
+  if (req.maxTokens !== undefined) {
+    if (reasoningModel) {
+      body.max_completion_tokens = req.maxTokens;
+    } else {
+      body.max_tokens = req.maxTokens;
+    }
+  }
+  if (
+    req.thinkingLevel &&
+    (providerConfig?.supportsReasoningEffort === true ||
+      (providerConfig?.supportsReasoningEffort !== false && reasoningModel))
+  ) {
+    body.reasoning_effort = mapReasoningEffort(req.thinkingLevel);
+  }
   if (req.temperature !== undefined) body.temperature = req.temperature;
   if (req.topP !== undefined) body.top_p = req.topP;
   if (req.stopSequences && req.stopSequences.length > 0) {
@@ -168,6 +195,13 @@ export function toOpenAIRequestBody(
     }
   }
 
+  if (providerConfig?.extraBody) {
+    for (const [k, v] of Object.entries(providerConfig.extraBody)) {
+      if (k === "model" || k === "messages" || k === "stream") continue;
+      body[k] = v;
+    }
+  }
+
   return body;
 }
 
@@ -179,6 +213,21 @@ export function fromOpenAIResponse(
   const first = (choices[0] ?? {}) as Record<string, unknown>;
   const message = (first.message ?? {}) as Record<string, unknown>;
   const content: CanonicalContentBlock[] = [];
+
+  const reasoningText =
+    typeof message.reasoning_content === "string" &&
+    message.reasoning_content.length > 0
+      ? message.reasoning_content
+      : typeof message.reasoning === "string" && message.reasoning.length > 0
+        ? message.reasoning
+        : undefined;
+  if (reasoningText) {
+    content.push({
+      type: "thinking",
+      thinking: reasoningText,
+      provider: "openai",
+    });
+  }
 
   if (typeof message.content === "string" && message.content.length > 0) {
     content.push({ type: "text", text: message.content });
@@ -258,6 +307,20 @@ async function* parseOpenAISse(
     if (!choice) continue;
 
     const delta = (choice.delta ?? {}) as Record<string, unknown>;
+    const deltaReasoning =
+      typeof delta.reasoning_content === "string" &&
+      delta.reasoning_content.length > 0
+        ? delta.reasoning_content
+        : typeof delta.reasoning === "string" && delta.reasoning.length > 0
+          ? delta.reasoning
+          : undefined;
+    if (deltaReasoning) {
+      yield {
+        type: "thinking_delta",
+        thinking: deltaReasoning,
+        provider: "openai",
+      };
+    }
     if (typeof delta.content === "string" && delta.content.length > 0) {
       yield { type: "text_delta", text: delta.content };
     }
@@ -312,45 +375,21 @@ export class OpenAIAdapter implements UpstreamAdapter {
     providerConfig: ProviderConfig,
     model: string,
   ): Promise<UpstreamResult> {
-    const url = joinUrl(providerConfig.baseUrl, "/chat/completions");
-    const body = toOpenAIRequestBody(req, model);
+    const url = joinUrl(
+      providerConfig.baseUrl,
+      "/chat/completions",
+      providerConfig.queryParams,
+    );
+    const body = toOpenAIRequestBody(req, model, providerConfig);
 
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      ...providerConfig.headers,
-    };
-    if (providerConfig.apiKey) {
-      headers.authorization = `Bearer ${providerConfig.apiKey}`;
-    }
-
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(providerConfig.timeoutMs),
-      });
-    } catch (err) {
-      throw new UpstreamError({
-        status: 504,
-        retryable: true,
-        provider: providerName,
-        model,
-        message: `Network/timeout error calling ${providerName}: ${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new UpstreamError({
-        status: res.status,
-        retryable: isRetryableStatus(res.status),
-        provider: providerName,
-        model,
-        message: `${providerName} (${model}) returned HTTP ${res.status}: ${errText.slice(0, 300)}`,
-      });
-    }
+    const res = await fetchWithProviderKeys({
+      url,
+      body,
+      providerName,
+      providerConfig,
+      model,
+      defaultAuthHeader: "authorization",
+    });
 
     if (req.stream) {
       if (!res.body) {

@@ -12,48 +12,86 @@ A local-first, cross-protocol LLM model router HTTP proxy (`OpenAI` + `Anthropic
 - **Ordered Fallbacks + Circuit Breaker**: Pre-stream failover across multiple providers per tier (Anthropic, OpenAI, Gemini, Ollama/vLLM/LM Studio, or custom compatible APIs).
 - **Observability**: `X-Router-*` headers on every response, SQLite decision/savings log (`node:sqlite`), CLI `stats` & `test-route`, and a built-in web dashboard at `/_router`.
 
-## Quick Start
+## Quick Start (Windows, macOS & Linux)
 
-1. **Install & build** (requires Node 22+):
+Requires **Node.js 22+** (built-in `node:sqlite` — zero native C++ build tools needed on Windows).
+
+1. **Install dependencies:**
    ```bash
    pnpm install
-   pnpm build
+   # or with npm:
+   npm install
    ```
 
-2. **Configure secrets and routing** (interactive TUI or manual copy):
+2. **Open the Terminal UI Control Center:**
    ```bash
-   cp .env.example .env
-   pnpm setup
+   pnpm ui
+   # or after build / global link:
+   decision-router
    ```
-   Or copy `config.example.yaml` to `config.yaml` and set `GEMINI_API_KEY` (for the free decision model) plus keys/ACP profiles for whichever upstream providers you want to route to (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, local Antigravity ACP, or local Ollama).
+   On first run (when `config.yaml` doesn't exist yet), the Control Center opens directly on **`[2] Setup`** where you can pick **Express Auto-Setup**, paste your API key(s) into `.env` (masked input), preview your tier ladder, and **Save & Start** the background router in seconds.
 
-3. **Start the proxy**:
+3. **Or manage everything directly from CLI:**
    ```bash
-   pnpm dev
-   # or after build:
-   pnpm start
+   # One-command non-interactive setup
+   pnpm setup -- --non-interactive --preset gemini-free
+
+   # Start / stop / restart / inspect background daemon (Windows & POSIX)
+   pnpm cli start --daemon
+   pnpm status
+   pnpm logs -- --lines 50 --follow
+   pnpm restart
+   pnpm stop
    ```
-   Endpoints:
+
+   Endpoints once running:
    - OpenAI: `http://127.0.0.1:4000/v1/chat/completions`
    - Anthropic: `http://127.0.0.1:4000/v1/messages`
-   - Dashboard: `http://127.0.0.1:4000/_router`
+   - Web Dashboard: `http://127.0.0.1:4000/_router`
+
+## Terminal UI Control Center (`pnpm ui`)
+
+Launch with `pnpm ui` (or `decision-router` on any interactive terminal — Windows Terminal, PowerShell, CMD, macOS Terminal, Linux):
+- **`[1] Dashboard`** — live running/stopped status, PID, uptime, start/stop/restart actions, inline route tester (`t`), active calibration (`c`), client setup snippets (`p`), 24h cost savings, and `AutoCalibrator` thresholds.
+- **`[2] Setup`** — 3-step Express Setup with automatic API key / Ollama / LM Studio / ACP discovery, preset selector, one-key `GEMINI_API_KEY` entry, and **Save & Start**.
+- **`[3] Settings`** — interactive editor for server host/port/auth/dashboard, decision classifier mode, per-profile risk thresholds & toggles, circuit breaker, and model intercepts (saves safely to `config.yaml` with `.bak` backup without ever expanding `${ENV_VAR}` secrets).
+- **`[4] Models`** — switch between **Tier Ladder** (set primary/fallback models and `thinkingLevel` per tier/specialist) and **Providers** (toggle any of the 14 built-in providers or add custom OpenAI/Anthropic/Gemini-compatible endpoints).
+- **`[5] Keys`** — manage `.env` API keys & `ROUTER_AUTH_TOKEN` with masked display (`AIza...4k9d`) and live connectivity probes (`p`).
+- **`[6] Logs`** — live tail of daemon logs (`data/runtime/router.log`) and recent SQLite routing decisions.
 
 ## Client Integration
 
 ### OpenAI SDK / Cursor / Generic Clients
 Point base URL to `http://127.0.0.1:4000/v1` and set `model` to a routing profile:
 - `auto` — balanced cost/quality routing (`trivial` → `frontier`)
+- `auto:quality` — high retention (`~97%+` quality)
+- `auto:balanced` — balanced latency/cost/accuracy
 - `auto:eco` — cost-minimizing (`trivial` → `complex`)
 - `auto:coding` — coding-focused defaults
 - `auto:max` — high-capability (`complex` → `frontier`)
 - `direct/<provider>/<model>` — explicit passthrough (e.g. `direct/anthropic/claude-sonnet-4-6`)
 
 ### Claude Code / Anthropic SDK
+
+**macOS / Linux (Bash / Zsh):**
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:4000"
 export ANTHROPIC_AUTH_TOKEN="${ROUTER_AUTH_TOKEN:-local}"
 ```
-Add an `intercepts` rule in `config.yaml` if you want hardcoded `claude-*` model names routed automatically:
+
+**Windows (PowerShell):**
+```powershell
+$env:ANTHROPIC_BASE_URL="http://127.0.0.1:4000"
+$env:ANTHROPIC_AUTH_TOKEN="local"
+```
+
+**Windows (CMD):**
+```cmd
+set ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+set ANTHROPIC_AUTH_TOKEN=local
+```
+
+Add an `intercepts` rule in `config.yaml` (or under `[3] Settings` in the TUI) if you want hardcoded `claude-*` model names routed automatically:
 ```yaml
 intercepts:
   - pattern: "claude-*"
@@ -68,8 +106,22 @@ intercepts:
 ## CLI Commands
 
 ```bash
-# Start proxy server
+# Open interactive Control Center TUI (or `pnpm ui`)
+decision-router
+
+# Start foreground or background daemon
 pnpm cli start --config config.yaml --port 4000
+pnpm cli start --daemon --config config.yaml --port 4000
+
+# Background daemon lifecycle & logs
+pnpm status
+pnpm restart
+pnpm stop
+pnpm logs -- --lines 50 --follow
+
+# Quick setup wizard & active calibration
+pnpm setup
+pnpm calibrate
 
 # Preview routing decision without sending an upstream LLM call
 pnpm cli test-route "Fix the race condition in our distributed lock manager" --profile auto

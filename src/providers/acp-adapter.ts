@@ -20,11 +20,14 @@ import {
   type UpstreamResult,
 } from "./base.js";
 
-const DEFAULT_ACP_SANDBOX_DIR = "/tmp/dr-acp-sandbox";
+export const DEFAULT_ACP_SANDBOX_DIR = path.join(os.tmpdir(), "dr-acp-sandbox");
 const SECRET_ENV_KEY_RE =
-  /^(?:GEMINI_API_KEY(?:_\d+)?|ANTHROPIC_API_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|ROUTER_AUTH_TOKEN|GH_TOKEN|GITHUB_TOKEN)$/i;
+  /(?:_API_KEY(?:_\d+)?$|^ROUTER_AUTH_TOKEN$|^GH_TOKEN$|^GITHUB_TOKEN$)/i;
 
-function sanitizeAcpEnv(homeOverride?: string): NodeJS.ProcessEnv {
+function sanitizeAcpEnv(
+  homeOverride?: string,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined && !SECRET_ENV_KEY_RE.test(k)) {
@@ -33,6 +36,9 @@ function sanitizeAcpEnv(homeOverride?: string): NodeJS.ProcessEnv {
   }
   if (homeOverride) {
     clean.HOME = homeOverride;
+    if (platform === "win32" || "USERPROFILE" in clean) {
+      clean.USERPROFILE = homeOverride;
+    }
   }
   return clean;
 }
@@ -136,6 +142,46 @@ function getDefaultAcpBinDir(): string {
   return path.join(getDefaultBaseHome(), ".local", "bin");
 }
 
+function findExecutableInDir(dir: string, baseNames: string[]): string | null {
+  for (const name of baseNames) {
+    const full = path.join(dir, name);
+    try {
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+        return full;
+      }
+    } catch {
+      // ignore unreadable candidates
+    }
+  }
+  return null;
+}
+
+function findCommandOnPath(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const rawPath = env.PATH ?? env.Path ?? "";
+  if (!rawPath) return null;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const dirs = rawPath
+    .split(pathApi.delimiter)
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  const candidates =
+    platform === "win32"
+      ? /\.(?:exe|cmd|bat)$/i.test(name)
+        ? [name]
+        : [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name]
+      : [name];
+
+  for (const dir of dirs) {
+    const found = findExecutableInDir(dir, candidates);
+    if (found) return found;
+  }
+  return null;
+}
+
 /**
  * Resolves a profile name (e.g. `agy`, `agy2`) to an executable command and isolated `HOME`.
  * Uses `<binDir>/<profile>.bin` + `HOME=<baseHome>/.gemini/profiles/<profile>` when available
@@ -145,47 +191,89 @@ export function resolveAcpBinary(
   profile: string,
   binDir = getDefaultAcpBinDir(),
   homeDir = getDefaultBaseHome(),
+  platform: NodeJS.Platform = process.platform,
 ): { command: string; env: NodeJS.ProcessEnv; profileName: string } {
-  if (profile.includes("/")) {
+  const isWin = platform === "win32";
+  const pathApi = isWin ? path.win32 : path.posix;
+
+  if (
+    profile.includes("/") ||
+    profile.includes("\\") ||
+    /^[A-Za-z]:[\\/]/.test(profile) ||
+    pathApi.isAbsolute(profile)
+  ) {
     return {
       command: profile,
-      env: sanitizeAcpEnv(),
-      profileName: path.basename(profile),
+      env: sanitizeAcpEnv(undefined, platform),
+      profileName: pathApi.basename(profile),
     };
   }
 
-  if (!profile || profile.includes("..") || path.basename(profile) !== profile) {
-    const safeName = path.basename(profile || "agy");
+  if (
+    !profile ||
+    profile.includes("..") ||
+    pathApi.basename(profile) !== profile
+  ) {
+    const safeName = pathApi.basename(profile || "agy");
     return {
       command: safeName,
-      env: sanitizeAcpEnv(),
+      env: sanitizeAcpEnv(undefined, platform),
       profileName: safeName,
     };
   }
 
   const baseHome = normalizeBaseHome(homeDir);
-  const profileBin = path.join(binDir, `${profile}.bin`);
   const profileHome = path.join(baseHome, ".gemini", "profiles", profile);
-  if (fs.existsSync(profileBin) && fs.existsSync(profileHome)) {
+  const isolatedNames = [
+    `${profile}.bin`,
+    ...(isWin
+      ? [
+          `${profile}.bin.exe`,
+          `${profile}.bin.cmd`,
+          `${profile}.exe`,
+          `${profile}.cmd`,
+          `${profile}.bat`,
+        ]
+      : []),
+  ];
+  if (fs.existsSync(profileHome)) {
+    const isolatedBin = findExecutableInDir(binDir, isolatedNames);
+    if (isolatedBin) {
+      return {
+        command: isolatedBin,
+        env: sanitizeAcpEnv(profileHome, platform),
+        profileName: profile,
+      };
+    }
+  }
+
+  const directNames = [
+    profile,
+    ...(isWin ? [`${profile}.exe`, `${profile}.cmd`, `${profile}.bat`] : []),
+  ];
+  const directBin = findExecutableInDir(binDir, directNames);
+  if (directBin) {
     return {
-      command: profileBin,
-      env: sanitizeAcpEnv(profileHome),
+      command: directBin,
+      env: sanitizeAcpEnv(baseHome, platform),
       profileName: profile,
     };
   }
 
-  const directBin = path.join(binDir, profile);
-  if (fs.existsSync(directBin)) {
-    return {
-      command: directBin,
-      env: sanitizeAcpEnv(baseHome),
-      profileName: profile,
-    };
+  if (isWin) {
+    const onPath = findCommandOnPath(profile, process.env, platform);
+    if (onPath) {
+      return {
+        command: onPath,
+        env: sanitizeAcpEnv(undefined, platform),
+        profileName: profile,
+      };
+    }
   }
 
   return {
     command: profile,
-    env: sanitizeAcpEnv(),
+    env: sanitizeAcpEnv(undefined, platform),
     profileName: profile,
   };
 }
@@ -440,21 +528,108 @@ function pickAllowOptionId(params: unknown): string | undefined {
   return undefined;
 }
 
-function killProcessGroup(pid: number | undefined): void {
+export function killProcessTree(
+  pid: number | undefined,
+  platform: NodeJS.Platform = process.platform,
+): void {
   if (!pid || pid <= 0) return;
+
+  if (platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", () => {});
+      killer.unref();
+    } catch {
+      // ignore spawn error
+    }
+    try {
+      process.kill(pid);
+    } catch {
+      // already exited
+    }
+    return;
+  }
+
   try {
     process.kill(-pid, "SIGTERM");
   } catch {
-    return;
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      return;
+    }
   }
   const forceTimer = setTimeout(() => {
     try {
       process.kill(-pid, "SIGKILL");
     } catch {
-      // already exited
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
     }
   }, 1000);
   forceTimer.unref();
+}
+
+export function spawnAcpProcess(
+  command: string,
+  args: string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv },
+): ChildProcessWithoutNullStreams {
+  if (process.platform === "win32") {
+    let needsShell = /\.(?:cmd|bat)$/i.test(command);
+    if (!needsShell && !command.includes("/") && !command.includes("\\")) {
+      const resolvedPathCmd = findCommandOnPath(command, opts.env, "win32");
+      if (resolvedPathCmd && /\.(?:cmd|bat)$/i.test(resolvedPathCmd)) {
+        needsShell = true;
+      }
+    }
+    if (needsShell && /[&|<>^%!\r\n]/.test(command)) {
+      throw new AcpError(
+        400,
+        `Unsafe Windows shell characters in ACP command: ${command}`,
+      );
+    }
+    const spawnCmd =
+      needsShell && /\s/.test(command) && !command.startsWith('"')
+        ? `"${command}"`
+        : command;
+    const spawnArgs = needsShell
+      ? args.map((arg) => {
+          if (/[\r\n]/.test(arg)) {
+            throw new AcpError(
+              400,
+              `Unsafe newline in Windows shell ACP argument: ${arg}`,
+            );
+          }
+          if (/\s/.test(arg) && !/^".*"$/.test(arg)) {
+            return `"${arg.replace(/"/g, '\\"')}"`;
+          }
+          return arg;
+        })
+      : args;
+    return spawn(spawnCmd, spawnArgs, {
+      cwd: opts.cwd,
+      env: opts.env,
+      detached: false,
+      windowsHide: true,
+      shell: needsShell,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  }
+
+  return spawn(command, args, {
+    cwd: opts.cwd,
+    env: opts.env,
+    detached: true,
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
 }
 
 /**
@@ -476,12 +651,7 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
   const env = opts.envOverride ?? resolved.env;
 
   const t0 = performance.now();
-  const child = spawn(command, args, {
-    cwd,
-    env,
-    detached: true,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  const child = spawnAcpProcess(command, args, { cwd, env });
 
   const rl = readline.createInterface({ input: child.stdout });
   let stderrTail = "";
@@ -512,7 +682,7 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
       } catch {
         // ignore
       }
-      killProcessGroup(child.pid);
+      killProcessTree(child.pid);
     };
 
     const fail = (status: number, message: string, retryAfterMs?: number) => {
@@ -887,11 +1057,9 @@ class WarmAcpWorker {
     ];
     const env = this.cfg.envOverride ?? resolved.env;
 
-    const child = spawn(command, args, {
+    const child = spawnAcpProcess(command, args, {
       cwd: this.cfg.cwd,
       env,
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
     const rl = readline.createInterface({ input: child.stdout });
@@ -1202,7 +1370,7 @@ class WarmAcpWorker {
       } catch {
         // ignore
       }
-      killProcessGroup(this.child.pid);
+      killProcessTree(this.child.pid);
       this.child = null;
     }
   }

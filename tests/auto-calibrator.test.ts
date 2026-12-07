@@ -5,7 +5,13 @@ import { parseOpenAIRequest } from "../src/protocols/openai.js";
 import {
   AutoCalibrator,
   computeColdStartPrior,
+  estimateModelStrength,
 } from "../src/router/auto-calibrator.js";
+import {
+  CALIBRATION_PROBES,
+  formatActiveCalibrationReport,
+  runActiveCalibration,
+} from "../src/router/calibration-suite.js";
 import { DecisionEngine } from "../src/router/engine.js";
 import { createApp } from "../src/server.js";
 import { DecisionStore } from "../src/storage/db.js";
@@ -445,6 +451,504 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     );
     expect(savedKeys).toContain(
       "auto@frontier::openai/gemini-4-hydrogen@MEDIUM=>openai/gemini-4-neon@HIGH",
+    );
+  });
+
+  it("estimates open-weight/MoE/cross-vendor strengths, avoids flash/pricing traps, and shifts priors bidirectionally", () => {
+    const cfg = RouterConfigSchema.parse({
+      providers: {
+        ollama: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          models: {
+            "qwen3.5:3b": { inputPer1M: 0, outputPer1M: 0 },
+            "qwen3.5 9b": { inputPer1M: 0, outputPer1M: 0 },
+            "deepseek-r1-distill-qwen-7b": {},
+            "qwen3-30b-a3b": {},
+            "qwen3-235b-a22b": {},
+            "mixtral-8x7b": {},
+            "custom-tiny": { capabilityScore: 0.25 },
+            "custom-huge": { capabilityScore: 0.96 },
+          },
+        },
+        openrouter: {
+          type: "openai",
+          baseUrl: "https://openrouter.ai/api/v1",
+          models: {
+            "qwen 3.8": { outputPer1M: 1.2 },
+            "qwen/qwen-3.8": { outputPer1M: 1.2 },
+          },
+        },
+        deepseek: {
+          type: "openai",
+          baseUrl: "https://api.deepseek.com/v1",
+          models: {
+            // Cheaper $/1M than some commercial models, yet high capability
+            "deepseek v4 flash": { outputPer1M: 0.5 },
+            "deepseek-v4-flash": { outputPer1M: 0.5 },
+          },
+        },
+      },
+    });
+    const profile = cfg.profiles.auto;
+
+    const qwen9b = estimateModelStrength(cfg, {
+      provider: "ollama",
+      model: "qwen3.5 9b",
+    });
+    const qwen38 = estimateModelStrength(cfg, {
+      provider: "openrouter",
+      model: "qwen 3.8",
+    });
+    const dsV4Flash = estimateModelStrength(cfg, {
+      provider: "deepseek",
+      model: "deepseek v4 flash",
+    });
+    const distill7b = estimateModelStrength(cfg, {
+      provider: "ollama",
+      model: "deepseek-r1-distill-qwen-7b",
+    });
+    const moe30bA3b = estimateModelStrength(cfg, {
+      provider: "ollama",
+      model: "qwen3-30b-a3b",
+    });
+    const moe235b = estimateModelStrength(cfg, {
+      provider: "ollama",
+      model: "qwen3-235b-a22b",
+    });
+    const mixtral = estimateModelStrength(cfg, {
+      provider: "ollama",
+      model: "mixtral-8x7b",
+    });
+
+    expect(qwen9b.source).toBe("params");
+    expect(qwen38.known).toBe(true);
+    expect(dsV4Flash.known).toBe(true);
+    expect(distill7b.source).toBe("params");
+    expect(moe30bA3b.source).toBe("params");
+    expect(moe235b.source).toBe("params");
+    expect(mixtral.source).toBe("params");
+
+    // Monotonic strength ordering for qwen3.5 9b < qwen 3.8 < deepseek v4 flash
+    expect(qwen9b.strength).toBeLessThan(qwen38.strength);
+    expect(qwen38.strength).toBeLessThan(dsV4Flash.strength);
+    expect(moe30bA3b.strength).toBeLessThan(moe235b.strength);
+    expect(distill7b.strength).toBeLessThan(mixtral.strength);
+
+    // Explicit capabilityScore overrides work cleanly
+    const customTiny = estimateModelStrength(cfg, {
+      provider: "ollama",
+      model: "custom-tiny",
+    });
+    const customHuge = estimateModelStrength(cfg, {
+      provider: "ollama",
+      model: "custom-huge",
+    });
+    expect(customTiny.source).toBe("explicit");
+    expect(customHuge.source).toBe("explicit");
+    expect(customHuge.strength).toBeGreaterThan(customTiny.strength);
+
+    // Cross-provider qwen3.5 9b => qwen 3.8 => deepseek v4 flash priors
+    const mediumVsHigh = computeColdStartPrior(
+      cfg,
+      profile,
+      { provider: "openrouter", model: "qwen 3.8" },
+      { provider: "deepseek", model: "deepseek v4 flash" },
+    );
+    expect(mediumVsHigh.estimatedRatio).toBeGreaterThan(0.65);
+    expect(mediumVsHigh.priorThreshold).toBeGreaterThan(profile.highRiskThreshold);
+
+    // Wide gap (3b vs deepseek v4 flash) shifts prior DOWNWARD cleanly below baseThreshold
+    const tinyVsDeepseek = computeColdStartPrior(
+      cfg,
+      profile,
+      { provider: "ollama", model: "qwen3.5:3b" },
+      { provider: "deepseek", model: "deepseek-v4-flash" },
+    );
+    expect(tinyVsDeepseek.estimatedRatio).toBeLessThan(0.45);
+    expect(tinyVsDeepseek.priorThreshold).toBeLessThan(profile.highRiskThreshold);
+    expect(tinyVsDeepseek.priorThreshold).toBeGreaterThanOrEqual(
+      profile.autoCalibrateMinThreshold,
+    );
+
+    // Inversion guard: if light appears stronger than smart, fall back safely to neutral 0.5
+    const inverted = computeColdStartPrior(
+      cfg,
+      profile,
+      { provider: "deepseek", model: "deepseek-v4-flash" },
+      { provider: "ollama", model: "qwen3.5 9b" },
+    );
+    expect(inverted.estimatedRatio).toBe(0.5);
+    expect(inverted.priorThreshold).toBe(profile.highRiskThreshold);
+  });
+
+  it("handles Layout B (low=trivial, medium=standard, high=complex) standard cascade, bounds, warm-up convergence, and reset", async () => {
+    const calledModels: string[] = [];
+    const classifierUrl = await startHttpServer((_req, _bodyStr, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          answers: {
+            error_risk: { noul: 0.08, type: "noul" },
+            needs_reasoning: { noul: 0.08, type: "noul" },
+            difficulty: { score: 0.4, type: "score" },
+            user_is_correcting: { noul: 0.02, type: "noul" },
+          },
+        }),
+      );
+    });
+
+    const upstreamUrl = await startHttpServer((_req, bodyStr, res) => {
+      const body = JSON.parse(bodyStr) as { model?: string };
+      calledModels.push(body.model ?? "");
+      const content =
+        body.model === "qwen3.5:9b" ? "{invalid_json" : '{"ok":true}';
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "cmpl_layout_b",
+          model: body.model,
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 15, completion_tokens: 8 },
+        }),
+      );
+    });
+
+    const store = new DecisionStore(":memory:");
+    storesToClose.push(store);
+
+    const config = RouterConfigSchema.parse({
+      decisionModel: {
+        baseUrl: classifierUrl,
+        timeoutMs: 2000,
+        cacheTtlSec: 0,
+        apiKeys: ["key-1"],
+        models: [
+          { id: "gemini-decision-1", api: "decisions", rpm: 200, rpd: 10000 },
+        ],
+      },
+      providers: {
+        ollama: { type: "openai", baseUrl: upstreamUrl, apiKey: "ol", models: {} },
+        openrouter: {
+          type: "openai",
+          baseUrl: upstreamUrl,
+          apiKey: "or",
+          models: {},
+        },
+        deepseek: { type: "openai", baseUrl: upstreamUrl, apiKey: "ds", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "ollama", model: "qwen3.5:9b" }],
+        standard: [{ provider: "openrouter", model: "qwen-3.8" }],
+        complex: [{ provider: "deepseek", model: "deepseek-v4-flash" }],
+        frontier: [{ provider: "deepseek", model: "deepseek-v4-flash" }],
+      },
+    });
+
+    const engine = new DecisionEngine(config, store);
+    const app = createApp({ config, engine, store });
+    const profile = config.profiles.auto;
+
+    const init = engine.calibrator.getEffectiveThresholds("auto", profile);
+    expect(init.standardState).toBeDefined();
+    expect(init.frontierState).toBeUndefined();
+    expect(init.standardRiskThreshold).toBeLessThan(init.highRiskThreshold);
+
+    // 1. Trivial JSON failure cascades to standard (qwen-3.8), NOT skipping medium to deepseek
+    const res = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "auto",
+        response_format: { type: "json_object" },
+        messages: [{ role: "user", content: "Return valid JSON object." }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-Router-Cascade-Retried")).toBe("true");
+    expect(res.headers.get("X-Router-Tier")).toBe("standard");
+    expect(res.headers.get("X-Router-Model")).toBe("openrouter/qwen-3.8");
+    expect(Number(res.headers.get("X-Router-Standard-Threshold"))).toBe(
+      init.standardRiskThreshold,
+    );
+    expect(calledModels).toEqual(["qwen3.5:9b", "qwen-3.8"]);
+
+    // 2. Standard boundary max never collides with highRiskThreshold even when high drops to 0.22
+    const tightened = engine.calibrator.calibrateBoundaryFromSamples({
+      profileName: "auto",
+      profile,
+      boundary: "high",
+      samples: [
+        { riskScore: 0.16, lightPassed: true, smartPassed: true },
+        { riskScore: 0.28, lightPassed: false, smartPassed: true },
+        { riskScore: 0.45, lightPassed: false, smartPassed: true },
+      ],
+    });
+    expect(tightened!.effectiveThreshold).toBe(0.22);
+    const lowCapCheck = engine.calibrator.getEffectiveThresholds("auto", profile);
+    expect(lowCapCheck.standardRiskThreshold).toBeLessThanOrEqual(0.16);
+
+    // 3. Failure comfortably above effectiveThreshold does NOT pull threshold down
+    const beforeHighRiskFail = engine.calibrator.getEffectiveThresholds(
+      "auto",
+      profile,
+    ).highRiskThreshold;
+    engine.calibrator.recordLightOutcome({
+      profileName: "auto",
+      profile,
+      boundary: "high",
+      riskScore: beforeHighRiskFail + 0.25,
+      failed: true,
+    });
+    expect(
+      engine.calibrator.getEffectiveThresholds("auto", profile).highRiskThreshold,
+    ).toBe(beforeHighRiskFail);
+
+    // 4. Warm-up convergence lifts an under-estimated boundary quickly on clean passes,
+    // while reset() clears SQLite and memory back to fresh priors
+    engine.calibrator.reset("auto");
+    expect(store.loadCalibrationStates()).toHaveLength(0);
+
+    const startH = engine.calibrator.getEffectiveThresholds(
+      "auto",
+      profile,
+    ).highRiskThreshold;
+    for (let i = 0; i < 15; i++) {
+      const cur = engine.calibrator.getEffectiveThresholds(
+        "auto",
+        profile,
+      ).highRiskThreshold;
+      engine.calibrator.recordLightOutcome({
+        profileName: "auto",
+        profile,
+        boundary: "high",
+        riskScore: Math.max(0, cur - 0.05),
+        failed: false,
+      });
+    }
+    const warmedH = engine.calibrator.getEffectiveThresholds(
+      "auto",
+      profile,
+    ).highRiskThreshold;
+    expect(warmedH - startH).toBeGreaterThan(0.18);
+  });
+
+  it("validates CALIBRATION_PROBES graders and runs end-to-end active calibration on low/medium/high open-weight+DeepSeek stacks", async () => {
+    // 1. Every built-in probe passes on its expectedHint and fails on bogus output
+    for (const probe of CALIBRATION_PROBES) {
+      expect(probe.grade(probe.expectedHint)).toBe(true);
+      expect(probe.grade("completely wrong output 999999")).toBe(false);
+    }
+
+    // 2. Mock servers simulating:
+    //    - qwen3.5:9b passes trivial (<= 0.18), fails standard+
+    //    - qwen-3.8 passes trivial+standard+first complex (<= 0.61), fails harder complex/frontier
+    //    - deepseek-v4-flash passes all 20 probes
+    const probeByPromptPrefix = (promptText: string) =>
+      CALIBRATION_PROBES.find((p) => promptText.includes(p.prompt.slice(0, 28)));
+
+    const upstreamUrl = await startHttpServer((_req, bodyStr, res) => {
+      const body = JSON.parse(bodyStr) as {
+        model?: string;
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const promptText = body.messages?.[body.messages.length - 1]?.content ?? "";
+      const probe = probeByPromptPrefix(promptText);
+      const model = body.model ?? "";
+      let shouldPass = false;
+      if (probe) {
+        if (model === "qwen3.5:9b") {
+          shouldPass = probe.fallbackRiskScore <= 0.18;
+        } else if (model === "qwen-3.8") {
+          shouldPass = probe.fallbackRiskScore <= 0.61;
+        } else if (model === "deepseek-v4-flash") {
+          shouldPass = true;
+        }
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "cmpl_active",
+          model,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: shouldPass && probe ? probe.expectedHint : "wrong 999999",
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 30, completion_tokens: 8 },
+        }),
+      );
+    });
+
+    // Layout A: trivial=standard=qwen3.5:9b, complex=qwen-3.8, frontier=deepseek-v4-flash
+    const storeA = new DecisionStore(":memory:");
+    storesToClose.push(storeA);
+    const configA = RouterConfigSchema.parse({
+      providers: {
+        ollama: { type: "openai", baseUrl: upstreamUrl, apiKey: "ol", models: {} },
+        openrouter: {
+          type: "openai",
+          baseUrl: upstreamUrl,
+          apiKey: "or",
+          models: {},
+        },
+        deepseek: { type: "openai", baseUrl: upstreamUrl, apiKey: "ds", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "ollama", model: "qwen3.5:9b" }],
+        standard: [{ provider: "ollama", model: "qwen3.5:9b" }],
+        complex: [{ provider: "openrouter", model: "qwen-3.8" }],
+        frontier: [{ provider: "deepseek", model: "deepseek-v4-flash" }],
+      },
+    });
+
+    // Dry run must NOT persist to SQLite
+    const dryReport = await runActiveCalibration({
+      config: configA,
+      store: storeA,
+      concurrency: 4,
+      useClassifier: false,
+      dryRun: true,
+    });
+    expect(dryReport.dryRun).toBe(true);
+    expect(dryReport.probesEvaluated).toBe(CALIBRATION_PROBES.length);
+    expect(storeA.loadCalibrationStates()).toHaveLength(0);
+
+    // Live run solves true empirical high (~0.21) and frontier (~0.64) and persists to SQLite
+    const reportA = await runActiveCalibration({
+      config: configA,
+      store: storeA,
+      concurrency: 4,
+      useClassifier: false,
+    });
+    const profA = reportA.profiles[0];
+    expect(profA.after.highRiskThreshold).toBeCloseTo(0.21, 2);
+    expect(profA.after.frontierRiskThreshold).toBeCloseTo(0.64, 2);
+    expect(formatActiveCalibrationReport(reportA)).toContain("ollama/qwen3.5:9b");
+
+    const reloadedA = new AutoCalibrator(configA, storeA);
+    const reloadedThreshA = reloadedA.getEffectiveThresholds(
+      "auto",
+      configA.profiles.auto,
+    );
+    expect(reloadedThreshA.highRiskThreshold).toBe(profA.after.highRiskThreshold);
+    expect(reloadedThreshA.frontierRiskThreshold).toBe(
+      profA.after.frontierRiskThreshold,
+    );
+
+    // Layout B: trivial=qwen3.5:9b, standard=qwen-3.8, complex=frontier=deepseek-v4-flash
+    const storeB = new DecisionStore(":memory:");
+    storesToClose.push(storeB);
+    const configB = RouterConfigSchema.parse({
+      providers: {
+        ollama: { type: "openai", baseUrl: upstreamUrl, apiKey: "ol", models: {} },
+        openrouter: {
+          type: "openai",
+          baseUrl: upstreamUrl,
+          apiKey: "or",
+          models: {},
+        },
+        deepseek: { type: "openai", baseUrl: upstreamUrl, apiKey: "ds", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "ollama", model: "qwen3.5:9b" }],
+        standard: [{ provider: "openrouter", model: "qwen-3.8" }],
+        complex: [{ provider: "deepseek", model: "deepseek-v4-flash" }],
+        frontier: [{ provider: "deepseek", model: "deepseek-v4-flash" }],
+      },
+    });
+
+    const reportB = await runActiveCalibration({
+      config: configB,
+      store: storeB,
+      concurrency: 4,
+      useClassifier: false,
+    });
+    const profB = reportB.profiles[0];
+    expect(profB.after.standardRiskThreshold).toBeCloseTo(0.21, 2);
+    expect(profB.after.highRiskThreshold).toBeCloseTo(0.64, 2);
+    expect(profB.after.standardRiskThreshold!).toBeLessThan(
+      profB.after.highRiskThreshold,
+    );
+
+    // Extreme boundary cases on calibrateBoundaryFromSamples + unreachable upstream guard
+    const extremecal = new AutoCalibrator(configA);
+    const allFail = extremecal.calibrateBoundaryFromSamples({
+      profileName: "auto",
+      profile: configA.profiles.auto,
+      boundary: "high",
+      samples: CALIBRATION_PROBES.map((p) => ({
+        riskScore: p.fallbackRiskScore,
+        lightPassed: false,
+        smartPassed: true,
+      })),
+    });
+    expect(allFail!.effectiveThreshold).toBe(
+      configA.profiles.auto.autoCalibrateMinThreshold,
+    );
+
+    const allPass = extremecal.calibrateBoundaryFromSamples({
+      profileName: "auto",
+      profile: configA.profiles.auto,
+      boundary: "high",
+      samples: CALIBRATION_PROBES.map((p) => ({
+        riskScore: p.fallbackRiskScore,
+        lightPassed: true,
+        smartPassed: true,
+      })),
+    });
+    expect(allPass!.effectiveThreshold).toBe(
+      configA.profiles.auto.autoCalibrateMaxThreshold,
+    );
+
+    // Unreachable upstream keeps existing DB state instead of corrupting thresholds
+    const deadConfig = RouterConfigSchema.parse({
+      providers: {
+        ollama: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:1/v1",
+          timeoutMs: 200,
+          models: {},
+        },
+        openrouter: {
+          type: "openai",
+          baseUrl: upstreamUrl,
+          apiKey: "or",
+          models: {},
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "ollama", model: "qwen3.5:9b" }],
+        standard: [{ provider: "ollama", model: "qwen3.5:9b" }],
+        complex: [{ provider: "openrouter", model: "qwen-3.8" }],
+        frontier: [{ provider: "openrouter", model: "qwen-3.8" }],
+      },
+    });
+    const deadStore = new DecisionStore(":memory:");
+    storesToClose.push(deadStore);
+    const deadReport = await runActiveCalibration({
+      config: deadConfig,
+      store: deadStore,
+      concurrency: 4,
+      useClassifier: false,
+    });
+    expect(deadReport.profiles[0].skippedBoundaries).toHaveLength(1);
+    expect(deadReport.profiles[0].skippedBoundaries[0].reason).toContain(
+      "Upstream unreachable",
+    );
+    expect(deadReport.profiles[0].after.highRiskThreshold).toBe(
+      deadReport.profiles[0].before.highRiskThreshold,
     );
   });
 });

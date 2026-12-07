@@ -8,6 +8,7 @@ import { ProviderConfigSchema, RouterConfigSchema } from "../src/config/schema.j
 import {
   AcpAdapter,
   AcpError,
+  DEFAULT_ACP_SANDBOX_DIR,
   detectAcpBannerError,
   formatCanonicalRequestAsAcpPrompt,
   parseAcpToolCallsFromText,
@@ -21,6 +22,29 @@ import type { CanonicalRequest, CanonicalStreamEvent } from "../src/types/ir.js"
 const tempDirs: string[] = [];
 const adaptersToShutdown: AcpAdapter[] = [];
 
+function writeNodeWrapper(
+  dir: string,
+  baseName: string,
+  scriptPath: string,
+): string {
+  if (process.platform === "win32") {
+    const wrapperPath = path.join(dir, `${baseName}.cmd`);
+    fs.writeFileSync(
+      wrapperPath,
+      `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`,
+      "utf8",
+    );
+    return wrapperPath;
+  }
+  const wrapperPath = path.join(dir, baseName);
+  fs.writeFileSync(
+    wrapperPath,
+    `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  return wrapperPath;
+}
+
 function createWarmOrFailAcpScript(opts: {
   mode: "warm_ok" | "quota_banner";
   pidLogPath?: string;
@@ -31,7 +55,6 @@ function createWarmOrFailAcpScript(opts: {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-acp-warm-"));
   tempDirs.push(dir);
   const scriptPath = path.join(dir, "warm-acp.cjs");
-  const wrapperPath = path.join(dir, opts.mode === "quota_banner" ? "quota-agy" : "warm-agy");
 
   const body = `
 const fs = require("node:fs");
@@ -95,10 +118,10 @@ rl.on("line", (line) => {
 });
 `;
   fs.writeFileSync(scriptPath, body, "utf8");
-  fs.writeFileSync(
-    wrapperPath,
-    `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
-    { mode: 0o755 },
+  const wrapperPath = writeNodeWrapper(
+    dir,
+    opts.mode === "quota_banner" ? "quota-agy" : "warm-agy",
+    scriptPath,
   );
   return { wrapperPath, cwd: dir };
 }
@@ -206,7 +229,7 @@ afterEach(() => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -349,12 +372,7 @@ describe("Antigravity ACP adapter and helpers", () => {
     db.close();
 
     // Verify stream parsing through AcpAdapter using fake binary via acpBinDir/profile path
-    const wrapper = path.join(cwd, "fake-agy");
-    fs.writeFileSync(
-      wrapper,
-      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)} "$@"\n`,
-      { mode: 0o755 },
-    );
+    const wrapper = writeNodeWrapper(cwd, "fake-agy", scriptPath);
     const providerCfg = ProviderConfigSchema.parse({
       type: "acp",
       acpProfiles: [wrapper],
@@ -486,7 +504,7 @@ describe("Antigravity ACP adapter and helpers", () => {
 
     expect(r1.kind).toBe("response");
     expect(r2.kind).toBe("response");
-    const initPids = fs.readFileSync(pidLogPath, "utf8").trim().split("\n");
+    const initPids = fs.readFileSync(pidLogPath, "utf8").trim().split(/\r?\n/);
     expect(initPids).toHaveLength(1);
     if (r1.kind === "response" && r2.kind === "response") {
       expect(r1.response.content[0]).toEqual({
@@ -561,7 +579,9 @@ describe("Antigravity ACP adapter and helpers", () => {
     try {
       const resolved = resolveAcpBinary("agy2", binDir, fakeRoot);
       expect(resolved.env.HOME).toBe(agy2Home);
-      expect(resolved.env.PATH).toBe(process.env.PATH);
+      expect(resolved.env.PATH ?? resolved.env.Path).toBe(
+        process.env.PATH ?? process.env.Path,
+      );
       for (const k of secretKeys) {
         expect(resolved.env[k]).toBeUndefined();
       }
@@ -570,6 +590,55 @@ describe("Antigravity ACP adapter and helpers", () => {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  it("supports Windows paths, .exe/.cmd/.bat shims, USERPROFILE isolation, and os.tmpdir() sandbox dir", () => {
+    expect(DEFAULT_ACP_SANDBOX_DIR.startsWith(os.tmpdir())).toBe(true);
+
+    const fakeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dr-acp-win-"));
+    tempDirs.push(fakeRoot);
+    const binDir = path.join(fakeRoot, "bin");
+    const agy2Home = path.join(fakeRoot, ".gemini", "profiles", "agy2");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(agy2Home, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "agy.cmd"), "@echo off\r\n");
+    fs.writeFileSync(path.join(binDir, "agy2.bin.exe"), "");
+
+    const prevKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = "win-secret-leak-check";
+    try {
+      const directWin = resolveAcpBinary("agy", binDir, fakeRoot, "win32");
+      expect(directWin.command).toBe(path.join(binDir, "agy.cmd"));
+      expect(directWin.env.HOME).toBe(fakeRoot);
+      expect(directWin.env.USERPROFILE).toBe(fakeRoot);
+      expect(directWin.env.GEMINI_API_KEY).toBeUndefined();
+
+      const isolatedWin = resolveAcpBinary("agy2", binDir, agy2Home, "win32");
+      expect(isolatedWin.command).toBe(path.join(binDir, "agy2.bin.exe"));
+      expect(isolatedWin.env.HOME).toBe(agy2Home);
+      expect(isolatedWin.env.USERPROFILE).toBe(agy2Home);
+
+      const explicitWin = resolveAcpBinary(
+        "C:\\Tools\\Antigravity\\agy.cmd",
+        binDir,
+        fakeRoot,
+        "win32",
+      );
+      expect(explicitWin.command).toBe("C:\\Tools\\Antigravity\\agy.cmd");
+      expect(explicitWin.profileName).toBe("agy.cmd");
+
+      const traversalWin = resolveAcpBinary(
+        "..\\..\\evil.cmd",
+        binDir,
+        fakeRoot,
+        "win32",
+      );
+      expect(traversalWin.command).toBe("..\\..\\evil.cmd");
+      expect(traversalWin.profileName).toBe("evil.cmd");
+    } finally {
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
     }
   });
 });

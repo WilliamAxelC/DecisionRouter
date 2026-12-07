@@ -835,6 +835,9 @@ export class DecisionEngine {
         cacheSticky,
         escalated,
         riskScore,
+        ...(cal.standardState
+          ? { effectiveStandardThreshold: cal.standardRiskThreshold }
+          : {}),
         effectiveRiskThreshold: cal.highRiskThreshold,
         ...(cal.frontierState
           ? { effectiveFrontierThreshold: cal.frontierRiskThreshold }
@@ -1069,10 +1072,16 @@ export class DecisionEngine {
         });
         lightOutcomeRecorded = true;
 
+        const minCascadeTier: BaseTier =
+          decision.tier === "complex"
+            ? "frontier"
+            : decision.tier === "trivial" && calForVerify.standardState
+              ? "standard"
+              : "complex";
         const upgradeTier = bumpTierUp(
           decision.tier,
           profile.maxTier,
-          decision.tier === "complex" ? "frontier" : "complex",
+          minCascadeTier,
         );
         const upgradeCandidates = this.getTierCandidates(
           upgradeTier,

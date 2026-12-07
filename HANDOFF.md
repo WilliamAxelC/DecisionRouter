@@ -1,21 +1,23 @@
 # Handoff — DecisionRouter
 
 ## Last updated
-- Date: 2026-12-03
-- Agent/model: Antigravity (Gemini 4 Neon High)
-- Branch @ commit: `main` (applied security-audit hardening: BigCodeBench env allowlist, ACP secret env scrubbing, timing-safe auth token comparison, portable path resolution; pushing `main` to `origin/main`)
+- Date: 2026-12-07
+- Agent/model: Antigravity
+- Branch @ commit: `main` (working tree: Windows hardening, simplified Express setup, 6-tab Terminal UI Control Center, cross-platform daemon manager, `.env`/raw-YAML editor, and Windows + Ubuntu CI)
 
 ## Current state
-- **DecisionRouter v2 + Hybrid 3-Tier, Specialist & Warm ACP Routing** implemented in TypeScript (Node 22 + Hono + `node:sqlite`) and documented in [WHITEPAPER.md](WHITEPAPER.md), [README.md](README.md), [DESIGN.md](DESIGN.md), [CHANGELOG.md](CHANGELOG.md), and [LADDER_BENCHMARK_REPORT.md](LADDER_BENCHMARK_REPORT.md):
-  - **`domain` Specialist Probe (`src/router/gemini-classifier.ts`, `src/router/engine.ts`)**: `POST /v1beta/decisions` includes a zero-extra-latency `domain` `choice` (`coding` / `math_reasoning` / `general`); requests classified as `complex` or `frontier` with `confidence >= 0.65` promote to `tiers.specialists.coding` / `reasoning` when configured, while low-risk requests remain on light tiers. Verified live via `pnpm cli test-route` (`dom=coding` -> `acp/claude-opus-5-5@HIGH`).
-  - **Hardened `AcpAdapter` (`src/providers/acp-adapter.ts`, `src/server.ts`, `src/index.ts`)**: `WarmAcpWorker` reuses initialized `agy` stdio JSON-RPC child processes across sequential sessions (`idleTimeoutMs` default 120s), enforces `<= 1` concurrent call per profile, tracks per-profile `429`/`5xx`/`401` cooldowns & quarantines, fails over across `acpProfiles` (both non-streaming and pre-chunk streaming), exposes `getProfileStatus()` via `/_router/api/status`, and cleans up on shutdown.
-  - **`AutoCalibrator` Tuning & Pricing (`src/router/auto-calibrator.ts`, `src/config/loader.ts`)**: `frontier` boundary cold-starts anchored at `profile.frontierRiskThreshold` (`0.78`) rather than boosting prematurely; fixed `estimateModelStrength` word boundaries so `gemini-*` names don't match `mini`; added `claude-opus-5-5` & `claude-sonnet-5-5` pricing defaults.
-  - **Interactive Setup TUI (`src/tui/setup.ts`, `src/cli.ts`, `pnpm setup`)**: Discovers env keys (names only), local ACP profiles + live model lists, and live Gemini free-tier model availability; offers arrow-key TUI wizard (`hybrid-3tier`, `acp-3tier`, `gemini-free`, `custom`), `AutoCalibrator` cold-start preview, `.bak` backup writes, and `--non-interactive` support.
-  - **Updated 3-Rung Ladder Benchmark (`LADDER_BENCHMARK_REPORT.md`, 80/80)**: With tuned frontier prior, `3-Rung AutoCalibrator` improved to **56/80 (70.0%, 96.6% retained, 2.22x faster, 55.9% saved)** on `3.5-flash-lite`→`hydrogen@MEDIUM`→`neon@HIGH` (`livebench-math` `25% -> 37.5%`) and **57/80 (71.3%, 98.3% retained, 2.88x faster, 63.2% saved)** on the ACP ladder.
-- **Verified checks passing (post-final code edit):**
-  - `pnpm typecheck` and `pnpm build`: exit code 0.
-  - `pnpm test` (`vitest run`): **10 test files passed, 49 tests passed** (including ACP env-scrubbing and timing-safe auth regression tests in `tests/acp-adapter.test.ts` and `tests/integration.test.ts`).
-- Local gitignored `config.yaml` is now configured for the **3-tier hybrid + coding specialist ladder**: `gemini/gemini-3.5-flash-lite` -> `acp/gemini-4-hydrogen@LOW` -> `acp/gemini-4-neon@HIGH`, with `acp/claude-opus-5-5@HIGH` as `specialists.coding` across `agy..agy5`.
+- **Terminal UI Control Center (`src/tui/app.ts`, `src/tui/screen.ts`, `src/tui/setup.ts`, `src/cli.ts`, `package.json`)**:
+  - Launching `pnpm ui` (or `decision-router` on any interactive TTY, including Windows Terminal / PowerShell / CMD) opens a zero-dependency full-screen Control Center with 6 tabs: `[1] Dashboard`, `[2] Setup`, `[3] Settings`, `[4] Models`, `[5] Keys`, `[6] Logs`.
+  - Automatically opens on `[2] Setup` on first run when `config.yaml` does not exist yet.
+  - Standalone `pnpm setup` now puts **Express Quick Setup** first with optional inline `.env` key entry and immediate daemon startup.
+- **Cross-Platform Background Daemon (`src/runtime/daemon.ts`, `src/server.ts`, `src/index.ts`)**:
+  - `decision-router start --daemon` (`-d`), `stop`, `restart`, `status [--json]`, and `logs [--follow|-f]` manage detached background processes across Windows (`windowsHide: true`, immediate parent `logFd` close, `taskkill /T /F` fallback, `SIGBREAK`) and POSIX (`SIGTERM`/`SIGKILL`).
+  - Tokenized `POST /_router/api/shutdown` provides graceful shutdown even when `dashboardEnabled: false` or `authToken` is enabled.
+- **Safe `.env` & Raw-YAML Editor (`src/config/env-file.ts`, `src/config/editor.ts`)**:
+  - `.env` updates preserve comments and CRLF/LF line endings and sync `process.env`; raw-YAML edits validate interpolated copies via `RouterConfigSchema` while keeping `${ENV_VAR:-}` placeholders unexpanded on disk with `.bak` backups.
+- **Windows Hardening (`src/providers/acp-adapter.ts`, `src/config/loader.ts`, `tests/hard-bench.test.ts`, `.github/workflows/ci.yml`)**:
+  - Broadened ACP child env secret stripping (`_API_KEY`), added Windows shell argument quoting in `spawnAcpProcess`, case-insensitive env lookup + package-root `config.example.yaml` fallback in `loadConfig`, portable stdlib Python unittest in `tests/hard-bench.test.ts`, and GitHub Actions `[ubuntu-latest, windows-latest]` matrix CI.
+- **Universal Multi-API Support, Generalized `AutoCalibrator` & `pnpm calibrate`** (integrated cleanly alongside the new TUI/daemon/Windows work across `src/config/schema.ts`, `src/providers/*`, `src/router/auto-calibrator.ts`, `src/router/calibration-suite.ts`, `src/router/engine.ts`).
 
 ## In progress
 - None.
@@ -27,8 +29,11 @@
 - None.
 
 ## Build, test, deploy
-- Setup wizard: `pnpm setup` (or `pnpm setup -- --non-interactive --preset hybrid-3tier`)
-- Start proxy: `pnpm start` (or `pnpm dev`)
+- Control Center TUI: `pnpm ui` (or `decision-router` on interactive TTY)
+- Setup wizard: `pnpm setup` (or `pnpm setup -- --non-interactive --preset gemini-free`)
+- Daemon lifecycle: `pnpm cli start --daemon`, `pnpm status`, `pnpm logs`, `pnpm restart`, `pnpm stop`
+- Active calibration: `pnpm calibrate` (or `pnpm cli calibrate --profile all --dry-run`)
+- Start proxy foreground: `pnpm start` (or `pnpm dev`)
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
 - Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test`
 - 3-rung ladder report: `pnpm bench:hard:ladder`

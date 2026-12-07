@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
 import YAML from "yaml";
 import { RouterConfigSchema, type RouterConfig } from "./schema.js";
@@ -16,7 +17,16 @@ export function interpolateEnv<T>(
 ): T {
   if (typeof value === "string") {
     return value.replace(ENV_PATTERN, (_match, name: string, fallback?: string) => {
-      const resolved = env[name];
+      let resolved = env[name];
+      if (resolved === undefined) {
+        const lower = name.toLowerCase();
+        const matchedKey = Object.keys(env).find(
+          (k) => k.toLowerCase() === lower,
+        );
+        if (matchedKey) {
+          resolved = env[matchedKey];
+        }
+      }
       if (resolved !== undefined && resolved !== "") {
         return resolved;
       }
@@ -49,11 +59,16 @@ export function loadConfig(explicitPath?: string): LoadedConfigResult {
   loadDotenv({ quiet: true } as Parameters<typeof loadDotenv>[0]);
 
   const cwd = process.cwd();
+  const packageExamplePath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../config.example.yaml",
+  );
   const candidates = [
     explicitPath,
     process.env.ROUTER_CONFIG,
     path.join(cwd, "config.yaml"),
     path.join(cwd, "config.example.yaml"),
+    packageExamplePath,
   ].filter((p): p is string => Boolean(p && p.trim().length > 0));
 
   let resolvedPath: string | undefined;
@@ -117,6 +132,12 @@ const DEFAULT_PRICING: Record<string, ModelPricing> = {
   "gemini-4-hydrogen": { inputPer1M: 3.0, cachedInputPer1M: 0.75, outputPer1M: 15.0 },
   "gemini-4-carbon": { inputPer1M: 3.0, cachedInputPer1M: 0.75, outputPer1M: 15.0 },
   "gemini-4-neon": { inputPer1M: 10.0, cachedInputPer1M: 2.5, outputPer1M: 40.0 },
+  "deepseek-chat": { inputPer1M: 0.27, cachedInputPer1M: 0.07, outputPer1M: 1.1 },
+  "deepseek-reasoner": { inputPer1M: 0.55, cachedInputPer1M: 0.14, outputPer1M: 2.19 },
+  "deepseek-v4-flash": { inputPer1M: 0.14, cachedInputPer1M: 0.035, outputPer1M: 0.5 },
+  "qwen-3.8": { inputPer1M: 0.4, cachedInputPer1M: 0.1, outputPer1M: 1.2 },
+  "qwen-plus": { inputPer1M: 0.4, cachedInputPer1M: 0.1, outputPer1M: 1.2 },
+  "qwen-max": { inputPer1M: 1.6, cachedInputPer1M: 0.4, outputPer1M: 6.4 },
 };
 
 const ZERO_PRICING: ModelPricing = {
@@ -155,7 +176,7 @@ export function getModelPricing(
       return pricing;
     }
   }
-  if (provider === "ollama") {
+  if (/^(?:ollama|lmstudio|local|vllm|llamacpp)$/i.test(provider)) {
     return ZERO_PRICING;
   }
   return { inputPer1M: 1.0, cachedInputPer1M: 0.25, outputPer1M: 4.0 };

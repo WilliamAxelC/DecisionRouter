@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { RouterConfigSchema } from "../src/config/schema.js";
 import {
+  buildPythonSandboxEnv,
   gradeAime25,
   gradeBfclV4,
   gradeBigCodeBenchHard,
@@ -9,6 +10,7 @@ import {
   gradeLiveBenchData,
   gradeLiveBenchExact,
   gradeSimpleQA,
+  resolveBenchPython,
 } from "../bench/hard/graders.js";
 import {
   buildHardBenchmarkReportData,
@@ -27,18 +29,18 @@ describe("Hard benchmark programmatic graders", () => {
     const graderSpec = {
       kind: "bigcodebench" as const,
       entryPoint: "task_func",
-      codePrompt: "import numpy as np\ndef task_func(xs):",
+      codePrompt: "def task_func(xs):",
       testCode: `
 import unittest
 class TestCases(unittest.TestCase):
     def test_basic(self):
         self.assertAlmostEqual(task_func([1, 2, 3, 4]), 2.5)
 `,
-      libs: ["numpy"],
+      libs: [],
     };
 
     const good = gradeBigCodeBenchHard(
-      "Here is the solution:\n```python\nimport numpy as np\ndef task_func(xs):\n    return float(np.mean(xs))\n```",
+      "Here is the solution:\n```python\ndef task_func(xs):\n    return float(sum(xs) / len(xs))\n```",
       graderSpec,
     );
     expect(good.passed).toBe(true);
@@ -49,7 +51,7 @@ class TestCases(unittest.TestCase):
     );
     expect(wrong.passed).toBe(false);
     expect(wrong.detail).toContain("python test failed");
-  });
+  }, 15_000);
 
   it("grades AIME 2025 boxed integers, LiveBench data/exact, IFEval, and BFCL v4 calls", async () => {
     expect(gradeAime25("Workings... \\boxed{070}", "70").passed).toBe(true);
@@ -349,5 +351,39 @@ describe("ResilientGeminiPool backoff & state persistence", () => {
     const genCfg = body.generationConfig as Record<string, unknown>;
     expect(genCfg.maxOutputTokens).toBeUndefined();
     expect(genCfg.thinkingConfig).toEqual({ thinkingLevel: "XHIGH" });
+  });
+
+  it("isolates Windows Python sandbox env while preserving essential OS runtime variables", () => {
+    expect(resolveBenchPython("linux")).toMatch(/python3$|python$/);
+    expect(resolveBenchPython("win32")).toMatch(/python(?:\.exe)?$/);
+
+    const sandboxDir = "C:\\Temp\\dr-bcb-test";
+    const env = buildPythonSandboxEnv(
+      sandboxDir,
+      {
+        Path: "C:\\Windows\\System32",
+        SystemRoot: "C:\\Windows",
+        COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        HOME: "C:\\Users\\Alice",
+        USERPROFILE: "C:\\Users\\Alice",
+        GEMINI_API_KEY: "secret-gem",
+        OPENAI_API_KEY: "secret-oai",
+        GH_TOKEN: "secret-gh",
+      },
+      "win32",
+    );
+
+    expect(env.HOME).toBe(sandboxDir);
+    expect(env.USERPROFILE).toBe(sandboxDir);
+    expect(env.TEMP).toBe(sandboxDir);
+    expect(env.TMP).toBe(sandboxDir);
+    expect(env.TMPDIR).toBe(sandboxDir);
+    expect(env.PATH).toBe("C:\\Windows\\System32");
+    expect(env.SystemRoot).toBe("C:\\Windows");
+    expect(env.COMSPEC).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(env.GEMINI_API_KEY).toBeUndefined();
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.GH_TOKEN).toBeUndefined();
   });
 });

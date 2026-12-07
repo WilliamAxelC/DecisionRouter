@@ -18,7 +18,12 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    fs.rmSync(tempDirs.pop()!, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 50,
+    });
   }
 });
 
@@ -165,5 +170,126 @@ describe("Setup TUI config generation, preview, backup, and non-interactive flow
     expect(tuiRes.writtenPath).toBe(smokeTarget);
     const loadedSmoke = loadConfig(smokeTarget);
     expect(loadedSmoke.config.providers.acp?.acpProfiles).toEqual(["agy", "agy2"]);
+
+    // Case-insensitive env keys (common on Windows) and multi-vendor env detection
+    const winEnvDisc = await discoverEnvironment({
+      probeLive: false,
+      binDir,
+      homeDir: dir,
+      env: {
+        gemini_api_key: "lower-key",
+        openai_api_key: "lower-oa",
+        DEEPSEEK_API_KEY: "ds-key",
+        OPENROUTER_API_KEY: "or-key",
+        GROQ_API_KEY: "gq-key",
+      },
+    });
+    expect(winEnvDisc.envKeys.geminiKeyCount).toBe(1);
+    expect(winEnvDisc.envKeys.geminiKeyNames).toEqual(["gemini_api_key"]);
+    expect(winEnvDisc.envKeys.hasOpenAI).toBe(true);
+    expect(winEnvDisc.envKeys.providers.deepseek.configured).toBe(true);
+    expect(winEnvDisc.envKeys.providers.openrouter.configured).toBe(true);
+    expect(winEnvDisc.envKeys.providers.groq.configured).toBe(true);
+
+    // local-cloud, multi-api, and custom endpoint presets generate schema-valid configs + priors
+    const localCloud = buildConfigFromWizardAnswers({
+      preset: "local-cloud",
+      acpProfiles: [],
+      defaultProfile: "auto:quality",
+      autoCalibrate: true,
+      cascadeVerifyEnabled: true,
+      allowSelfAnswer: true,
+      host: "127.0.0.1",
+      port: 4000,
+      includeCodingSpecialist: true,
+    });
+    expect(localCloud.config.providers.ollama).toBeDefined();
+    expect(localCloud.config.providers.openrouter).toBeDefined();
+    expect(localCloud.config.providers.deepseek).toBeDefined();
+    expect(localCloud.config.tiers.standard[0]).toMatchObject({
+      provider: "ollama",
+      model: "qwen3.5:9b",
+    });
+
+    const multiApi = buildConfigFromWizardAnswers({
+      preset: "multi-api",
+      acpProfiles: [],
+      enabledProviders: ["groq", "openrouter", "anthropic", "deepseek"],
+      defaultProfile: "auto:balanced",
+      autoCalibrate: true,
+      cascadeVerifyEnabled: true,
+      allowSelfAnswer: true,
+      host: "127.0.0.1",
+      port: 4000,
+      includeCodingSpecialist: true,
+    });
+    expect(multiApi.config.providers.groq).toBeDefined();
+    expect(multiApi.config.providers.openrouter).toBeDefined();
+    expect(multiApi.config.providers.anthropic).toBeDefined();
+    expect(multiApi.config.providers.deepseek).toBeDefined();
+
+    const customMulti = buildConfigFromWizardAnswers({
+      preset: "custom",
+      acpProfiles: [],
+      enabledProviders: ["ollama", "deepseek"],
+      customProviders: [
+        {
+          id: "azure-prod",
+          type: "openai",
+          baseUrl: "https://my-res.openai.azure.com/openai/deployments/gpt4",
+          apiKeyEnvVar: "AZURE_OPENAI_API_KEY",
+          authHeader: "api-key",
+          authPrefix: "",
+          queryParams: { "api-version": "2024-10-21" },
+          models: ["gpt-4.1"],
+        },
+      ],
+      customTiers: {
+        tier1: { provider: "ollama", model: "qwen3.5:9b" },
+        tier2: { provider: "deepseek", model: "deepseek-chat" },
+        tier3: { provider: "azure-prod", model: "gpt-4.1" },
+      },
+      tierLayout: "3tier-b",
+      classifierMode: "heuristic-only",
+      authToken: "custom-secret-token",
+      defaultProfile: "auto",
+      autoCalibrate: true,
+      cascadeVerifyEnabled: true,
+      allowSelfAnswer: true,
+      host: "0.0.0.0",
+      port: 4555,
+      includeCodingSpecialist: true,
+    });
+    expect(customMulti.config.decisionModel.apiKeys).toEqual([]);
+    expect(customMulti.config.decisionModel.allowSelfAnswer).toBe(false);
+    expect(customMulti.config.server.authToken).toBe("custom-secret-token");
+    expect(customMulti.config.providers["azure-prod"]).toMatchObject({
+      type: "openai",
+      authHeader: "api-key",
+      queryParams: { "api-version": "2024-10-21" },
+    });
+    expect(customMulti.config.tiers.trivial[0].model).toBe("qwen3.5:9b");
+    expect(customMulti.config.tiers.standard[0].model).toBe("deepseek-chat");
+    expect(customMulti.config.tiers.complex[0].model).toBe("gpt-4.1");
+
+    const customCal = new AutoCalibrator(customMulti.config).getEffectiveThresholds(
+      "auto",
+      customMulti.config.profiles.auto,
+    );
+    expect(customCal.standardRiskThreshold).toBeLessThan(customCal.highRiskThreshold);
+
+    const previewMulti = renderSetupPreview(customMulti.config, {
+      preset: "custom",
+      acpProfiles: [],
+      defaultProfile: "auto",
+      autoCalibrate: true,
+      cascadeVerifyEnabled: true,
+      allowSelfAnswer: false,
+      host: "0.0.0.0",
+      port: 4555,
+      includeCodingSpecialist: true,
+    });
+    expect(previewMulti).toContain("heuristic-only");
+    expect(previewMulti).toContain("azure-prod(openai)");
   });
 });

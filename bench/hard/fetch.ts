@@ -50,7 +50,11 @@ function getPythonStdlibSet(): Set<string> {
     "dataclasses", "contextlib", "argparse", "logging", "warnings", "inspect",
     "traceback", "math", "cmath", "array", "queue", "multiprocessing", "concurrent",
   ]);
-  for (const py of [".venv-bench/bin/python", "python3"]) {
+  const pyCandidates =
+    process.platform === "win32"
+      ? [path.join(".venv-bench", "Scripts", "python.exe"), "python", "python3"]
+      : [path.join(".venv-bench", "bin", "python"), "python3", "python"];
+  for (const py of pyCandidates) {
     try {
       const abs = py.startsWith(".") ? path.resolve(py) : py;
       const out = execFileSync(

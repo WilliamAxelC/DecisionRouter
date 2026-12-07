@@ -1,0 +1,116 @@
+name: CI (Ubuntu + Windows)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} (Node 22)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Run test suite
+        run: pnpm test
+
+      - name: Real OS E2E CLI & Daemon Smoke Test (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmpDir = Join-Path $env:TEMP "dr-ci-smoke"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $cfg = Join-Path $tmpDir "config.yaml"
+
+          node dist/cli.js setup --non-interactive --preset gemini-free --no-probe --config $cfg
+          node dist/cli.js test-route "What is 2+2?" --config $cfg
+          node dist/cli.js start --daemon --config $cfg --port 4321
+
+          try {
+            $statusRaw = node dist/cli.js status --config $cfg --json
+            Write-Host $statusRaw
+            $status = $statusRaw | ConvertFrom-Json
+            if ($status.state -ne 'running' -or -not $status.health.ok) {
+              throw "Expected daemon running & healthy, got: $statusRaw"
+            }
+
+            $health = Invoke-RestMethod -Uri "http://127.0.0.1:4321/health"
+            if (-not $health.ok) { throw "Health endpoint check failed" }
+            $models = Invoke-RestMethod -Uri "http://127.0.0.1:4321/v1/models"
+            if (-not $models.data) { throw "Models endpoint check failed" }
+            $dash = Invoke-WebRequest -Uri "http://127.0.0.1:4321/_router" -UseBasicParsing
+            if ($dash.StatusCode -ne 200) { throw "Dashboard endpoint check failed" }
+
+            node dist/cli.js logs --config $cfg --lines 20
+            node dist/cli.js restart --config $cfg --port 4321
+          } finally {
+            node dist/cli.js stop --config $cfg
+          }
+
+          $finalRaw = node dist/cli.js status --config $cfg --json
+          Write-Host $finalRaw
+          $final = $finalRaw | ConvertFrom-Json
+          if ($final.state -ne 'stopped') {
+            throw "Expected daemon stopped, got: $finalRaw"
+          }
+          Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+
+      - name: Real OS E2E CLI & Daemon Smoke Test (Ubuntu Bash)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR=$(mktemp -d)
+          CFG="$TMP_DIR/config.yaml"
+          trap 'node dist/cli.js stop --config "$CFG" >/dev/null 2>&1 || true; rm -rf "$TMP_DIR"' EXIT
+
+          node dist/cli.js setup --non-interactive --preset gemini-free --no-probe --config "$CFG"
+          node dist/cli.js test-route "What is 2+2?" --config "$CFG"
+          node dist/cli.js start --daemon --config "$CFG" --port 4321
+
+          STATUS_JSON=$(node dist/cli.js status --config "$CFG" --json)
+          echo "$STATUS_JSON"
+          node -e "const s = JSON.parse(process.argv[1]); if (s.state !== 'running' || !s.health?.ok) process.exit(1);" "$STATUS_JSON"
+
+          node -e "Promise.all([
+            fetch('http://127.0.0.1:4321/health').then(r => { if (!r.ok) throw new Error('health'); }),
+            fetch('http://127.0.0.1:4321/v1/models').then(r => { if (!r.ok) throw new Error('models'); }),
+            fetch('http://127.0.0.1:4321/_router').then(r => { if (!r.ok) throw new Error('dashboard'); }),
+          ]).catch(e => { console.error(e); process.exit(1); })"
+
+          node dist/cli.js logs --config "$CFG" --lines 20
+          node dist/cli.js restart --config "$CFG" --port 4321
+          node dist/cli.js stop --config "$CFG"
+
+          FINAL_JSON=$(node dist/cli.js status --config "$CFG" --json)
+          echo "$FINAL_JSON"
+          node -e "const s = JSON.parse(process.argv[1]); if (s.state !== 'stopped') process.exit(1);" "$FINAL_JSON"

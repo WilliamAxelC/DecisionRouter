@@ -10,7 +10,16 @@ import { DecisionStore } from "./storage/db.js";
 export * from "./types/ir.js";
 export * from "./config/schema.js";
 export * from "./config/loader.js";
-export { AutoCalibrator } from "./router/auto-calibrator.js";
+export {
+  AutoCalibrator,
+  computeColdStartPrior,
+  estimateModelStrength,
+  resolveTierLadder,
+} from "./router/auto-calibrator.js";
+export {
+  CALIBRATION_PROBES,
+  runActiveCalibration,
+} from "./router/calibration-suite.js";
 export { DecisionEngine } from "./router/engine.js";
 export { DecisionStore, type CalibrationRecord } from "./storage/db.js";
 export { createApp } from "./server.js";
@@ -19,6 +28,7 @@ export function startRouterServer(overrides?: {
   configPath?: string;
   host?: string;
   port?: number;
+  shutdownToken?: string;
 }) {
   const loaded = loadConfig(overrides?.configPath);
   const config: RouterConfig = loaded.config;
@@ -39,9 +49,61 @@ export function startRouterServer(overrides?: {
 
   const store = new DecisionStore(config.server.dbPath);
   const engine = new DecisionEngine(config, store);
-  const app = createApp({ config, engine, store });
+  const shutdownToken =
+    overrides?.shutdownToken ??
+    (process.env.ROUTER_SHUTDOWN_TOKEN?.trim() || undefined);
 
-  const server = serve(
+  let server: ReturnType<typeof serve>;
+  let shuttingDown = false;
+  let exited = false;
+
+  const finalizeExit = () => {
+    if (exited) return;
+    exited = true;
+    try {
+      store.close();
+    } catch {
+      // ignore close errors on exit
+    }
+    process.exit(0);
+  };
+
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer = setTimeout(finalizeExit, 500);
+    forceTimer.unref();
+
+    try {
+      const acpAdapter = getUpstreamAdapter("acp");
+      if (acpAdapter instanceof AcpAdapter) {
+        acpAdapter.shutdown();
+      }
+    } catch {
+      // ignore adapter shutdown errors
+    }
+
+    if (server) {
+      server.close(finalizeExit);
+      if (
+        "closeIdleConnections" in server &&
+        typeof server.closeIdleConnections === "function"
+      ) {
+        server.closeIdleConnections();
+      }
+    } else {
+      finalizeExit();
+    }
+  };
+
+  const app = createApp({
+    config,
+    engine,
+    store,
+    ...(shutdownToken ? { shutdownToken, onShutdown: shutdown } : {}),
+  });
+
+  server = serve(
     {
       fetch: app.fetch,
       hostname: config.server.host,
@@ -58,17 +120,27 @@ export function startRouterServer(overrides?: {
     },
   );
 
-  const shutdown = () => {
-    const acpAdapter = getUpstreamAdapter("acp");
-    if (acpAdapter instanceof AcpAdapter) {
-      acpAdapter.shutdown();
+  server.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(
+        `[DecisionRouter] Port ${config.server.port} on ${config.server.host} is already in use.`,
+      );
+    } else {
+      console.error(`[DecisionRouter] Server error: ${err.message}`);
     }
-    server.close();
-    store.close();
-    process.exit(0);
-  };
+    try {
+      store.close();
+    } catch {
+      // ignore
+    }
+    process.exit(1);
+  });
+
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  if (process.platform === "win32") {
+    process.on("SIGBREAK", shutdown);
+  }
 
-  return { server, store, engine, config };
+  return { server, store, engine, config, shutdown };
 }

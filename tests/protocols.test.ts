@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import http from "node:http";
+import { afterEach, describe, expect, it } from "vitest";
+import { RouterConfigSchema } from "../src/config/schema.js";
 import {
   formatAnthropicResponse,
   formatAnthropicStream,
@@ -10,13 +12,45 @@ import {
   parseOpenAIRequest,
 } from "../src/protocols/openai.js";
 import { parseSseStream } from "../src/protocols/sse.js";
-import { toAnthropicRequestBody } from "../src/providers/anthropic-adapter.js";
+import {
+  AnthropicAdapter,
+  toAnthropicRequestBody,
+} from "../src/providers/anthropic-adapter.js";
+import { joinUrl } from "../src/providers/base.js";
 import {
   fromGeminiResponse,
   toGeminiRequestBody,
 } from "../src/providers/gemini-adapter.js";
-import { toOpenAIRequestBody } from "../src/providers/openai-adapter.js";
+import {
+  fromOpenAIResponse,
+  OpenAIAdapter,
+  toOpenAIRequestBody,
+} from "../src/providers/openai-adapter.js";
 import type { CanonicalStreamEvent } from "../src/types/ir.js";
+
+const serversToClose: http.Server[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    serversToClose.splice(0).map(
+      (s) => new Promise<void>((resolve) => s.close(() => resolve())),
+    ),
+  );
+});
+
+async function startHttpServer(
+  handler: (req: http.IncomingMessage, body: string, res: http.ServerResponse) => void,
+): Promise<string> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => handler(req, Buffer.concat(chunks).toString("utf8"), res));
+  });
+  serversToClose.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address() as { port: number };
+  return `http://127.0.0.1:${addr.port}`;
+}
 
 describe("Cross-protocol translation", () => {
   it("translates OpenAI request -> Canonical -> Anthropic & Gemini with tool_use/tool_result mapping", () => {
@@ -329,5 +363,167 @@ describe("Cross-protocol translation", () => {
     }
     expect(oaPayloads[oaPayloads.length - 1]).toBe("[DONE]");
     expect(oaPayloads.some((d) => d.includes('"finish_reason":"tool_calls"'))).toBe(true);
+  });
+
+  it("supports Azure queryParams, reasoning_effort/max_completion_tokens, reasoning_content, extraBody, and multi-key failover", async () => {
+    expect(
+      joinUrl(
+        "https://res.openai.azure.com/openai/deployments/gpt4?foo=bar",
+        "/chat/completions",
+        { "api-version": "2024-10-21" },
+      ),
+    ).toBe(
+      "https://res.openai.azure.com/openai/deployments/gpt4/chat/completions?foo=bar&api-version=2024-10-21",
+    );
+
+    const req = parseOpenAIRequest({
+      model: "auto",
+      max_tokens: 512,
+      stream: true,
+      messages: [{ role: "user", content: "Reason step by step" }],
+    });
+    req.thinkingLevel = "HIGH";
+
+    const legacyCfg = RouterConfigSchema.parse({
+      providers: {
+        custom: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:8000/v1",
+          includeStreamUsage: false,
+          supportsReasoningEffort: true,
+          extraBody: { enable_thinking: true },
+        },
+      },
+    }).providers.custom;
+
+    const o3Body = toOpenAIRequestBody(req, "o4-mini", legacyCfg);
+    expect(o3Body.max_completion_tokens).toBe(512);
+    expect(o3Body.max_tokens).toBeUndefined();
+    expect(o3Body.reasoning_effort).toBe("high");
+    expect(o3Body.stream_options).toBeUndefined();
+    expect(o3Body.enable_thinking).toBe(true);
+
+    // Non-streaming reasoning_content (DeepSeek/OpenRouter/vLLM) maps cleanly to thinking block
+    const dsCanonical = fromOpenAIResponse(
+      {
+        id: "ds_1",
+        model: "deepseek-reasoner",
+        choices: [
+          {
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              reasoning_content: "checking modular inverse...",
+              content: "67",
+            },
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 20 },
+      },
+      "deepseek-reasoner",
+    );
+    expect(dsCanonical.content).toEqual([
+      { type: "thinking", thinking: "checking modular inverse...", provider: "openai" },
+      { type: "text", text: "67" },
+    ]);
+
+    // Multi-key failover + custom Azure authHeader + queryParams
+    const seenOpenAI: Array<{ url: string; auth?: string; apiKey?: string }> = [];
+    const oaUrl = await startHttpServer((httpReq, _bodyStr, res) => {
+      seenOpenAI.push({
+        url: httpReq.url ?? "",
+        auth: httpReq.headers["authorization"] as string | undefined,
+        apiKey: httpReq.headers["api-key"] as string | undefined,
+      });
+      if (httpReq.headers["api-key"] === "key-bad") {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end('{"error":"rate_limited"}');
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "az_1",
+          model: "gpt-4.1",
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 5, completion_tokens: 1 },
+        }),
+      );
+    });
+
+    const oaAdapter = new OpenAIAdapter();
+    const azureCfg = RouterConfigSchema.parse({
+      providers: {
+        azure: {
+          type: "openai",
+          baseUrl: oaUrl,
+          apiKeys: ["key-bad", "key-good"],
+          authHeader: "api-key",
+          authPrefix: "",
+          queryParams: { "api-version": "2024-10-21" },
+        },
+      },
+    }).providers.azure;
+
+    const oaRes = await oaAdapter.send(
+      parseOpenAIRequest({ model: "auto", messages: [{ role: "user", content: "hi" }] }),
+      "azure",
+      azureCfg,
+      "gpt-4.1",
+    );
+    expect(oaRes.kind).toBe("response");
+    expect(seenOpenAI).toHaveLength(2);
+    expect(seenOpenAI[1].url).toBe("/chat/completions?api-version=2024-10-21");
+    expect(seenOpenAI[1].apiKey).toBe("key-good");
+    expect(seenOpenAI[1].auth).toBeUndefined();
+
+    // Anthropic multi-key failover + custom Bearer authHeader + extraBody
+    const seenAnt: Array<{ auth?: string; bodyExtra?: unknown }> = [];
+    const antUrl = await startHttpServer((httpReq, bodyStr, res) => {
+      const parsed = JSON.parse(bodyStr) as Record<string, unknown>;
+      seenAnt.push({
+        auth: httpReq.headers["authorization"] as string | undefined,
+        bodyExtra: parsed.metadata,
+      });
+      if (httpReq.headers["authorization"] === "Bearer ant-1") {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end('{"error":"quota"}');
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_ok",
+          model: "claude-sonnet-4-6",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 5, output_tokens: 1 },
+        }),
+      );
+    });
+
+    const antAdapter = new AnthropicAdapter();
+    const antProxyCfg = RouterConfigSchema.parse({
+      providers: {
+        ant_proxy: {
+          type: "anthropic",
+          baseUrl: antUrl,
+          apiKeys: ["ant-1", "ant-2"],
+          authHeader: "authorization",
+          extraBody: { metadata: { user_id: "u1" } },
+        },
+      },
+    }).providers.ant_proxy;
+
+    const antRes = await antAdapter.send(
+      parseOpenAIRequest({ model: "auto", messages: [{ role: "user", content: "hi" }] }),
+      "ant_proxy",
+      antProxyCfg,
+      "claude-sonnet-4-6",
+    );
+    expect(antRes.kind).toBe("response");
+    expect(seenAnt).toHaveLength(2);
+    expect(seenAnt[1].auth).toBe("Bearer ant-2");
+    expect(seenAnt[1].bodyExtra).toEqual({ user_id: "u1" });
   });
 });

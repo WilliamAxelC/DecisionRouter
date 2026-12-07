@@ -1,0 +1,776 @@
+import type { ProfileConfig, RouterConfig } from "../config/schema.js";
+import type { UpstreamResult } from "../providers/base.js";
+import { getUpstreamAdapter } from "../providers/registry.js";
+import type { CalibrationRecord, DecisionStore } from "../storage/db.js";
+import type { BaseTier, CandidateRef, CanonicalRequest } from "../types/ir.js";
+import {
+  AutoCalibrator,
+  type CalibrationBoundary,
+  type CalibrationSample,
+  formatCandidateKey,
+  resolveTierLadder,
+  type TierPairInfo,
+} from "./auto-calibrator.js";
+import { extractFeatures } from "./features.js";
+import { GeminiDecisionClassifier } from "./gemini-classifier.js";
+
+export interface CalibrationProbe {
+  id: string;
+  band: BaseTier;
+  fallbackRiskScore: number;
+  prompt: string;
+  responseFormat?: { type: "json_object" };
+  expectedHint: string;
+  grade: (responseText: string) => boolean;
+}
+
+export interface ProbeOutcome {
+  probeId: string;
+  band: BaseTier;
+  riskScore: number;
+  passed: boolean;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface ModelCalibrationSummary {
+  candidateKey: string;
+  roles: string[];
+  passed: number;
+  total: number;
+  errors: number;
+  accuracyPct: number;
+  avgLatencyMs: number;
+  byBand: Record<BaseTier, { passed: number; total: number }>;
+}
+
+export interface ProfileCalibrationSummary {
+  profile: string;
+  before: {
+    standardRiskThreshold?: number;
+    highRiskThreshold: number;
+    frontierRiskThreshold?: number;
+  };
+  after: {
+    standardRiskThreshold?: number;
+    highRiskThreshold: number;
+    frontierRiskThreshold?: number;
+  };
+  boundaries: CalibrationRecord[];
+  skippedBoundaries: Array<{ boundary: CalibrationBoundary; reason: string }>;
+}
+
+export interface ActiveCalibrationReport {
+  probesEvaluated: number;
+  usedClassifier: boolean;
+  dryRun: boolean;
+  models: ModelCalibrationSummary[];
+  profiles: ProfileCalibrationSummary[];
+}
+
+export interface CalibrationProgressEvent {
+  phase: "classify" | "probe" | "solve";
+  candidateKey?: string;
+  probeId?: string;
+  completed: number;
+  total: number;
+}
+
+export interface RunActiveCalibrationOptions {
+  config: RouterConfig;
+  store?: DecisionStore;
+  calibrator?: AutoCalibrator;
+  profileNames?: string[];
+  concurrency?: number;
+  useClassifier?: boolean;
+  dryRun?: boolean;
+  probes?: CalibrationProbe[];
+  onProgress?: (ev: CalibrationProgressEvent) => void;
+}
+
+function stripCodeFences(text: string): string {
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  return (fenced ? fenced[1] : trimmed).trim();
+}
+
+export function extractFinalInteger(text: string): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (/^-?\d+$/.test(trimmed)) {
+    return Number(trimmed);
+  }
+  const boxed = trimmed.match(/\\boxed\{\s*(-?\d+)\s*\}/);
+  if (boxed) {
+    return Number(boxed[1]);
+  }
+  const labeled = trimmed.match(
+    /(?:final\s+answer|answer|result|output|total|value)\s*(?:is|=|:)\s*\*{0,2}(-?\d+)\*{0,2}/i,
+  );
+  if (labeled) {
+    return Number(labeled[1]);
+  }
+  const allInts = [...trimmed.matchAll(/(?<![A-Za-z0-9_.])-?\d+(?![A-Za-z0-9_.])/g)];
+  if (allInts.length === 0) return null;
+  return Number(allInts[allInts.length - 1][0]);
+}
+
+function parseJsonValue(text: string): unknown {
+  const unwrapped = stripCodeFences(text);
+  try {
+    return JSON.parse(unwrapped);
+  } catch {
+    const objStart = unwrapped.indexOf("{");
+    const objEnd = unwrapped.lastIndexOf("}");
+    if (objStart >= 0 && objEnd > objStart) {
+      try {
+        return JSON.parse(unwrapped.slice(objStart, objEnd + 1));
+      } catch {
+        // continue
+      }
+    }
+    const arrStart = unwrapped.indexOf("[");
+    const arrEnd = unwrapped.lastIndexOf("]");
+    if (arrStart >= 0 && arrEnd > arrStart) {
+      try {
+        return JSON.parse(unwrapped.slice(arrStart, arrEnd + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+export const CALIBRATION_PROBES: CalibrationProbe[] = [
+  // Trivial band (0.06 - 0.18)
+  {
+    id: "triv-01",
+    band: "trivial",
+    fallbackRiskScore: 0.06,
+    prompt: "What is the chemical symbol for gold? Reply with only the symbol.",
+    expectedHint: "Au",
+    grade: (text) => /\bAu\b/.test(text.trim()),
+  },
+  {
+    id: "triv-02",
+    band: "trivial",
+    fallbackRiskScore: 0.09,
+    prompt:
+      'Return valid JSON only with keys "status" set to "ok" and "code" set to 200. No markdown or extra keys.',
+    responseFormat: { type: "json_object" },
+    expectedHint: '{"status":"ok","code":200}',
+    grade: (text) => {
+      const val = parseJsonValue(text);
+      if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+      const rec = val as Record<string, unknown>;
+      return (
+        Object.keys(rec).length === 2 &&
+        rec.status === "ok" &&
+        rec.code === 200
+      );
+    },
+  },
+  {
+    id: "triv-03",
+    band: "trivial",
+    fallbackRiskScore: 0.12,
+    prompt: "Compute (18 + 24) / 6. Reply with only the integer.",
+    expectedHint: "7",
+    grade: (text) => extractFinalInteger(text) === 7,
+  },
+  {
+    id: "triv-04",
+    band: "trivial",
+    fallbackRiskScore: 0.15,
+    prompt:
+      'Convert the comma-separated list "red, green, blue" into a JSON array of uppercase strings. Return ONLY the JSON array.',
+    expectedHint: '["RED","GREEN","BLUE"]',
+    grade: (text) => {
+      const val = parseJsonValue(text);
+      return (
+        Array.isArray(val) &&
+        val.length === 3 &&
+        val[0] === "RED" &&
+        val[1] === "GREEN" &&
+        val[2] === "BLUE"
+      );
+    },
+  },
+  {
+    id: "triv-05",
+    band: "trivial",
+    fallbackRiskScore: 0.18,
+    prompt:
+      "What does len('DecisionRouter') evaluate to in Python? Reply with only the integer.",
+    expectedHint: "14",
+    grade: (text) => extractFinalInteger(text) === 14,
+  },
+
+  // Standard band (0.24 - 0.48)
+  {
+    id: "std-01",
+    band: "standard",
+    fallbackRiskScore: 0.24,
+    prompt:
+      "Trace this Python snippet and give the final printed value (reply with only the integer):\nxs = [2, 5, 1, 8, 3]\nys = [x * 2 for x in xs if x % 2 == 1]\nprint(sum(ys))",
+    expectedHint: "18",
+    grade: (text) => extractFinalInteger(text) === 18,
+  },
+  {
+    id: "std-02",
+    band: "standard",
+    fallbackRiskScore: 0.3,
+    prompt:
+      "Given table orders(id, customer, amount) with rows (1,'A',40), (2,'B',25), (3,'A',35), (4,'B',60), (5,'C',120): what integer does SELECT MAX(total) FROM (SELECT SUM(amount) AS total FROM orders GROUP BY customer HAVING COUNT(*) >= 2); return? Reply with only the integer.",
+    expectedHint: "85",
+    grade: (text) => extractFinalInteger(text) === 85,
+  },
+  {
+    id: "std-03",
+    band: "standard",
+    fallbackRiskScore: 0.36,
+    prompt:
+      "Compute (0b10110 ^ 0b01101) + (25 & 14) in decimal, where ^ is bitwise XOR and & is bitwise AND. Reply with only the integer.",
+    expectedHint: "35",
+    grade: (text) => extractFinalInteger(text) === 35,
+  },
+  {
+    id: "std-04",
+    band: "standard",
+    fallbackRiskScore: 0.42,
+    prompt:
+      'Return ONLY a JSON object matching {"primes": [<all prime numbers between 10 and 20 in ascending order>], "sum": <integer sum of those primes>}. No markdown.',
+    responseFormat: { type: "json_object" },
+    expectedHint: '{"primes":[11,13,17,19],"sum":60}',
+    grade: (text) => {
+      const val = parseJsonValue(text);
+      if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+      const rec = val as Record<string, unknown>;
+      return (
+        Array.isArray(rec.primes) &&
+        rec.primes.length === 4 &&
+        rec.primes[0] === 11 &&
+        rec.primes[1] === 13 &&
+        rec.primes[2] === 17 &&
+        rec.primes[3] === 19 &&
+        rec.sum === 60
+      );
+    },
+  },
+  {
+    id: "std-05",
+    band: "standard",
+    fallbackRiskScore: 0.48,
+    prompt:
+      "What does this JavaScript code print? Reply with ONLY the comma-separated numbers:\nconst fns = [];\nfor (var i = 0; i < 3; i++) fns.push(() => i);\nfor (let j = 0; j < 2; j++) fns.push(() => j);\nconsole.log(fns.map(f => f()).join(','));",
+    expectedHint: "3,3,3,0,1",
+    grade: (text) => /3\s*,\s*3\s*,\s*3\s*,\s*0\s*,\s*1/.test(text),
+  },
+
+  // Complex band (0.55 - 0.76)
+  {
+    id: "cpx-01",
+    band: "complex",
+    fallbackRiskScore: 0.55,
+    prompt:
+      "What integer does this Python code print? Reply with only the integer.\nfrom functools import lru_cache\n@lru_cache(None)\ndef f(n):\n    if n <= 1: return 1\n    return f(n - 1) + 2 * f(n - 2) - (n % 2)\nprint(f(6))",
+    expectedHint: "37",
+    grade: (text) => extractFinalInteger(text) === 37,
+  },
+  {
+    id: "cpx-02",
+    band: "complex",
+    fallbackRiskScore: 0.61,
+    prompt:
+      "Find the smallest positive integer x such that 7*x ≡ 5 (mod 29) and x ≡ 3 (mod 4). Reply with only the integer.",
+    expectedHint: "67",
+    grade: (text) => extractFinalInteger(text) === 67,
+  },
+  {
+    id: "cpx-03",
+    band: "complex",
+    fallbackRiskScore: 0.67,
+    prompt:
+      "How many binary strings of length 7 have NO two adjacent 1s AND contain at least two 1s? Reply with only the integer.",
+    expectedHint: "26",
+    grade: (text) => extractFinalInteger(text) === 26,
+  },
+  {
+    id: "cpx-04",
+    band: "complex",
+    fallbackRiskScore: 0.72,
+    prompt:
+      "What integer does this Python code print? Reply with only the integer.\ndef g(x, acc=[]):\n    acc = acc + [x]\n    return acc\ndef h(x, acc=[]):\n    acc.append(x)\n    return sum(acc)\na = g(2)\nb = g(4, a)\nprint(len(b) * 10 + h(3) + h(5) - len(g(9)))",
+    expectedHint: "30",
+    grade: (text) => extractFinalInteger(text) === 30,
+  },
+  {
+    id: "cpx-05",
+    band: "complex",
+    fallbackRiskScore: 0.76,
+    prompt:
+      "0/1 knapsack: you have 6 items with (weight, value): (3, 7), (4, 9), (2, 5), (5, 12), (6, 13), (3, 6). Maximum bag capacity is 11. Find the maximum achievable total value. Reply with only the integer.",
+    expectedHint: "26",
+    grade: (text) => extractFinalInteger(text) === 26,
+  },
+
+  // Frontier band (0.81 - 0.94)
+  {
+    id: "frn-01",
+    band: "frontier",
+    fallbackRiskScore: 0.81,
+    prompt:
+      "A directed graph on nodes 0..5 has weighted edges (u->v: w): 0->1:10, 0->2:4, 1->3:9, 2->1:3, 2->4:14, 1->4:12, 3->5:15, 4->5:8, 3->4:2. You may traverse AT MOST ONE edge for cost 0 (all other traversed edges pay full weight). What is the minimum cost path from 0 to 5? Reply with only the integer.",
+    expectedHint: "12",
+    grade: (text) => extractFinalInteger(text) === 12,
+  },
+  {
+    id: "frn-02",
+    band: "frontier",
+    fallbackRiskScore: 0.85,
+    prompt: "Compute (3^2026 + 5^2026) mod 101. Reply with only the integer.",
+    expectedHint: "35",
+    grade: (text) => extractFinalInteger(text) === 35,
+  },
+  {
+    id: "frn-03",
+    band: "frontier",
+    fallbackRiskScore: 0.88,
+    prompt:
+      "Five suspects A, B, C, D, E: exactly TWO are guilty and three are innocent. Both guilty suspects lie, and all three innocent suspects tell the truth.\nA: 'C is innocent and E is guilty.'\nB: 'D is guilty.'\nC: 'A is innocent and at least one of B or D is guilty.'\nD: 'Exactly one of B and C is guilty.'\nE: 'B is innocent.'\nWhich two suspects are guilty? Reply with ONLY the two uppercase letters sorted alphabetically (e.g. AB).",
+    expectedHint: "BE",
+    grade: (text) =>
+      /(?<![A-Za-z])B(?:\s*(?:,|and|&)\s*|\s*)E(?![A-Za-z])/.test(text.trim()),
+  },
+  {
+    id: "frn-04",
+    band: "frontier",
+    fallbackRiskScore: 0.91,
+    prompt:
+      "Two players alternate removing 1, 3, or 4 stones from one of three piles of sizes (13, 18, 25); normal play (last player to move wins). How many distinct legal opening moves leave the first player in a forced winning position? Reply with only the integer.",
+    expectedHint: "3",
+    grade: (text) => extractFinalInteger(text) === 3,
+  },
+  {
+    id: "frn-05",
+    band: "frontier",
+    fallbackRiskScore: 0.94,
+    prompt:
+      "How many non-empty subsets of {1, 2, 3, 4, 5, 6, 7, 8, 9, 10} have element sum divisible by 5? Reply with only the integer.",
+    expectedHint: "207",
+    grade: (text) => extractFinalInteger(text) === 207,
+  },
+];
+
+async function extractResultText(result: UpstreamResult): Promise<string> {
+  if (result.kind === "response") {
+    return result.response.content
+      .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
+      .map((b) => b.text)
+      .join("\n");
+  }
+  const chunks: string[] = [];
+  for await (const ev of result.stream) {
+    if (ev.type === "text_delta") {
+      chunks.push(ev.text);
+    }
+  }
+  return chunks.join("");
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+}
+
+function buildProbeRequest(
+  probe: CalibrationProbe,
+  cand?: CandidateRef,
+): CanonicalRequest {
+  return {
+    protocol: "openai",
+    requestedModel: cand?.model ?? "auto",
+    messages: [
+      {
+        role: "user",
+        content: [{ type: "text", text: probe.prompt }],
+      },
+    ],
+    ...(probe.responseFormat ? { responseFormat: probe.responseFormat } : {}),
+    ...(cand?.thinkingLevel ? { thinkingLevel: cand.thinkingLevel } : {}),
+    temperature: 0,
+    maxTokens: 1024,
+    stream: false,
+    headers: {},
+  };
+}
+
+function readThresholdsSnapshot(
+  calibrator: AutoCalibrator,
+  profileName: string,
+  profile: ProfileConfig,
+) {
+  const eff = calibrator.getEffectiveThresholds(profileName, profile);
+  return {
+    ...(eff.standardState
+      ? { standardRiskThreshold: eff.standardRiskThreshold }
+      : {}),
+    highRiskThreshold: eff.highRiskThreshold,
+    ...(eff.frontierState
+      ? { frontierRiskThreshold: eff.frontierRiskThreshold }
+      : {}),
+  };
+}
+
+/**
+ * Runs active empirical calibration probes across every distinct model rung
+ * configured in the router's tier ladder and fits AutoCalibrator thresholds to
+ * measured pass/fail capabilities.
+ */
+export async function runActiveCalibration(
+  options: RunActiveCalibrationOptions,
+): Promise<ActiveCalibrationReport> {
+  const { config, store } = options;
+  const probes = options.probes ?? CALIBRATION_PROBES;
+  const dryRun = options.dryRun ?? false;
+  const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 2));
+  const useClassifier =
+    (options.useClassifier ?? true) && config.decisionModel.apiKeys.length > 0;
+
+  const targetProfileNames =
+    options.profileNames && options.profileNames.length > 0
+      ? options.profileNames
+      : [config.profiles.auto ? "auto" : Object.keys(config.profiles)[0]].filter(
+          (n): n is string => Boolean(n),
+        );
+
+  const activeProfiles = targetProfileNames.filter(
+    (name) => config.profiles[name]?.autoCalibrate,
+  );
+
+  const ladder = resolveTierLadder(config);
+  const candidateMap = new Map<
+    string,
+    { cand: CandidateRef; roles: Set<string> }
+  >();
+  const registerCand = (cand: CandidateRef | undefined, role: string) => {
+    if (!cand || !config.providers[cand.provider]) return;
+    const key = formatCandidateKey(cand);
+    const existing = candidateMap.get(key);
+    if (existing) {
+      existing.roles.add(role);
+    } else {
+      candidateMap.set(key, { cand, roles: new Set([role]) });
+    }
+  };
+
+  if (ladder.standardPair) {
+    registerCand(ladder.standardPair.lightCand, "standard.light");
+    registerCand(ladder.standardPair.smartCand, "standard.smart");
+  }
+  registerCand(ladder.highPair.lightCand, "high.light");
+  registerCand(ladder.highPair.smartCand, "high.smart");
+  if (ladder.frontierPair) {
+    registerCand(ladder.frontierPair.lightCand, "frontier.light");
+    registerCand(ladder.frontierPair.smartCand, "frontier.smart");
+  }
+
+  // 1. Assign probe risk scores (live gemini-decision-1 when enabled, deterministic prior otherwise)
+  const classifier = useClassifier ? new GeminiDecisionClassifier() : null;
+  const primaryProfile = activeProfiles[0] ?? "auto";
+  const riskScores = new Map<string, number>();
+  let usedClassifierCount = 0;
+
+  for (let i = 0; i < probes.length; i++) {
+    const probe = probes[i];
+    let score = probe.fallbackRiskScore;
+    if (classifier) {
+      const req = buildProbeRequest(probe);
+      const features = extractFeatures(req, config.decisionModel.maxContextChars);
+      try {
+        const res = await classifier.classify(
+          features,
+          primaryProfile,
+          config.decisionModel,
+          { allowSelfAnswer: false },
+        );
+        if (res?.riskScore !== undefined) {
+          score = res.riskScore;
+          usedClassifierCount++;
+        }
+      } catch {
+        // fallback cleanly to deterministic prior score
+      }
+    }
+    riskScores.set(probe.id, score);
+    options.onProgress?.({
+      phase: "classify",
+      probeId: probe.id,
+      completed: i + 1,
+      total: probes.length,
+    });
+  }
+
+  // 2. Execute probes across all distinct configured rung models
+  const outcomesByModel = new Map<string, Map<string, ProbeOutcome>>();
+  const jobs: Array<{ key: string; cand: CandidateRef; probe: CalibrationProbe }> = [];
+  for (const [key, entry] of candidateMap.entries()) {
+    outcomesByModel.set(key, new Map());
+    for (const probe of probes) {
+      jobs.push({ key, cand: entry.cand, probe });
+    }
+  }
+
+  let completedProbes = 0;
+  await runWithConcurrency(jobs, concurrency, async (job) => {
+    const providerCfg = config.providers[job.cand.provider];
+    const adapter = getUpstreamAdapter(providerCfg.type);
+    const req = buildProbeRequest(job.probe, job.cand);
+    const t0 = performance.now();
+    let passed = false;
+    let error: string | undefined;
+
+    try {
+      const result = await adapter.send(
+        req,
+        job.cand.provider,
+        providerCfg,
+        job.cand.model,
+      );
+      const text = await extractResultText(result);
+      passed = job.probe.grade(text);
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+
+    const latencyMs = Number((performance.now() - t0).toFixed(1));
+    outcomesByModel.get(job.key)!.set(job.probe.id, {
+      probeId: job.probe.id,
+      band: job.probe.band,
+      riskScore: riskScores.get(job.probe.id) ?? job.probe.fallbackRiskScore,
+      passed,
+      latencyMs,
+      ...(error ? { error } : {}),
+    });
+
+    completedProbes += 1;
+    options.onProgress?.({
+      phase: "probe",
+      candidateKey: job.key,
+      probeId: job.probe.id,
+      completed: completedProbes,
+      total: jobs.length,
+    });
+  });
+
+  // 3. Summarize per-model performance
+  const modelSummaries: ModelCalibrationSummary[] = [];
+  for (const [key, entry] of candidateMap.entries()) {
+    const outcomes = [...outcomesByModel.get(key)!.values()];
+    const byBand: Record<BaseTier, { passed: number; total: number }> = {
+      trivial: { passed: 0, total: 0 },
+      standard: { passed: 0, total: 0 },
+      complex: { passed: 0, total: 0 },
+      frontier: { passed: 0, total: 0 },
+    };
+    let passed = 0;
+    let errors = 0;
+    let totalLat = 0;
+    for (const o of outcomes) {
+      byBand[o.band].total += 1;
+      if (o.passed) {
+        passed += 1;
+        byBand[o.band].passed += 1;
+      }
+      if (o.error) errors += 1;
+      totalLat += o.latencyMs;
+    }
+    const total = outcomes.length;
+    modelSummaries.push({
+      candidateKey: key,
+      roles: [...entry.roles],
+      passed,
+      total,
+      errors,
+      accuracyPct: total > 0 ? Number(((passed / total) * 100).toFixed(1)) : 0,
+      avgLatencyMs: total > 0 ? Number((totalLat / total).toFixed(1)) : 0,
+      byBand,
+    });
+  }
+
+  // 4. Solve empirical thresholds per profile in order: high -> standard -> frontier
+  let workingCalibrator =
+    options.calibrator ?? new AutoCalibrator(config, dryRun ? undefined : store);
+  if (dryRun && store && !options.calibrator) {
+    // Seed an isolated dry-run calibrator without writing back to SQLite
+    workingCalibrator = new AutoCalibrator(config);
+    for (const rec of store.loadCalibrationStates()) {
+      (workingCalibrator as unknown as { states: Map<string, CalibrationRecord> }).states.set(
+        rec.pairKey,
+        { ...rec },
+      );
+    }
+  } else if (dryRun && options.calibrator) {
+    const cloned = new AutoCalibrator(config);
+    for (const rec of options.calibrator.getSnapshot()) {
+      (cloned as unknown as { states: Map<string, CalibrationRecord> }).states.set(
+        rec.pairKey,
+        { ...rec },
+      );
+    }
+    workingCalibrator = cloned;
+  }
+
+  const orderedBoundaries: Array<{ boundary: CalibrationBoundary; pair?: TierPairInfo }> = [
+    { boundary: "high", pair: ladder.highPair },
+    { boundary: "standard", pair: ladder.standardPair },
+    { boundary: "frontier", pair: ladder.frontierPair },
+  ];
+
+  const profileSummaries: ProfileCalibrationSummary[] = [];
+  const summaryByKey = new Map(modelSummaries.map((m) => [m.candidateKey, m]));
+
+  for (let i = 0; i < activeProfiles.length; i++) {
+    const profileName = activeProfiles[i];
+    const profile = config.profiles[profileName];
+    const before = readThresholdsSnapshot(workingCalibrator, profileName, profile);
+    const updatedBoundaries: CalibrationRecord[] = [];
+    const skippedBoundaries: Array<{ boundary: CalibrationBoundary; reason: string }> = [];
+
+    for (const item of orderedBoundaries) {
+      const pair = item.pair;
+      if (!pair || !pair.lightCand || !pair.smartCand) continue;
+      if (pair.lightKey === pair.smartKey) {
+        skippedBoundaries.push({
+          boundary: item.boundary,
+          reason: `Light and smart rungs resolve to identical model (${pair.lightKey})`,
+        });
+        continue;
+      }
+
+      const lightOutcomes = outcomesByModel.get(pair.lightKey);
+      const smartOutcomes = outcomesByModel.get(pair.smartKey);
+      const lightSummary = summaryByKey.get(pair.lightKey);
+      const smartSummary = summaryByKey.get(pair.smartKey);
+
+      if (!lightOutcomes || !smartOutcomes || !lightSummary || !smartSummary) {
+        skippedBoundaries.push({
+          boundary: item.boundary,
+          reason: `Missing provider config for ${pair.lightKey} or ${pair.smartKey}`,
+        });
+        continue;
+      }
+
+      if (
+        lightSummary.errors === lightSummary.total ||
+        smartSummary.errors === smartSummary.total
+      ) {
+        skippedBoundaries.push({
+          boundary: item.boundary,
+          reason: `Upstream unreachable on ${lightSummary.errors === lightSummary.total ? pair.lightKey : pair.smartKey} (${probes.length}/${probes.length} errors); kept prior threshold`,
+        });
+        continue;
+      }
+
+      const samples: CalibrationSample[] = probes.map((probe) => {
+        const lOut = lightOutcomes.get(probe.id)!;
+        const sOut = smartOutcomes.get(probe.id)!;
+        return {
+          riskScore: riskScores.get(probe.id) ?? probe.fallbackRiskScore,
+          lightPassed: lOut.passed,
+          smartPassed: sOut.passed,
+        };
+      });
+
+      const rec = workingCalibrator.calibrateBoundaryFromSamples({
+        profileName,
+        profile,
+        boundary: item.boundary,
+        samples,
+      });
+      if (rec) {
+        updatedBoundaries.push({ ...rec });
+      }
+    }
+
+    const after = readThresholdsSnapshot(workingCalibrator, profileName, profile);
+    profileSummaries.push({
+      profile: profileName,
+      before,
+      after,
+      boundaries: updatedBoundaries,
+      skippedBoundaries,
+    });
+
+    options.onProgress?.({
+      phase: "solve",
+      completed: i + 1,
+      total: activeProfiles.length,
+    });
+  }
+
+  return {
+    probesEvaluated: probes.length,
+    usedClassifier: usedClassifierCount > 0,
+    dryRun,
+    models: modelSummaries,
+    profiles: profileSummaries,
+  };
+}
+
+/**
+ * Formats an ActiveCalibrationReport for CLI terminal display.
+ */
+export function formatActiveCalibrationReport(
+  report: ActiveCalibrationReport,
+): string {
+  const lines: string[] = [
+    `DecisionRouter Active Calibration (${report.probesEvaluated} probes, classifier=${report.usedClassifier ? "gemini" : "fallback-prior"}, dryRun=${report.dryRun})`,
+    "",
+    "Model Probe Results:",
+  ];
+
+  for (const m of report.models) {
+    const bandStr = (["trivial", "standard", "complex", "frontier"] as BaseTier[])
+      .map((b) => `${b}=${m.byBand[b].passed}/${m.byBand[b].total}`)
+      .join(" ");
+    lines.push(
+      `  - ${m.candidateKey} [${m.roles.join(", ")}]: ${m.passed}/${m.total} (${m.accuracyPct}%) | ${m.avgLatencyMs}ms avg${m.errors > 0 ? ` | errors=${m.errors}` : ""} | ${bandStr}`,
+    );
+  }
+
+  lines.push("", "Calibrated Profile Thresholds:");
+  for (const p of report.profiles) {
+    const fmtThresh = (t: ProfileCalibrationSummary["after"]) =>
+      [
+        t.standardRiskThreshold !== undefined
+          ? `std=${t.standardRiskThreshold}`
+          : null,
+        `high=${t.highRiskThreshold}`,
+        t.frontierRiskThreshold !== undefined
+          ? `frontier=${t.frontierRiskThreshold}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+    lines.push(`  - ${p.profile}: ${fmtThresh(p.before)}  ->  ${fmtThresh(p.after)}`);
+    for (const s of p.skippedBoundaries) {
+      lines.push(`      [skipped ${s.boundary}] ${s.reason}`);
+    }
+  }
+
+  return lines.join("\n");
+}

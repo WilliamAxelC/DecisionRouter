@@ -29,6 +29,8 @@ export interface AppDependencies {
   config: RouterConfig;
   engine: DecisionEngine;
   store: DecisionStore;
+  shutdownToken?: string;
+  onShutdown?: () => void;
 }
 
 /**
@@ -62,6 +64,9 @@ function buildRouterHeaders(decision: RoutingDecision): Record<string, string> {
     "X-Router-Self-Handled": String(decision.selfHandled),
     ...(decision.riskScore !== undefined
       ? { "X-Router-Risk-Score": String(decision.riskScore) }
+      : {}),
+    ...(decision.effectiveStandardThreshold !== undefined
+      ? { "X-Router-Standard-Threshold": String(decision.effectiveStandardThreshold) }
       : {}),
     ...(decision.effectiveRiskThreshold !== undefined
       ? { "X-Router-Risk-Threshold": String(decision.effectiveRiskThreshold) }
@@ -171,9 +176,13 @@ export function createApp(deps: AppDependencies): Hono {
   const { config, engine, store } = deps;
   const app = new Hono();
 
-  // Optional bearer/x-api-key authentication (exempts /health)
+  // Optional bearer/x-api-key authentication (exempts /health and tokenized shutdown)
   app.use("*", async (c, next) => {
-    if (c.req.path === "/health" || !config.server.authToken) {
+    if (
+      c.req.path === "/health" ||
+      c.req.path === "/_router/api/shutdown" ||
+      !config.server.authToken
+    ) {
       return next();
     }
     const authHeader = c.req.header("authorization") ?? "";
@@ -315,6 +324,23 @@ export function createApp(deps: AppDependencies): Hono {
 
   app.post("/v1/chat/completions", (c) => handleLlmRequest("openai", c));
   app.post("/v1/messages", (c) => handleLlmRequest("anthropic", c));
+
+  if (deps.shutdownToken && deps.onShutdown) {
+    app.post("/_router/api/shutdown", (c) => {
+      const provided = c.req.header("x-router-shutdown-token") ?? "";
+      if (!timingSafeTokenEqual(provided, deps.shutdownToken!)) {
+        return c.json(
+          { error: { message: "Unauthorized", type: "auth_error" } },
+          401,
+        );
+      }
+      const timer = setTimeout(() => {
+        deps.onShutdown?.();
+      }, 25);
+      timer.unref();
+      return c.json({ ok: true, shuttingDown: true });
+    });
+  }
 
   if (config.server.dashboardEnabled) {
     app.get("/_router", (c) => c.html(renderDashboardHtml()));
