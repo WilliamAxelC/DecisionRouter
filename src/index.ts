@@ -43,6 +43,20 @@ export {
 export { DecisionEngine } from "./router/engine.js";
 export { DecisionStore, type CalibrationRecord } from "./storage/db.js";
 export { createApp } from "./server.js";
+export {
+  buildDiagnosticBundle,
+  exportDiagnosticBundleToFiles,
+  exportReportToFiles,
+  formatCalibrationMarkdown,
+  formatDecisionsCsv,
+  formatDiagnosticMarkdown,
+  listSavedReports,
+  readSavedReportFile,
+  redactLogLines,
+  sanitizeConfigForExport,
+  type DiagnosticBundle,
+  type SavedReportEntry,
+} from "./utils/report-export.js";
 
 export function startRouterServer(overrides?: {
   configPath?: string;
@@ -123,6 +137,7 @@ export function startRouterServer(overrides?: {
     config,
     engine,
     store,
+    configPath: loaded.configPath,
     ...(shutdownToken ? { shutdownToken, onShutdown: shutdown } : {}),
   });
 

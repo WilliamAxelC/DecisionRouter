@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadConfig } from "./config/loader.js";
@@ -36,6 +37,12 @@ import {
   EXTRA_ACP_AGENT_PRESETS,
 } from "./tui/setup-wizard.js";
 import { runSetupTui, type SetupPreset } from "./tui/setup.js";
+import {
+  buildDiagnosticBundle,
+  exportDiagnosticBundleToFiles,
+  formatDecisionsCsv,
+  formatDiagnosticMarkdown,
+} from "./utils/report-export.js";
 
 const BOOLEAN_CLI_FLAGS = new Set([
   "daemon",
@@ -106,6 +113,7 @@ Usage:
   decision-router calibrate [--config path] [--profile auto|all] [--concurrency 2] [--no-classifier] [--dry-run] [--reset] [--json]
   decision-router benchmark [--config path] [--preset fast|balanced|complete] [--mode router-only|ab-compare|routing-only] [--profile auto] [--concurrency 2] [--no-classifier] [--save|--no-save] [--json]
   decision-router probe-acp [preset|command|--all] [--args "..."] [--working-dir path] [--secret-dir path] [--cwd path] [--runtime-provider openai-env] [--timeout ms] [--json]
+  decision-router export [--config path] [--format bundle|json|md|csv] [--hours 24] [--limit 200] [--out path] [--json]
   decision-router stats [--hours 24] [--db path] [--config path]
   decision-router test-route "<prompt>" [--profile auto] [--config path]`);
 }
@@ -574,6 +582,97 @@ async function main() {
     }
     if (probeAll && !anySucceeded && targets.some((t) => t.foundOnDisk)) {
       process.exit(1);
+    }
+    return;
+  }
+
+  if (command === "export") {
+    const rawFormat = (flags.format ?? "bundle").toLowerCase();
+    if (
+      rawFormat !== "bundle" &&
+      rawFormat !== "json" &&
+      rawFormat !== "md" &&
+      rawFormat !== "csv"
+    ) {
+      console.error(
+        `Error: invalid --format '${rawFormat}'. Expected bundle, json, md, or csv.`,
+      );
+      process.exit(1);
+    }
+    const loaded = loadConfig(flags.config);
+    const baseDir = path.dirname(loaded.configPath);
+    const dbPath = path.isAbsolute(loaded.config.server.dbPath)
+      ? loaded.config.server.dbPath
+      : path.join(baseDir, loaded.config.server.dbPath);
+    const hours = flags.hours ? Number(flags.hours) : 24;
+    const limit = flags.limit ? Number(flags.limit) : 200;
+    const safeHours = Number.isFinite(hours) && hours > 0 ? hours : 24;
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(limit, 2000) : 200;
+
+    let stats = null;
+    let recentDecisions: ReturnType<DecisionStore["getRecentDecisions"]> = [];
+    let calibration: ReturnType<DecisionStore["loadCalibrationStates"]> = [];
+    if (fs.existsSync(dbPath)) {
+      const store = new DecisionStore(dbPath);
+      try {
+        stats = store.getStats(safeHours);
+        recentDecisions = store.getRecentDecisions(safeLimit);
+        calibration = store.loadCalibrationStates();
+      } finally {
+        store.close();
+      }
+    }
+
+    const daemonStatus = await getDaemonStatus({ configPath: loaded.configPath });
+    const daemonLogs = readDaemonLogs({ configPath: loaded.configPath, lines: 200 });
+    const bundle = buildDiagnosticBundle({
+      config: loaded.config,
+      daemonStatus,
+      stats,
+      recentDecisions,
+      calibration,
+      daemonLogs,
+    });
+
+    if (flags.out) {
+      const outPath = path.resolve(flags.out);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      const content =
+        rawFormat === "md" || outPath.endsWith(".md")
+          ? formatDiagnosticMarkdown(bundle)
+          : rawFormat === "csv" || outPath.endsWith(".csv")
+            ? formatDecisionsCsv(recentDecisions)
+            : JSON.stringify(bundle, null, 2);
+      fs.writeFileSync(outPath, content, "utf8");
+      if (flags.json === "true") {
+        console.log(JSON.stringify({ exported: outPath }, null, 2));
+      } else {
+        console.log(`Exported diagnostic report: ${outPath}`);
+      }
+      return;
+    }
+
+    if (rawFormat === "json") {
+      console.log(JSON.stringify(bundle, null, 2));
+      return;
+    }
+    if (rawFormat === "md") {
+      console.log(formatDiagnosticMarkdown(bundle));
+      return;
+    }
+    if (rawFormat === "csv") {
+      process.stdout.write(formatDecisionsCsv(recentDecisions));
+      return;
+    }
+
+    const saved = exportDiagnosticBundleToFiles(baseDir, bundle);
+    if (flags.json === "true") {
+      console.log(JSON.stringify(saved, null, 2));
+    } else {
+      console.log(`Exported DecisionRouter debug bundle to ${saved.dir}:`);
+      console.log(`  Markdown: ${saved.markdownPath}`);
+      console.log(`  JSON:     ${saved.jsonPath}`);
+      console.log(`  CSV:      ${saved.csvPath}`);
     }
     return;
   }

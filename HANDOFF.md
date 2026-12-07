@@ -3,9 +3,13 @@
 ## Last updated
 - Date: 2026-12-07
 - Agent/model: Antigravity
-- Branch @ commit: `main` (non-blocking 20-probe calibration with live progress, stratified Benchmark Suite in TUI & CLI, custom API provider/classifier options, and Client Model guidance across Dashboard, Snippets, and Setup Step 5)
+- Branch @ commit: `main` (TUI/Web/CLI debug & report exporting with secret redaction, non-blocking calibration/benchmark suite, custom APIs, and client model hints)
 
 ## Current state
+- **Report & Diagnostic Exporting (`src/utils/report-export.ts`, `src/tui/app.ts`, `src/server.ts`, `src/dashboard/ui.ts`, `src/cli.ts`)**:
+  - Any TUI report modal (`[e]`), `[1] Dashboard` (`[e]` **Export Debug Bundle**), and `[6] Logs` (`[e]` daemon logs / recent decisions) export `.md`, `.json`, and `.csv` files under `data/exports/` with automatic redaction (`sanitizeConfigForExport`, `redactLogLines`).
+  - Web dashboard (`/_router`) exposes `/_router/api/export` (`scope=bundle|stats|decisions|status|calibration`, `format=json|md|csv`), `/_router/api/reports`, and traversal-safe `/_router/api/reports/:category/:name`, with toolbar/card download buttons and an inline Saved Reports preview/download modal.
+  - CLI `decision-router export [--format bundle|json|md|csv] [--hours 24] [--limit 200] [--out path]` generates redacted debug bundles or streams JSON/Markdown/CSV.
 - **Non-Blocking Calibration & Benchmark Suite (`src/tui/app.ts`, `src/router/calibration-suite.ts`, `src/router/benchmark-suite.ts`, `src/cli.ts`)**:
   - 20-probe active calibration (`[c]` on Dashboard and after Setup Step 5) runs asynchronously in the background without freezing the TUI (`modalLock` unused), showing live phase, progress bar, pass/fail/error counts, current item, and recent events on Dashboard (`80x24` & `120x36`), in the status bar across all `[1-6]` tabs, and inside `[v]` live modal; supports `[K]` `AbortSignal` cancellation without writing partial thresholds to SQLite and `[X]` dismiss after completion.
   - Built-in 32-task stratified Benchmark Suite supports `fast` (8 tasks), `balanced` (16 tasks), and `complete` (32 tasks) presets across `router-only`, `ab-compare`, and `routing-only` modes with configurable profile, classifier toggle, concurrency, and `data/benchmarks/` JSON/Markdown artifact saving (`[b]` in TUI Dashboard or `decision-router benchmark` / `pnpm benchmark`).
@@ -39,8 +43,9 @@
 - Active calibration: `pnpm calibrate` (or `pnpm cli calibrate --profile all --dry-run`)
 - Benchmark suite: `pnpm benchmark -- --preset fast --mode router-only` (or `--preset complete --mode ab-compare`, `--mode routing-only`)
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
+- Export debug bundle: `pnpm cli export` (or `--format json|md|csv --out path`)
 - Standalone ACP model probe: `decision-router probe-acp noc-cowork` (or `gdeclaw`, `csio-codev`, `--all`, `--runtime-provider openai-env`, `--json`)
-- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `14/14` files / `77/77` tests passing)
+- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `15/15` files / `79/79` tests passing)
 
 ## Gotchas
 - Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` `Scripts\qwenpaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from qwenpaw.cli.main import cli; cli()"` and requires per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` + `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.

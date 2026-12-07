@@ -706,6 +706,7 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
       } else {
         expect(dashText).toContain("Model:  auto:quality");
       }
+      expect(dashText).toContain("Export Debug Bundle");
 
       // Switching tabs keeps live progress visible in global status bar
       state.tab = "logs";
@@ -787,6 +788,30 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
     const clfText = clfForm.map(stripAnsi).join("\n");
     expect(clfText).toContain("Custom API Classifier");
     expect(clfText).not.toContain("secret-val");
+
+    // Report info modal advertises export shortcut within 80x24 while help-overlay omits it
+    state.modal = {
+      kind: "info",
+      id: "calibration-report",
+      title: "Active Calibration Report",
+      lines: ["Model Probe Results:", "  gemini/gemini-2.5-flash: 18/20 (90%)"],
+      scroll: 0,
+      exportSlug: "calibration-report",
+    };
+    const reportModalFrame = renderTuiFrame(state, 80, 24);
+    expect(reportModalFrame.length).toBeLessThanOrEqual(24);
+    for (const line of reportModalFrame) expect(visibleLength(line)).toBeLessThanOrEqual(80);
+    expect(reportModalFrame.map(stripAnsi).join("\n")).toContain("e: export .md/.json");
+
+    state.modal = {
+      kind: "info",
+      id: "help-overlay",
+      title: "DecisionRouter Keyboard Shortcuts",
+      lines: ["Global Navigation:"],
+      scroll: 0,
+    };
+    const helpFrame = renderTuiFrame(state, 80, 24);
+    expect(helpFrame.map(stripAnsi).join("\n")).not.toContain("e: export .md/.json");
   });
 
   it("preserves custom auth/headers on upsertCustomProviderRaw and configures customApi classifier cleanly", () => {

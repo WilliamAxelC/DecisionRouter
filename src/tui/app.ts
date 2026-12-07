@@ -25,6 +25,7 @@ import type { ProfileConfig, RouterConfig } from "../config/schema.js";
 import { parseOpenAIRequest } from "../protocols/openai.js";
 import { AutoCalibrator, formatCandidateKey } from "../router/auto-calibrator.js";
 import {
+  formatBenchmarkMarkdown,
   formatBenchmarkReport,
   runBenchmarkSuite,
   saveBenchmarkReportFiles,
@@ -38,6 +39,14 @@ import {
   type CalibrationProgressEvent,
 } from "../router/calibration-suite.js";
 import { DecisionEngine } from "../router/engine.js";
+import {
+  buildDiagnosticBundle,
+  exportDiagnosticBundleToFiles,
+  exportReportToFiles,
+  formatCalibrationMarkdown,
+  formatDecisionsCsv,
+  redactLogLines,
+} from "../utils/report-export.js";
 import {
   buildClientSnippets,
   getDaemonStatus,
@@ -200,6 +209,10 @@ export type TuiModal =
       title: string;
       lines: string[];
       scroll?: number;
+      exportSlug?: string;
+      exportData?: unknown;
+      exportMarkdown?: string;
+      exportCsv?: string;
     };
 
 export interface BackgroundJobLogEntry {
@@ -224,6 +237,8 @@ export interface BackgroundJobState {
   summaryLine?: string;
   reportTitle?: string;
   reportLines?: string[];
+  reportData?: unknown;
+  reportMarkdown?: string;
   savedPaths?: { markdownPath: string; jsonPath: string };
   recentEvents: BackgroundJobLogEntry[];
   errorMessage?: string;
@@ -798,6 +813,11 @@ function getDashboardActions(state: TuiState) {
       label: benchRunning
         ? "View Benchmark Progress"
         : "Run Benchmark Suite (Fast / Balanced / Complete)",
+    },
+    {
+      id: "export-debug",
+      hotkey: "e",
+      label: "Export Debug Bundle (Stats / Decisions / Logs / Config)",
     },
     {
       id: "add-custom-api",
@@ -1415,7 +1435,9 @@ function overlayModal(
     const start = Math.max(0, Math.min(scroll, Math.max(0, modal.lines.length - cap)));
     inner.push(...modal.lines.slice(start, start + cap));
     inner.push("");
-    inner.push(`${ANSI.dim}Enter / Esc: close${modal.lines.length > cap ? "   ↑/↓: scroll" : ""}${ANSI.reset}`);
+    const exportHint = modal.id !== "help-overlay" ? "   e: export .md/.json" : "";
+    const scrollHint = modal.lines.length > cap ? "   ↑/↓: scroll" : "";
+    inner.push(`${ANSI.dim}Enter/Esc: close${exportHint}${scrollHint}${ANSI.reset}`);
   }
 
   const box = renderBox(modal.title, inner, modalW, unicode, ANSI.cyan);
@@ -1541,7 +1563,7 @@ export function renderTuiFrame(
     settings: "1-6 Tabs | ↑↓/jk Select | Enter Edit/Toggle | S Save | R Save+Restart | u Revert | q Quit",
     models: "1-6 Tabs | ←/→ Tiers/Providers | Enter Edit/Toggle | a Add | S Save | R Save+Restart | q Quit",
     keys: "1-6 Tabs | ↑↓/jk Select | Enter Set/Add | a Add Var | x Clear | p Probe | q Quit",
-    logs: "1-6 Tabs | v Switch Server/Decisions | ↑↓/jk Scroll | f Refresh | q Quit",
+    logs: "1-6 Tabs | v Switch Server/Decisions | ↑↓/jk Scroll | e Export | f Refresh | q Quit",
   };
   const footerLine = `${ANSI.dim} ${hintByTab[state.tab]}${ANSI.reset}`;
 
@@ -1952,6 +1974,7 @@ export async function runControlCenterTui(opts?: {
             "Control Center Shortcuts:",
             "  1-6 / Tab    : Switch view tabs (Dashboard..Logs)",
             "  c / b / a    : Dashboard: Calibrate / Benchmark Suite / Add Custom API",
+            "  e            : Export Debug Bundle (Dashboard), Logs, or any Report modal",
             "  v / K / X    : View live job or report / Cancel running job / Dismiss job",
             "  Enter / Space: Activate or toggle selected item",
             "  h / p        : Models Providers: Edit Auth+Headers / Probe /models",
@@ -2014,6 +2037,13 @@ export async function runControlCenterTui(opts?: {
           ? `Live Progress — ${state.backgroundJob.title}`
           : (state.backgroundJob.reportTitle ?? state.backgroundJob.title);
       state.modal.lines = buildJobModalLines(state.backgroundJob);
+      state.modal.exportSlug =
+        state.backgroundJob.kind === "calibration"
+          ? "calibration-report"
+          : "benchmark-report";
+      state.modal.exportData =
+        state.backgroundJob.reportData ?? state.backgroundJob;
+      state.modal.exportMarkdown = state.backgroundJob.reportMarkdown;
     }
   };
 
@@ -2032,6 +2062,12 @@ export async function runControlCenterTui(opts?: {
           : (state.backgroundJob.reportTitle ?? state.backgroundJob.title),
       lines: buildJobModalLines(state.backgroundJob),
       scroll: 0,
+      exportSlug:
+        state.backgroundJob.kind === "calibration"
+          ? "calibration-report"
+          : "benchmark-report",
+      exportData: state.backgroundJob.reportData ?? state.backgroundJob,
+      exportMarkdown: state.backgroundJob.reportMarkdown,
     };
     draw();
   };
@@ -2148,6 +2184,8 @@ export async function runControlCenterTui(opts?: {
         job.finishedAtMs = Date.now();
         job.reportTitle = "Active Calibration Report";
         job.reportLines = formatActiveCalibrationReport(report).split(/\r?\n/);
+        job.reportData = report;
+        job.reportMarkdown = formatCalibrationMarkdown(report);
         if (report.cancelled || ac.signal.aborted) {
           job.status = "cancelled";
           job.summaryLine = "Cancelled (saved thresholds unchanged)";
@@ -2289,6 +2327,8 @@ export async function runControlCenterTui(opts?: {
         }
         job.reportTitle = `Benchmark Report (${report.preset} | ${report.mode})`;
         job.reportLines = reportLines;
+        job.reportData = report;
+        job.reportMarkdown = formatBenchmarkMarkdown(report);
 
         if (report.cancelled || ac.signal.aborted) {
           job.status = "cancelled";
@@ -3370,6 +3410,58 @@ export async function runControlCenterTui(opts?: {
       startCalibrationJob();
     } else if (actionId === "benchmark") {
       openBenchmarkConfigModal();
+    } else if (actionId === "export-debug") {
+      await runAsyncAction("Exporting diagnostic debug bundle...", async () => {
+        const cfg = safeValidatedConfig(state);
+        const baseDir = path.dirname(state.configPath);
+        const dbPath = resolveStoreDbPath(cfg);
+        let stats = state.stats;
+        let recentDecisions = state.recentDecisions;
+        let calibration = state.calibrationRecords;
+        if (fs.existsSync(dbPath)) {
+          const store = new DecisionStore(dbPath);
+          try {
+            stats = store.getStats(24);
+            recentDecisions = store.getRecentDecisions(200);
+            calibration = store.loadCalibrationStates();
+          } finally {
+            store.close();
+          }
+        }
+        const logLines = readDaemonLogs({ configPath: state.configPath, lines: 200 });
+        const bundle = buildDiagnosticBundle({
+          config: cfg,
+          daemonStatus: state.daemonStatus,
+          stats,
+          recentDecisions,
+          calibration,
+          daemonLogs: logLines,
+          ...(state.backgroundJob ? { lastJob: state.backgroundJob } : {}),
+        });
+        const exported = exportDiagnosticBundleToFiles(baseDir, bundle);
+        setToast(
+          "success",
+          `Exported debug bundle to ${path.relative(baseDir, exported.dir)}`,
+        );
+        state.modal = {
+          kind: "info",
+          id: "export-summary",
+          title: "Debug Bundle Exported",
+          lines: [
+            "All API keys, tokens, and sensitive env/headers were redacted.",
+            "",
+            `Markdown: ${exported.markdownPath}`,
+            `JSON:     ${exported.jsonPath}`,
+            `CSV:      ${exported.csvPath}`,
+            "",
+            `Included: ${recentDecisions.length} recent decision(s), ${calibration.length} calibration record(s), ${logLines.length} log line(s).`,
+          ],
+          scroll: 0,
+          exportSlug: "debug-bundle",
+          exportData: bundle,
+          exportCsv: formatDecisionsCsv(recentDecisions),
+        };
+      });
     } else if (actionId === "add-custom-api") {
       openModelsCustomProviderForm();
     } else if (actionId === "reset-cal") {
@@ -3425,6 +3517,8 @@ export async function runControlCenterTui(opts?: {
           ...snips.bash.split("\n"),
         ],
         scroll: 0,
+        exportSlug: "client-snippets",
+        exportData: { ...snips, profiles: profileNames },
       };
       draw();
     } else if (actionId === "dashboard") {
@@ -4055,6 +4149,13 @@ export async function runControlCenterTui(opts?: {
             `Reason:      ${d.reason}`,
           ],
           scroll: 0,
+          exportSlug: "draft-test-route",
+          exportData: {
+            prompt: promptText,
+            decision: d,
+            candidates: plan.candidates,
+            features: plan.features,
+          },
         };
       });
       return;
@@ -4265,6 +4366,13 @@ export async function runControlCenterTui(opts?: {
             `Reason:      ${d.reason}`,
           ],
           scroll: 0,
+          exportSlug: "test-route",
+          exportData: {
+            prompt: promptText,
+            decision: d,
+            candidates: plan.candidates,
+            features: plan.features,
+          },
         };
       });
       return;
@@ -4677,6 +4785,36 @@ export async function runControlCenterTui(opts?: {
       if (modal.kind === "info") {
         if (modal.id === "job-progress" && key.char === "K") {
           cancelRunningJob();
+          return;
+        }
+        if (key.char === "e" && modal.id !== "help-overlay") {
+          try {
+            const baseDir = path.dirname(state.configPath);
+            const res = exportReportToFiles({
+              baseDir,
+              slug: modal.exportSlug ?? modal.id,
+              title: modal.title,
+              lines: modal.lines,
+              markdown: modal.exportMarkdown,
+              jsonData: modal.exportData,
+              csvData: modal.exportCsv,
+            });
+            const relMd = path.relative(baseDir, res.markdownPath);
+            const extras = [
+              res.jsonPath ? ".json" : "",
+              res.csvPath ? ".csv" : "",
+            ].filter(Boolean);
+            setToast(
+              "success",
+              `Exported ${relMd}${extras.length > 0 ? ` (+ ${extras.join(", ")})` : ""}`,
+            );
+          } catch (err) {
+            setToast(
+              "error",
+              `Export failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          draw();
           return;
         }
         if (
@@ -5200,6 +5338,8 @@ export async function runControlCenterTui(opts?: {
                 title: "API & Local Server Probe",
                 lines,
                 scroll: 0,
+                exportSlug: "probe-results",
+                exportData: { customResultLine, discovery: disc },
               };
             },
             { cancellable: true },
@@ -5938,6 +6078,8 @@ export async function runControlCenterTui(opts?: {
                 title: `Provider Probe: ${prov.id}`,
                 lines,
                 scroll: 0,
+                exportSlug: `probe-${prov.id}`,
+                exportData: { provider: prov.id, lines },
               };
             },
             { cancellable: true },
@@ -6048,6 +6190,8 @@ export async function runControlCenterTui(opts?: {
             title: "Live Connectivity Probe",
             lines,
             scroll: 0,
+            exportSlug: "connectivity-probe",
+            exportData: disc,
           };
         });
       }
@@ -6088,6 +6232,36 @@ export async function runControlCenterTui(opts?: {
       }
       if (key.name === "end") {
         state.logsScroll = 0;
+        draw();
+        return;
+      }
+      if (key.char === "e") {
+        const baseDir = path.dirname(state.configPath);
+        if (state.logsView === "daemon") {
+          const cleanLogs = redactLogLines(state.logLines);
+          const res = exportReportToFiles({
+            baseDir,
+            slug: "daemon-logs",
+            title: "DecisionRouter Daemon Logs",
+            lines: cleanLogs,
+            jsonData: { exportedAt: new Date().toISOString(), lines: cleanLogs },
+          });
+          setToast("success", `Exported ${path.relative(baseDir, res.markdownPath)} (+ .json)`);
+        } else {
+          const summaryLines = state.recentDecisions.map(
+            (d) =>
+              `${new Date(d.createdAtMs).toISOString()} [${d.tier}] ${d.selectedProvider}/${d.selectedModel} (${d.source}) ${d.decisionMs.toFixed(1)}ms/${d.totalMs.toFixed(0)}ms - ${d.reason}`,
+          );
+          const res = exportReportToFiles({
+            baseDir,
+            slug: "recent-decisions",
+            title: "Recent Routing Decisions",
+            lines: summaryLines,
+            jsonData: state.recentDecisions,
+            csvData: formatDecisionsCsv(state.recentDecisions),
+          });
+          setToast("success", `Exported ${path.relative(baseDir, res.markdownPath)} (+ .json, .csv)`);
+        }
         draw();
         return;
       }

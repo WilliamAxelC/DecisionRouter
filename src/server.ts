@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { Hono, type Context } from "hono";
 import { estimateCostUsd, parseModelRef } from "./config/loader.js";
 import type { RouterConfig } from "./config/schema.js";
@@ -17,6 +18,7 @@ import { AcpAdapter } from "./providers/acp-adapter.js";
 import { UpstreamError } from "./providers/base.js";
 import { getUpstreamAdapter } from "./providers/registry.js";
 import { DecisionEngine } from "./router/engine.js";
+import { readDaemonLogs } from "./runtime/daemon.js";
 import type { DecisionStore } from "./storage/db.js";
 import type {
   CanonicalRequest,
@@ -24,11 +26,20 @@ import type {
   RoutingDecision,
   TokenUsage,
 } from "./types/ir.js";
+import {
+  buildDiagnosticBundle,
+  formatDecisionsCsv,
+  formatDiagnosticMarkdown,
+  listSavedReports,
+  readSavedReportFile,
+} from "./utils/report-export.js";
 
 export interface AppDependencies {
   config: RouterConfig;
   engine: DecisionEngine;
   store: DecisionStore;
+  configPath?: string;
+  baseDir?: string;
   shutdownToken?: string;
   onShutdown?: () => void;
 }
@@ -343,6 +354,23 @@ export function createApp(deps: AppDependencies): Hono {
   }
 
   if (config.server.dashboardEnabled) {
+    const reportsBaseDir =
+      deps.baseDir ??
+      (deps.configPath
+        ? path.dirname(path.resolve(deps.configPath))
+        : process.cwd());
+
+    const buildLiveStatusSnapshot = () => {
+      const acpAdapter = getUpstreamAdapter("acp");
+      return {
+        geminiQuota: engine.classifier.getQuotaStatus(config.decisionModel),
+        circuitBreakers: engine.breaker.getSnapshot(),
+        calibration: engine.calibrator.getSnapshot(),
+        acpProfiles:
+          acpAdapter instanceof AcpAdapter ? acpAdapter.getProfileStatus() : [],
+      };
+    };
+
     app.get("/_router", (c) => c.html(renderDashboardHtml()));
 
     app.get("/_router/api/stats", (c) => {
@@ -361,13 +389,114 @@ export function createApp(deps: AppDependencies): Hono {
     });
 
     app.get("/_router/api/status", (c) => {
-      const acpAdapter = getUpstreamAdapter("acp");
-      return c.json({
-        geminiQuota: engine.classifier.getQuotaStatus(config.decisionModel),
-        circuitBreakers: engine.breaker.getSnapshot(),
-        calibration: engine.calibrator.getSnapshot(),
-        acpProfiles:
-          acpAdapter instanceof AcpAdapter ? acpAdapter.getProfileStatus() : [],
+      return c.json(buildLiveStatusSnapshot());
+    });
+
+    app.get("/_router/api/export", (c) => {
+      const rawScope = (c.req.query("scope") ?? "bundle").toLowerCase();
+      const scope =
+        rawScope === "stats" ||
+        rawScope === "decisions" ||
+        rawScope === "status" ||
+        rawScope === "calibration"
+          ? rawScope
+          : "bundle";
+      const rawFormat = (c.req.query("format") ?? "json").toLowerCase();
+      const format =
+        rawFormat === "md" || rawFormat === "csv" ? rawFormat : "json";
+      const hoursParam = Number(c.req.query("hours") ?? 24);
+      const hours = Number.isFinite(hoursParam) && hoursParam > 0 ? hoursParam : 24;
+      const limitParam = Number(c.req.query("limit") ?? 200);
+      const limit =
+        Number.isFinite(limitParam) && limitParam > 0
+          ? Math.min(limitParam, 1000)
+          : 200;
+      const download = c.req.query("download") === "1";
+
+      const stats = store.getStats(hours);
+      const recentDecisions = store.getRecentDecisions(limit);
+      const statusSnapshot = buildLiveStatusSnapshot();
+      const daemonLogs = deps.configPath
+        ? readDaemonLogs({ configPath: deps.configPath, lines: 200 })
+        : [];
+      const bundle = buildDiagnosticBundle({
+        config,
+        stats,
+        recentDecisions,
+        calibration: statusSnapshot.calibration,
+        status: statusSnapshot,
+        daemonLogs,
+      });
+
+      const payload =
+        scope === "stats"
+          ? stats
+          : scope === "decisions"
+            ? recentDecisions
+            : scope === "status"
+              ? statusSnapshot
+              : scope === "calibration"
+                ? statusSnapshot.calibration
+                : bundle;
+
+      const filename = `decision-router-${scope}.${format}`;
+      const dispHeader: Record<string, string> = download
+        ? { "content-disposition": `attachment; filename="${filename}"` }
+        : {};
+
+      if (format === "csv") {
+        return c.body(formatDecisionsCsv(recentDecisions), 200, {
+          "content-type": "text/csv; charset=utf-8",
+          ...dispHeader,
+        });
+      }
+      if (format === "md") {
+        const md =
+          scope === "bundle"
+            ? formatDiagnosticMarkdown(bundle)
+            : [
+                `# DecisionRouter Export (${scope})`,
+                "",
+                `- **Generated:** ${bundle.generatedAt}`,
+                "",
+                "```json",
+                JSON.stringify(payload, null, 2),
+                "```",
+                "",
+              ].join("\n");
+        return c.body(md, 200, {
+          "content-type": "text/markdown; charset=utf-8",
+          ...dispHeader,
+        });
+      }
+      return c.body(JSON.stringify(payload, null, 2), 200, {
+        "content-type": "application/json; charset=utf-8",
+        ...dispHeader,
+      });
+    });
+
+    app.get("/_router/api/reports", (c) => {
+      return c.json({ reports: listSavedReports(reportsBaseDir) });
+    });
+
+    app.get("/_router/api/reports/:category/:name", (c) => {
+      const file = readSavedReportFile(
+        reportsBaseDir,
+        c.req.param("category"),
+        c.req.param("name"),
+      );
+      if (!file) {
+        return c.json(
+          { error: { message: "Report not found", type: "not_found" } },
+          404,
+        );
+      }
+      const download = c.req.query("download") === "1";
+      return c.body(file.content, 200, {
+        "content-type": file.contentType,
+        ...(download
+          ? { "content-disposition": `attachment; filename="${file.filename}"` }
+          : {}),
       });
     });
   }

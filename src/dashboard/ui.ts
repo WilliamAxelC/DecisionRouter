@@ -91,6 +91,54 @@ export function renderDashboardHtml(): string {
       font-size: 0.82rem;
     }
     button:hover { border-color: var(--accent); }
+    .btn-sm { padding: 3px 9px; font-size: 0.74rem; border-radius: 6px; }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .card-head h2 { margin: 0; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 15, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-box {
+      background: var(--panel);
+      border: 1px solid var(--accent);
+      border-radius: 12px;
+      width: min(920px, 100%);
+      max-height: 86vh;
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 12px;
+    }
+    .modal-pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #090d16;
+      border: 1px solid var(--border);
+      color: var(--text);
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      flex: 1;
+    }
   </style>
 </head>
 <body>
@@ -99,8 +147,11 @@ export function renderDashboardHtml(): string {
       <h1>DecisionRouter</h1>
       <div class="sub">Per-request Gemini free-tier model router &amp; cross-protocol proxy</div>
     </div>
-    <div>
+    <div class="toolbar">
       <span class="sub" id="updatedAt">Loading...</span>
+      <button onclick="downloadEndpoint('/_router/api/export?scope=bundle&format=json&download=1', 'decision-router-debug.json')">Export Debug (JSON)</button>
+      <button onclick="downloadEndpoint('/_router/api/export?scope=bundle&format=md&download=1', 'decision-router-debug.md')">Export Debug (MD)</button>
+      <button onclick="downloadEndpoint('/_router/api/export?scope=decisions&format=csv&download=1', 'decision-router-decisions.csv')">Export Decisions (CSV)</button>
       <button onclick="refreshAll()">Refresh</button>
     </div>
   </header>
@@ -109,17 +160,35 @@ export function renderDashboardHtml(): string {
 
   <section class="split">
     <div class="card">
-      <h2>Gemini Free-Tier Decision Quota &amp; Breakers</h2>
+      <div class="card-head">
+        <h2>Quota, AutoCalibrator &amp; Breakers</h2>
+        <div class="toolbar">
+          <button class="btn-sm" onclick="downloadEndpoint('/_router/api/export?scope=status&format=json&download=1', 'decision-router-status.json')">JSON</button>
+          <button class="btn-sm" onclick="downloadEndpoint('/_router/api/export?scope=calibration&format=json&download=1', 'decision-router-calibration.json')">Calibration JSON</button>
+        </div>
+      </div>
       <div id="statusArea" class="mono">Loading...</div>
     </div>
     <div class="card">
-      <h2>Model &amp; Tier Breakdown (24h)</h2>
+      <div class="card-head">
+        <h2>Model &amp; Tier Breakdown (24h)</h2>
+        <div class="toolbar">
+          <button class="btn-sm" onclick="downloadEndpoint('/_router/api/export?scope=stats&format=json&download=1', 'decision-router-stats.json')">JSON</button>
+          <button class="btn-sm" onclick="downloadEndpoint('/_router/api/export?scope=stats&format=md&download=1', 'decision-router-stats.md')">MD</button>
+        </div>
+      </div>
       <div id="breakdownArea">Loading...</div>
     </div>
   </section>
 
-  <section class="card">
-    <h2>Recent Routing Decisions</h2>
+  <section class="card" style="margin-bottom:20px;">
+    <div class="card-head">
+      <h2>Recent Routing Decisions</h2>
+      <div class="toolbar">
+        <button class="btn-sm" onclick="downloadEndpoint('/_router/api/export?scope=decisions&format=json&download=1', 'decision-router-decisions.json')">JSON</button>
+        <button class="btn-sm" onclick="downloadEndpoint('/_router/api/export?scope=decisions&format=csv&download=1', 'decision-router-decisions.csv')">CSV</button>
+      </div>
+    </div>
     <div style="overflow-x:auto;">
       <table>
         <thead>
@@ -140,6 +209,42 @@ export function renderDashboardHtml(): string {
     </div>
   </section>
 
+  <section class="card">
+    <div class="card-head">
+      <h2>Saved Reports &amp; Exports (benchmarks / debug)</h2>
+      <span class="sub">Files from data/benchmarks and data/exports</span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>File</th>
+            <th>Size</th>
+            <th>Modified</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="reportsBody">
+          <tr><td colspan="5" class="sub">Loading...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="modal-backdrop" id="reportModal" onclick="if(event.target===this) closeReportModal()">
+    <div class="modal-box">
+      <div class="card-head" style="margin-bottom:0;">
+        <h2 id="reportModalTitle">Report Preview</h2>
+        <div class="toolbar">
+          <button class="btn-sm" id="reportModalDownload">Download</button>
+          <button class="btn-sm" onclick="closeReportModal()">Close</button>
+        </div>
+      </div>
+      <pre class="modal-pre" id="reportModalBody"></pre>
+    </div>
+  </div>
+
   <script>
     function esc(str) {
       return String(str ?? '').replace(/[&<>"']/g, (c) => ({
@@ -150,13 +255,66 @@ export function renderDashboardHtml(): string {
       if (!v) return '$0.0000';
       return v < 0.01 ? '$' + v.toFixed(5) : '$' + v.toFixed(4);
     }
+    function fmtBytes(n) {
+      if (!n) return '0 B';
+      if (n < 1024) return n + ' B';
+      return (n / 1024).toFixed(1) + ' KB';
+    }
+
+    async function downloadEndpoint(url, fallbackName) {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const blob = await res.blob();
+        const objUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = objUrl;
+        a.download = fallbackName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+      } catch (e) {
+        document.getElementById('updatedAt').textContent = 'Export failed: ' + e.message;
+      }
+    }
+
+    function closeReportModal() {
+      document.getElementById('reportModal').classList.remove('open');
+    }
+
+    async function viewReport(category, name) {
+      try {
+        const url = '/_router/api/reports/' + encodeURIComponent(category) + '/' + encodeURIComponent(name);
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const text = await res.text();
+        document.getElementById('reportModalTitle').textContent = category + '/' + name;
+        document.getElementById('reportModalBody').textContent = text;
+        document.getElementById('reportModalDownload').onclick = () =>
+          downloadEndpoint(url + '?download=1', name);
+        document.getElementById('reportModal').classList.add('open');
+      } catch (e) {
+        document.getElementById('updatedAt').textContent = 'Preview failed: ' + e.message;
+      }
+    }
+
+    function downloadReport(category, name) {
+      const url = '/_router/api/reports/' + encodeURIComponent(category) + '/' + encodeURIComponent(name) + '?download=1';
+      return downloadEndpoint(url, name);
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeReportModal();
+    });
 
     async function refreshAll() {
       try {
-        const [stats, recent, status] = await Promise.all([
+        const [stats, recent, status, reportsRes] = await Promise.all([
           fetch('/_router/api/stats?hours=24').then(r => r.json()),
           fetch('/_router/api/recent?limit=30').then(r => r.json()),
-          fetch('/_router/api/status').then(r => r.json())
+          fetch('/_router/api/status').then(r => r.json()),
+          fetch('/_router/api/reports').then(r => r.json()).catch(() => ({ reports: [] }))
         ]);
 
         document.getElementById('kpis').innerHTML = [
@@ -175,6 +333,10 @@ export function renderDashboardHtml(): string {
           '<td>' + q.rpdUsed + '/' + q.rpdLimit + ' RPD</td>' +
           '<td>' + (q.cooldownUntilMs ? '<span class="badge flag-fail">cooldown</span>' : '<span class="badge flag-sticky">ready</span>') + '</td></tr>'
         ).join('');
+        const calRows = (status.calibration || []).map(c =>
+          '<tr><td>' + esc(c.pairKey) + '</td><td>' + esc(c.profile) + '</td><td>' +
+          Number(c.effectiveThreshold).toFixed(2) + '</td><td>' + c.lightSamples + '</td></tr>'
+        ).join('');
         const breakerRows = (status.circuitBreakers || []).map(b =>
           '<div><span class="badge flag-fail">' + esc(b.key) + '</span> failures=' + b.failures + (b.lastError ? ' (' + esc(b.lastError.slice(0, 60)) + ')' : '') + '</div>'
         ).join('');
@@ -182,6 +344,9 @@ export function renderDashboardHtml(): string {
           '<table><thead><tr><th>Decision Model</th><th>RPM</th><th>RPD</th><th>State</th></tr></thead><tbody>' +
           (quotaRows || '<tr><td colspan="4">No Gemini keys configured (using heuristics)</td></tr>') +
           '</tbody></table>' +
+          (calRows
+            ? '<table style="margin-top:10px"><thead><tr><th>Cal Pair</th><th>Profile</th><th>Cutoff</th><th>Samples</th></tr></thead><tbody>' + calRows + '</tbody></table>'
+            : '<div class="hint" style="margin-top:8px">AutoCalibrator using cold-start priors (no saved pairs yet).</div>') +
           (breakerRows ? '<div style="margin-top:10px">' + breakerRows + '</div>' : '<div class="hint" style="margin-top:8px">All upstream circuit breakers healthy.</div>');
 
         const modelRows = (stats.byModel || []).map(m =>
@@ -213,6 +378,25 @@ export function renderDashboardHtml(): string {
             '<td>' + esc(r.reason) + '</td>' +
           '</tr>';
         }).join('');
+
+        const reportsList = reportsRes.reports || [];
+        document.getElementById('reportsBody').innerHTML = reportsList.length > 0
+          ? reportsList.slice(0, 40).map(r => {
+              const cat = esc(r.category);
+              const nm = esc(r.name);
+              const dt = new Date(r.updatedAtMs).toLocaleString();
+              return '<tr>' +
+                '<td><span class="badge">' + cat + '</span></td>' +
+                '<td class="mono">' + nm + '</td>' +
+                '<td class="mono">' + fmtBytes(r.sizeBytes) + '</td>' +
+                '<td class="mono">' + esc(dt) + '</td>' +
+                '<td class="toolbar">' +
+                  '<button class="btn-sm" data-category="' + cat + '" data-name="' + nm + '" onclick="viewReport(this.dataset.category, this.dataset.name)">View</button>' +
+                  '<button class="btn-sm" data-category="' + cat + '" data-name="' + nm + '" onclick="downloadReport(this.dataset.category, this.dataset.name)">Download</button>' +
+                '</td>' +
+              '</tr>';
+            }).join('')
+          : '<tr><td colspan="5" class="sub">No saved benchmarks or exports yet.</td></tr>';
 
         document.getElementById('updatedAt').textContent = 'Updated ' + new Date().toLocaleTimeString();
       } catch (e) {
