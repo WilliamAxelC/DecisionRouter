@@ -214,15 +214,15 @@ providers:
   # # complex: acp/gemini-4-hydrogen (thinkingLevel: LOW)
   # # frontier: acp/gemini-4-neon (thinkingLevel: HIGH)
 
-  # Example QwenPaw / CoPaw-based ACP targets (NOC Cowork / GDEClaw / CSIO CoDev Studio):
+  # Example QwenPaw / CoPaw ACP target:
   # DecisionRouter automatically prepends Scripts + parent install dir to PATH and sets PYTHONNOUSERSITE=1.
-  # noc-cowork:
+  # qwenpaw:
   #   type: "acp"
-  #   acpCommand: "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe"
+  #   acpCommand: "qwenpaw"
   #   acpArgs: ["acp", "--agent", "default"]
   #   acpEnv:
-  #     QWENPAW_WORKING_DIR: "${USERPROFILE}/.noccowork"
-  #     QWENPAW_SECRET_DIR: "${USERPROFILE}/.noccowork.secret"
+  #     QWENPAW_WORKING_DIR: "${USERPROFILE}/.qwenpaw"
+  #     QWENPAW_SECRET_DIR: "${USERPROFILE}/.qwenpaw.secret"
   #   acpThinkingSuffix: false
   #   timeoutMs: 300000
   #   models:

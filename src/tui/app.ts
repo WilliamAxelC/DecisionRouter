@@ -2507,7 +2507,7 @@ export async function runControlCenterTui(opts?: {
             key: "id",
             label: "Agent ID",
             value: src?.id ?? "",
-            placeholder: "e.g. noc-cowork, claude-code, my-agent",
+            placeholder: "e.g. qwenpaw, claude-code, my-agent",
           },
           {
             key: "command",
@@ -5171,9 +5171,7 @@ export async function runControlCenterTui(opts?: {
                 const isQwenPaw =
                   /qwenpaw|copaw/i.test(res.agentInfo?.name ?? "") ||
                   /qwenpaw|copaw/i.test(agent.command) ||
-                  agent.id === "noc-cowork" ||
-                  agent.id === "gdeclaw" ||
-                  agent.id === "csio-codev";
+                  agent.id === "qwenpaw";
                 const agentTag = res.agentInfo?.name
                   ? `${res.agentInfo.name}${res.agentInfo.version ? ` ${res.agentInfo.version}` : ""}`
                   : agent.id;

@@ -770,19 +770,19 @@ rl.on("line", (line) => {
     // 1. Hermetic Windows Path merge (no duplicate PATH/Path keys, preserves System32, defaults PYTHONNOUSERSITE=1)
     const winEnv = mergeAcpEnv(
       { Path: "C:\\Windows\\System32;C:\\Windows", TEMP: "C:\\Temp" },
-      { QWENPAW_WORKING_DIR: "C:\\Users\\demo\\.noccowork", PATH: "C:\\Extra\\Bin" },
-      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      { QWENPAW_WORKING_DIR: "C:\\Users\\demo\\.qwenpaw", PATH: "C:\\Extra\\Bin" },
+      "C:\\Tools\\QwenPaw\\Scripts\\qwenpaw.exe",
       "win32",
     );
     expect(winEnv.PATH).toBeUndefined();
     expect(winEnv.Path?.split(";")).toEqual([
       "C:\\Extra\\Bin",
-      "D:\\Program Files\\NOC Cowork\\Scripts",
-      "D:\\Program Files\\NOC Cowork",
+      "C:\\Tools\\QwenPaw\\Scripts",
+      "C:\\Tools\\QwenPaw",
       "C:\\Windows\\System32",
       "C:\\Windows",
     ]);
-    expect(winEnv.QWENPAW_WORKING_DIR).toBe("C:\\Users\\demo\\.noccowork");
+    expect(winEnv.QWENPAW_WORKING_DIR).toBe("C:\\Users\\demo\\.qwenpaw");
     expect(winEnv.PYTHONNOUSERSITE).toBe("1");
 
     // 2. AbortSignal cancels hanging probe immediately (< 1s)
@@ -872,16 +872,16 @@ rl.on("line", (line) => {
   it("bypasses Windows QwenPaw/CoPaw pip launchers via sibling python.exe and merges python env", () => {
     const baseArgs = ["acp", "--agent", "default"];
 
-    const noc = resolveAcpSpawnSpec(
-      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+    const qwen = resolveAcpSpawnSpec(
+      "C:\\Tools\\QwenPaw\\Scripts\\qwenpaw.exe",
       baseArgs,
       {
         platform: "win32",
-        existsSync: (p) => p === "D:\\Program Files\\NOC Cowork\\python.exe",
+        existsSync: (p) => p === "C:\\Tools\\QwenPaw\\python.exe",
       },
     );
-    expect(noc).toEqual({
-      command: "D:\\Program Files\\NOC Cowork\\python.exe",
+    expect(qwen).toEqual({
+      command: "C:\\Tools\\QwenPaw\\python.exe",
       args: [
         "-u",
         "-c",
@@ -893,27 +893,16 @@ rl.on("line", (line) => {
       bypassedPipLauncher: true,
     });
 
-    const gde = resolveAcpSpawnSpec(
-      "D:\\Program Files\\GDEClaw\\Scripts\\qwenpaw.exe",
+    const qwenScriptsPy = resolveAcpSpawnSpec(
+      "D:\\Apps\\QwenPaw\\Scripts\\qwenpaw.exe",
       baseArgs,
       {
         platform: "win32",
-        existsSync: (p) => p === "D:\\Program Files\\GDEClaw\\python.exe",
+        existsSync: (p) => p === "D:\\Apps\\QwenPaw\\Scripts\\python.exe",
       },
     );
-    expect(gde.command).toBe("D:\\Program Files\\GDEClaw\\python.exe");
-    expect(gde.bypassedPipLauncher).toBe(true);
-
-    const csio = resolveAcpSpawnSpec(
-      "D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\qwenpaw.exe",
-      baseArgs,
-      {
-        platform: "win32",
-        existsSync: (p) => p === "D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\python.exe",
-      },
-    );
-    expect(csio.command).toBe("D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\python.exe");
-    expect(csio.bypassedPipLauncher).toBe(true);
+    expect(qwenScriptsPy.command).toBe("D:\\Apps\\QwenPaw\\Scripts\\python.exe");
+    expect(qwenScriptsPy.bypassedPipLauncher).toBe(true);
 
     const copaw = resolveAcpSpawnSpec(
       "D:\\Tools\\CoPaw\\Scripts\\copaw.exe",
@@ -928,15 +917,15 @@ rl.on("line", (line) => {
 
     // Unchanged on POSIX or when sibling python.exe does not exist
     const posix = resolveAcpSpawnSpec(
-      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      "C:\\Tools\\QwenPaw\\Scripts\\qwenpaw.exe",
       baseArgs,
       { platform: "linux", existsSync: () => true },
     );
     expect(posix.bypassedPipLauncher).toBe(false);
-    expect(posix.command).toBe("D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe");
+    expect(posix.command).toBe("C:\\Tools\\QwenPaw\\Scripts\\qwenpaw.exe");
 
     const noPython = resolveAcpSpawnSpec(
-      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      "C:\\Tools\\QwenPaw\\Scripts\\qwenpaw.exe",
       baseArgs,
       { platform: "win32", existsSync: () => false },
     );
@@ -946,15 +935,15 @@ rl.on("line", (line) => {
     const pyEnv = mergeAcpEnv(
       { Path: "C:\\Windows\\System32" },
       {
-        QWENPAW_WORKING_DIR: "C:\\Users\\demo\\.noccowork",
-        QWENPAW_SECRET_DIR: "C:\\Users\\demo\\.noccowork.secret",
+        QWENPAW_WORKING_DIR: "C:\\Users\\demo\\.qwenpaw",
+        QWENPAW_SECRET_DIR: "C:\\Users\\demo\\.qwenpaw.secret",
       },
-      "D:\\Program Files\\NOC Cowork\\python.exe",
+      "C:\\Tools\\QwenPaw\\python.exe",
       "win32",
     );
     expect(pyEnv.Path?.split(";")).toEqual([
-      "D:\\Program Files\\NOC Cowork\\Scripts",
-      "D:\\Program Files\\NOC Cowork",
+      "C:\\Tools\\QwenPaw\\Scripts",
+      "C:\\Tools\\QwenPaw",
       "C:\\Windows\\System32",
     ]);
     expect(pyEnv.PYTHONNOUSERSITE).toBe("1");

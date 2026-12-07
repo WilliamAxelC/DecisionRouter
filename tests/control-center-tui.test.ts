@@ -485,11 +485,11 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     state.modal = {
       kind: "form",
       id: "wizard-acp-env-form",
-      title: "ACP Environment Vars: noc-cowork",
+      title: "ACP Environment Vars: qwenpaw",
       subtitle: "Isolated workspace/secret/PATH vars for this ACP child process",
       fields: [
-        { key: "var:QWENPAW_WORKING_DIR", label: "WORKING_DIR", value: "C:\\Users\\demo\\.noccowork" },
-        { key: "var:QWENPAW_SECRET_DIR", label: "SECRET_DIR", value: "C:\\Users\\demo\\.noccowork.secret" },
+        { key: "var:QWENPAW_WORKING_DIR", label: "WORKING_DIR", value: "C:\\Users\\demo\\.qwenpaw" },
+        { key: "var:QWENPAW_SECRET_DIR", label: "SECRET_DIR", value: "C:\\Users\\demo\\.qwenpaw.secret" },
         { key: "__add__", label: "Set/Del Var", value: "" },
       ],
       focusIndex: 0,
@@ -548,32 +548,28 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     const progRoot = path.join(dir, "Programs");
     const fakeHome = path.join(dir, "home", "tester");
 
-    for (const folder of ["NOC Cowork", "GDEClaw", "CSIO_CoDev_Studio"]) {
-      const scriptsDir = path.join(progRoot, folder, "Scripts");
-      fs.mkdirSync(scriptsDir, { recursive: true });
-      fs.writeFileSync(path.join(scriptsDir, "qwenpaw.exe"), "");
-    }
+    const binDir = path.join(dir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "qwenpaw.exe"), "");
 
     const discovered = discoverAcpAgentTemplates({
       homeDir: fakeHome,
-      env: { PATH: "" },
+      env: { PATH: binDir, PATHEXT: ".EXE;.CMD;.BAT" },
       platform: "win32",
-      extraSearchRoots: [progRoot],
     });
 
-    const noc = discovered.find((a) => a.id === "noc-cowork")!;
-    const gde = discovered.find((a) => a.id === "gdeclaw")!;
-    const csio = discovered.find((a) => a.id === "csio-codev")!;
-    expect(noc.availability).toBe("bin");
-    expect(noc.command).toBe(path.join(progRoot, "NOC Cowork", "Scripts", "qwenpaw.exe"));
-    expect(noc.args).toEqual(["acp", "--agent", "default"]);
-    expect(noc.env).toEqual({
-      QWENPAW_WORKING_DIR: path.win32.join(fakeHome, ".noccowork"),
-      QWENPAW_SECRET_DIR: path.win32.join(fakeHome, ".noccowork.secret"),
+    const qwen = discovered.find((a) => a.id === "qwenpaw")!;
+    expect(qwen.availability).toBe("bin");
+    expect(qwen.command).toBe("qwenpaw");
+    expect(qwen.args).toEqual(["acp", "--agent", "default"]);
+    expect(qwen.env).toEqual({
       PYTHONNOUSERSITE: "1",
     });
-    expect(gde.env.QWENPAW_WORKING_DIR).toBe(path.win32.join(fakeHome, ".gdeclaw"));
-    expect(csio.env.QWENPAW_SECRET_DIR).toBe(path.win32.join(fakeHome, ".saworkbench.secret"));
+    qwen.env = {
+      ...qwen.env,
+      QWENPAW_WORKING_DIR: path.win32.join(fakeHome, ".qwenpaw"),
+      QWENPAW_SECRET_DIR: path.win32.join(fakeHome, ".qwenpaw.secret"),
+    };
 
     const kimiPreset = buildAcpAgentFromExtraPreset("kimi", { env: { PATH: "" } })!;
     expect(kimiPreset.command).toBe("kimi");
@@ -586,8 +582,8 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
       binDir: dir,
       homeDir: fakeHome,
     });
-    noc.enabled = true;
-    wiz.acpAgents.push(noc);
+    qwen.enabled = true;
+    wiz.acpAgents.push(qwen);
     wiz.apiProviders.push({
       id: "azure-gw",
       label: "Custom Azure",
@@ -606,11 +602,11 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     });
     wiz.sourceMode = "hybrid";
     wiz.tier1 = [{ provider: "azure-gw", model: "gpt-4o" }];
-    wiz.tier2 = [{ provider: "noc-cowork", model: "default" }];
-    wiz.tier3 = [{ provider: "noc-cowork", model: "default" }];
+    wiz.tier2 = [{ provider: "qwenpaw", model: "default" }];
+    wiz.tier3 = [{ provider: "qwenpaw", model: "default" }];
 
     const built = buildConfigFromWizardDraft(wiz, { AZ_KEY: "az-secret-val" });
-    expect(built.config.providers["noc-cowork"].acpEnv).toEqual(noc.env);
+    expect(built.config.providers["qwenpaw"].acpEnv).toEqual(qwen.env);
     expect(built.config.providers["azure-gw"].authHeader).toBe("api-key");
     expect(built.config.providers["azure-gw"].authPrefix).toBe("");
     expect(built.config.providers["azure-gw"].queryParams).toEqual({

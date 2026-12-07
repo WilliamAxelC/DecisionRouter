@@ -26,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Exported `extractAcpModelsFromSessionResult` and updated `probeAcpAgentModels`, `probeAcpAvailableModels`, `WarmAcpWorker`, and `runAcpPrompt` to accept both camelCase and Python `acp` v0.12.2 snake_case fields (`available_models`, `model_id`, `current_model_id`, `config_options`, `agent_info`, `session_id`, `session_update`, `stop_reason`, `input_tokens`/`output_tokens`/`thought_tokens`), use `close` instead of `exit` to flush buffered stdout before settling, and raise Python ACP probe timeouts (`12s` init / `20s` total).
   - Added `decision-router probe-acp [preset|command|--all]` (`--args`, `--working-dir`, `--secret-dir`, `--cwd`, `--runtime-provider openai-env`, `--timeout`, `--json`) and surfaced QwenPaw `active_model` / `--runtime-provider openai-env` guidance in the TUI `[p]` probe note when handshake succeeds with `0` models.
 
+### Changed
+- Moved Huawei-specific ACP agent presets (`noc-cowork`, `gdeclaw`, `csio-codev`) out of `main` and onto the `huawei` branch while keeping generic `qwenpaw` / `copaw` ACP support on `main`.
+
 ### Added (Earlier)
 - **Cancellable, Faster ACP & Custom API Probing (`src/providers/acp-adapter.ts`, `src/tui/setup-wizard.ts`, `src/tui/app.ts`)**:
   - Upgraded `probeAcpAgentModels` with staged `initialize` + total timeouts (`5s/10s` direct, `8s/14s` `qwenpaw`/`copaw`, `12s/18s` `npx`), live stage progress messages, `configOptions` model extraction, non-blocking handling of server->client handshake requests (`session/request_permission`), and immediate `AbortSignal` process-tree teardown.

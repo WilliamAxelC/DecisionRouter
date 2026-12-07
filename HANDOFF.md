@@ -44,11 +44,11 @@
 - Benchmark suite: `pnpm benchmark -- --preset fast --mode router-only` (or `--preset complete --mode ab-compare`, `--mode routing-only`)
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
 - Export debug bundle: `pnpm cli export` (or `--format json|md|csv --out path`)
-- Standalone ACP model probe: `decision-router probe-acp noc-cowork` (or `gdeclaw`, `csio-codev`, `--all`, `--runtime-provider openai-env`, `--json`)
+- Standalone ACP model probe: `decision-router probe-acp qwenpaw` (or `kimi`, `kiro-cli`, `--all`, `--runtime-provider openai-env`, `--json`)
 - Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `15/15` files / `79/79` tests passing)
 
 ## Gotchas
-- Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` `Scripts\qwenpaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from qwenpaw.cli.main import cli; cli()"` and requires per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` + `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
+- Windows `Scripts\qwenpaw.exe` / `Scripts\copaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` and requires `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
 - Cold-headless QwenPaw `default` agents without configured `providers`/`active_model` return `0` `available_models` (and `qwenpaw 2.2.1rc0+htrunk14` `--runtime-provider openai-env` may still need verification against the target Windows build if not surfaced in `session/new`).
 - Do NOT mix `PATH` and `Path` keys in Windows `spawn` `env` objects; `mergeAcpEnv` consolidates into one case-preserving key.
 - `resolveAcpBinary` isolates temp `binDir` test runs (`hasExplicitBinDir`) while discovering `PATH` binaries normally at runtime.
