@@ -19,6 +19,7 @@
     "logs": "tsx src/cli.ts logs",
     "setup": "tsx src/cli.ts setup",
     "calibrate": "tsx src/cli.ts calibrate",
+    "benchmark": "tsx src/cli.ts benchmark",
     "cli": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit -p tsconfig.bench.json",
     "test": "vitest run",

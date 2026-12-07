@@ -156,6 +156,12 @@ export function updateClassifierSettings(
   raw: Record<string, unknown>,
   patch: {
     mode?: ClassifierSetupMode;
+    customApi?: {
+      provider: "openai" | "anthropic" | "gemini";
+      baseUrl: string;
+      modelId: string;
+      apiKeyEnvVar?: string;
+    };
     timeoutMs?: number;
     allowSelfAnswer?: boolean;
     maxContextChars?: number;
@@ -164,7 +170,23 @@ export function updateClassifierSettings(
   const next = structuredClone(raw);
   const dm = asObject(next.decisionModel);
 
-  if (patch.mode === "gemini-decisions") {
+  if (patch.customApi) {
+    dm.provider = patch.customApi.provider;
+    dm.baseUrl = patch.customApi.baseUrl;
+    dm.models = [
+      {
+        id: patch.customApi.modelId,
+        rpm: 60,
+        rpd: 10_000,
+      },
+    ];
+    dm.apiKeys = patch.customApi.apiKeyEnvVar
+      ? [`\${${patch.customApi.apiKeyEnvVar}:-}`]
+      : [];
+    if (patch.timeoutMs === undefined && (!dm.timeoutMs || Number(dm.timeoutMs) < 1500)) {
+      dm.timeoutMs = 3000;
+    }
+  } else if (patch.mode === "gemini-decisions") {
     dm.provider = "gemini";
     dm.baseUrl = "https://generativelanguage.googleapis.com/v1beta";
     dm.models = [
@@ -382,28 +404,101 @@ export function upsertCustomProviderRaw(
 ): Record<string, unknown> {
   const next = structuredClone(raw);
   const providers = asObject(next.providers);
+  const existing = asObject(providers[spec.id]);
+  const existingModels = asObject(existing.models);
   const models: Record<string, Record<string, unknown>> = {};
   for (const m of spec.models) {
     const trimmed = m.trim();
     if (trimmed) {
+      const prevMeta = asObject(existingModels[trimmed]);
       models[trimmed] = {
         contextWindow: 128_000,
         supportsTools: true,
+        ...prevMeta,
       };
     }
   }
+  const authHeader =
+    spec.authHeader !== undefined
+      ? spec.authHeader
+      : typeof existing.authHeader === "string"
+        ? existing.authHeader
+        : undefined;
+  const authPrefix =
+    spec.authPrefix !== undefined
+      ? spec.authPrefix
+      : typeof existing.authPrefix === "string"
+        ? existing.authPrefix
+        : undefined;
+  const queryParams =
+    spec.queryParams !== undefined
+      ? spec.queryParams
+      : (asObject(existing.queryParams) as Record<string, string>);
+  const headers =
+    spec.headers !== undefined
+      ? spec.headers
+      : (asObject(existing.headers) as Record<string, string>);
+  const timeoutMs =
+    typeof existing.timeoutMs === "number" && Number.isFinite(existing.timeoutMs)
+      ? existing.timeoutMs
+      : 60_000;
+
   providers[spec.id] = {
     type: spec.type,
     baseUrl: spec.baseUrl,
     apiKey: spec.apiKeyEnvVar ? `\${${spec.apiKeyEnvVar}:-}` : "",
-    ...(spec.authHeader ? { authHeader: spec.authHeader } : {}),
-    ...(spec.authPrefix !== undefined ? { authPrefix: spec.authPrefix } : {}),
-    ...(spec.queryParams && Object.keys(spec.queryParams).length > 0
-      ? { queryParams: spec.queryParams }
-      : {}),
-    timeoutMs: 60_000,
+    ...(authHeader ? { authHeader } : {}),
+    ...(authPrefix !== undefined ? { authPrefix } : {}),
+    ...(Object.keys(queryParams).length > 0 ? { queryParams } : {}),
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    timeoutMs,
     models,
   };
+  next.providers = providers;
+  return next;
+}
+
+/**
+ * Updates authHeader, authPrefix, queryParams, and custom HTTP headers on an existing provider.
+ */
+export function upsertProviderAuthHeadersRaw(
+  raw: Record<string, unknown>,
+  providerId: string,
+  patch: {
+    authHeader?: string;
+    authPrefix?: string;
+    queryParams?: Record<string, string>;
+    headers?: Record<string, string>;
+  },
+): Record<string, unknown> {
+  const next = structuredClone(raw);
+  const providers = asObject(next.providers);
+  const existing = asObject(providers[providerId]);
+  if (Object.keys(existing).length === 0) {
+    throw new Error(`Unknown provider: ${providerId}`);
+  }
+  const updated = { ...existing };
+  if (patch.authHeader?.trim()) {
+    updated.authHeader = patch.authHeader.trim();
+  } else {
+    delete updated.authHeader;
+  }
+  if (patch.authPrefix !== undefined) {
+    updated.authPrefix = patch.authPrefix;
+  } else {
+    delete updated.authPrefix;
+  }
+  if (patch.queryParams && Object.keys(patch.queryParams).length > 0) {
+    updated.queryParams = patch.queryParams;
+  } else {
+    delete updated.queryParams;
+  }
+  if (patch.headers && Object.keys(patch.headers).length > 0) {
+    updated.headers = patch.headers;
+  } else {
+    delete updated.headers;
+  }
+  providers[providerId] = updated;
   next.providers = providers;
   return next;
 }

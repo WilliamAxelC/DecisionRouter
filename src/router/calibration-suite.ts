@@ -64,6 +64,7 @@ export interface ActiveCalibrationReport {
   probesEvaluated: number;
   usedClassifier: boolean;
   dryRun: boolean;
+  cancelled?: boolean;
   models: ModelCalibrationSummary[];
   profiles: ProfileCalibrationSummary[];
 }
@@ -72,8 +73,12 @@ export interface CalibrationProgressEvent {
   phase: "classify" | "probe" | "solve";
   candidateKey?: string;
   probeId?: string;
+  band?: BaseTier;
   completed: number;
   total: number;
+  passed?: boolean;
+  error?: string;
+  latencyMs?: number;
 }
 
 export interface RunActiveCalibrationOptions {
@@ -85,6 +90,7 @@ export interface RunActiveCalibrationOptions {
   useClassifier?: boolean;
   dryRun?: boolean;
   probes?: CalibrationProbe[];
+  signal?: AbortSignal;
   onProgress?: (ev: CalibrationProgressEvent) => void;
 }
 
@@ -115,7 +121,7 @@ export function extractFinalInteger(text: string): number | null {
   return Number(allInts[allInts.length - 1][0]);
 }
 
-function parseJsonValue(text: string): unknown {
+export function parseJsonValue(text: string): unknown {
   const unwrapped = stripCodeFences(text);
   try {
     return JSON.parse(unwrapped);
@@ -363,7 +369,7 @@ export const CALIBRATION_PROBES: CalibrationProbe[] = [
   },
 ];
 
-async function extractResultText(result: UpstreamResult): Promise<string> {
+export async function extractResultText(result: UpstreamResult): Promise<string> {
   if (result.kind === "response") {
     return result.response.content
       .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
@@ -379,15 +385,58 @@ async function extractResultText(result: UpstreamResult): Promise<string> {
   return chunks.join("");
 }
 
-async function runWithConcurrency<T>(
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+function makeAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Races an async operation against an optional `AbortSignal`, cleaning up listeners
+ * so high-fanout benchmark/calibration loops never leak event handlers.
+ */
+export async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    throw makeAbortError();
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        onAbort = () => {
+          promise.catch(() => {});
+          reject(makeAbortError());
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+export async function runWithConcurrency<T>(
   items: T[],
   concurrency: number,
   fn: (item: T) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<void> {
   let cursor = 0;
   const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, items.length));
   const workers = Array.from({ length: workerCount }, async () => {
-    while (true) {
+    while (!signal?.aborted) {
       const idx = cursor++;
       if (idx >= items.length) break;
       await fn(items[idx]);
@@ -495,23 +544,28 @@ export async function runActiveCalibration(
   let usedClassifierCount = 0;
 
   for (let i = 0; i < probes.length; i++) {
+    if (options.signal?.aborted) break;
     const probe = probes[i];
     let score = probe.fallbackRiskScore;
     if (classifier) {
       const req = buildProbeRequest(probe);
       const features = extractFeatures(req, config.decisionModel.maxContextChars);
       try {
-        const res = await classifier.classify(
-          features,
-          primaryProfile,
-          config.decisionModel,
-          { allowSelfAnswer: false },
+        const res = await raceWithAbort(
+          classifier.classify(
+            features,
+            primaryProfile,
+            config.decisionModel,
+            { allowSelfAnswer: false },
+          ),
+          options.signal,
         );
         if (res?.riskScore !== undefined) {
           score = res.riskScore;
           usedClassifierCount++;
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err)) break;
         // fallback cleanly to deterministic prior score
       }
     }
@@ -519,6 +573,7 @@ export async function runActiveCalibration(
     options.onProgress?.({
       phase: "classify",
       probeId: probe.id,
+      band: probe.band,
       completed: i + 1,
       total: probes.length,
     });
@@ -535,46 +590,58 @@ export async function runActiveCalibration(
   }
 
   let completedProbes = 0;
-  await runWithConcurrency(jobs, concurrency, async (job) => {
-    const providerCfg = config.providers[job.cand.provider];
-    const adapter = getUpstreamAdapter(providerCfg.type);
-    const req = buildProbeRequest(job.probe, job.cand);
-    const t0 = performance.now();
-    let passed = false;
-    let error: string | undefined;
+  if (!options.signal?.aborted) {
+    await runWithConcurrency(
+      jobs,
+      concurrency,
+      async (job) => {
+        if (options.signal?.aborted) return;
+        const providerCfg = config.providers[job.cand.provider];
+        const adapter = getUpstreamAdapter(providerCfg.type);
+        const req = buildProbeRequest(job.probe, job.cand);
+        const t0 = performance.now();
+        let passed = false;
+        let error: string | undefined;
 
-    try {
-      const result = await adapter.send(
-        req,
-        job.cand.provider,
-        providerCfg,
-        job.cand.model,
-      );
-      const text = await extractResultText(result);
-      passed = job.probe.grade(text);
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
-    }
+        try {
+          const result = await raceWithAbort(
+            adapter.send(req, job.cand.provider, providerCfg, job.cand.model),
+            options.signal,
+          );
+          const text = await raceWithAbort(extractResultText(result), options.signal);
+          passed = job.probe.grade(text);
+        } catch (err) {
+          if (isAbortError(err)) return;
+          error = err instanceof Error ? err.message : String(err);
+        }
 
-    const latencyMs = Number((performance.now() - t0).toFixed(1));
-    outcomesByModel.get(job.key)!.set(job.probe.id, {
-      probeId: job.probe.id,
-      band: job.probe.band,
-      riskScore: riskScores.get(job.probe.id) ?? job.probe.fallbackRiskScore,
-      passed,
-      latencyMs,
-      ...(error ? { error } : {}),
-    });
+        if (options.signal?.aborted) return;
+        const latencyMs = Number((performance.now() - t0).toFixed(1));
+        outcomesByModel.get(job.key)!.set(job.probe.id, {
+          probeId: job.probe.id,
+          band: job.probe.band,
+          riskScore: riskScores.get(job.probe.id) ?? job.probe.fallbackRiskScore,
+          passed,
+          latencyMs,
+          ...(error ? { error } : {}),
+        });
 
-    completedProbes += 1;
-    options.onProgress?.({
-      phase: "probe",
-      candidateKey: job.key,
-      probeId: job.probe.id,
-      completed: completedProbes,
-      total: jobs.length,
-    });
-  });
+        completedProbes += 1;
+        options.onProgress?.({
+          phase: "probe",
+          candidateKey: job.key,
+          probeId: job.probe.id,
+          band: job.probe.band,
+          completed: completedProbes,
+          total: jobs.length,
+          passed,
+          ...(error ? { error } : {}),
+          latencyMs,
+        });
+      },
+      options.signal,
+    );
+  }
 
   // 3. Summarize per-model performance
   const modelSummaries: ModelCalibrationSummary[] = [];
@@ -609,6 +676,18 @@ export async function runActiveCalibration(
       avgLatencyMs: total > 0 ? Number((totalLat / total).toFixed(1)) : 0,
       byBand,
     });
+  }
+
+  // Do NOT solve or persist partial thresholds to SQLite when cancelled mid-run
+  if (options.signal?.aborted) {
+    return {
+      probesEvaluated: probes.length,
+      usedClassifier: usedClassifierCount > 0,
+      dryRun,
+      cancelled: true,
+      models: modelSummaries,
+      profiles: [],
+    };
   }
 
   // 4. Solve empirical thresholds per profile in order: high -> standard -> frontier
@@ -726,6 +805,7 @@ export async function runActiveCalibration(
     probesEvaluated: probes.length,
     usedClassifier: usedClassifierCount > 0,
     dryRun,
+    cancelled: false,
     models: modelSummaries,
     profiles: profileSummaries,
   };
@@ -739,6 +819,9 @@ export function formatActiveCalibrationReport(
 ): string {
   const lines: string[] = [
     `DecisionRouter Active Calibration (${report.probesEvaluated} probes, classifier=${report.usedClassifier ? "gemini" : "fallback-prior"}, dryRun=${report.dryRun})`,
+    ...(report.cancelled
+      ? ["[CANCELLED — partial results; saved thresholds unchanged]"]
+      : []),
     "",
     "Model Probe Results:",
   ];

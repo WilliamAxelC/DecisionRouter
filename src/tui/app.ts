@@ -11,6 +11,7 @@ import {
   updateServerSettings,
   updateTierCandidates,
   upsertCustomProviderRaw,
+  upsertProviderAuthHeadersRaw,
   validateRawConfig,
   type TierKey,
 } from "../config/editor.js";
@@ -24,8 +25,17 @@ import type { ProfileConfig, RouterConfig } from "../config/schema.js";
 import { parseOpenAIRequest } from "../protocols/openai.js";
 import { AutoCalibrator, formatCandidateKey } from "../router/auto-calibrator.js";
 import {
+  formatBenchmarkReport,
+  runBenchmarkSuite,
+  saveBenchmarkReportFiles,
+  type BenchmarkEvalMode,
+  type BenchmarkPreset,
+  type BenchmarkProgressEvent,
+} from "../router/benchmark-suite.js";
+import {
   formatActiveCalibrationReport,
   runActiveCalibration,
+  type CalibrationProgressEvent,
 } from "../router/calibration-suite.js";
 import { DecisionEngine } from "../router/engine.js";
 import {
@@ -165,6 +175,7 @@ export type TuiModal =
       }>;
       focusIndex: number;
       buttonIndex: 0 | 1;
+      submitLabel?: string;
       error?: string;
       meta?: Record<string, string>;
     }
@@ -191,6 +202,42 @@ export type TuiModal =
       scroll?: number;
     };
 
+export interface BackgroundJobLogEntry {
+  text: string;
+  ok?: boolean;
+}
+
+export interface BackgroundJobState {
+  id: string;
+  kind: "calibration" | "benchmark";
+  title: string;
+  status: "running" | "done" | "cancelled" | "error";
+  phase: string;
+  completed: number;
+  total: number;
+  passed: number;
+  failed: number;
+  errors: number;
+  currentItem?: string;
+  startedAtMs: number;
+  finishedAtMs?: number;
+  summaryLine?: string;
+  reportTitle?: string;
+  reportLines?: string[];
+  savedPaths?: { markdownPath: string; jsonPath: string };
+  recentEvents: BackgroundJobLogEntry[];
+  errorMessage?: string;
+}
+
+export interface BenchmarkUiSettings {
+  preset: BenchmarkPreset;
+  mode: BenchmarkEvalMode;
+  profile: string;
+  useClassifier: boolean;
+  concurrency: number;
+  saveReport: boolean;
+}
+
 export interface TuiState {
   tab: TuiTab;
   standaloneSetup: boolean;
@@ -209,6 +256,9 @@ export interface TuiState {
   envValues: Record<string, string>;
   toast?: { kind: "info" | "success" | "warn" | "error"; text: string; expiresAtMs: number };
   busyMessage?: string;
+  backgroundJob: BackgroundJobState | null;
+  jobSpinnerFrame: number;
+  benchmarkSettings: BenchmarkUiSettings;
   dashboardIndex: number;
   wizard: SetupWizardState;
   settingsIndex: number;
@@ -294,13 +344,27 @@ function getTierCandidateList(
     }));
 }
 
-function getClassifierModeFromRaw(
-  rawConfig: Record<string, unknown>,
-): ClassifierSetupMode {
+function getClassifierModeFromRaw(rawConfig: Record<string, unknown>): string {
   const dm = asObj(rawConfig.decisionModel);
+  const provider = String(dm.provider ?? "gemini");
+  const models = asArr(dm.models).map((m) => asObj(m));
+  const firstModel = String(models[0]?.id ?? "");
+
+  if (provider === "heuristic") return "heuristic-only";
+  if (provider === "openai" || provider === "anthropic") {
+    return `custom-api (${provider}${firstModel ? `: ${firstModel}` : ""})`;
+  }
+  const baseUrl = String(dm.baseUrl ?? "");
+  if (
+    provider === "gemini" &&
+    baseUrl &&
+    baseUrl !== "https://generativelanguage.googleapis.com/v1beta"
+  ) {
+    return `custom-api (gemini${firstModel ? `: ${firstModel}` : ""})`;
+  }
+
   const keys = asArr(dm.apiKeys);
   if (keys.length === 0) return "heuristic-only";
-  const models = asArr(dm.models).map((m) => asObj(m));
   if (models.some((m) => m.api === "decisions" || m.id === "gemini-decision-1")) {
     return "gemini-decisions";
   }
@@ -499,12 +563,83 @@ interface ProviderListRow {
   configured: boolean;
   custom: boolean;
   modelsCount: number;
+  isAddAction?: boolean;
+}
+
+interface EnvKeyRow {
+  key: string;
+  label: string;
+  isAddAction?: boolean;
+}
+
+function deriveCustomEnvKeyName(providerId: string): string {
+  const cleaned = providerId
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const safe = /^[A-Z_]/.test(cleaned) ? cleaned : `CUSTOM_${cleaned}`;
+  return `${safe || "CUSTOM"}_API_KEY`;
+}
+
+function extractEnvVarName(apiKeyRef: unknown): string | undefined {
+  if (typeof apiKeyRef !== "string") return undefined;
+  const m = /\$\{([A-Za-z_][A-Za-z0-9_]*)/.exec(apiKeyRef);
+  return m?.[1];
+}
+
+function buildEnvKeyRows(state: TuiState): EnvKeyRow[] {
+  const rows: EnvKeyRow[] = [
+    {
+      key: "__add_key__",
+      label: "Add Custom API Key (.env var)...",
+      isAddAction: true,
+    },
+    ...MANAGED_ENV_KEYS.map((k) => ({ key: k.key, label: k.label })),
+  ];
+  const seen = new Set<string>(MANAGED_ENV_KEYS.map((k) => k.key));
+
+  const providersMap = asObj(state.rawConfig.providers);
+  for (const [pid, val] of Object.entries(providersMap)) {
+    const obj = asObj(val);
+    const envName = extractEnvVarName(obj.apiKey);
+    if (envName && !seen.has(envName)) {
+      seen.add(envName);
+      rows.push({ key: envName, label: `Provider (${pid})` });
+    }
+  }
+
+  for (const prov of state.wizard.apiProviders) {
+    if (prov.envKeyName && !seen.has(prov.envKeyName)) {
+      seen.add(prov.envKeyName);
+      rows.push({ key: prov.envKeyName, label: `Provider (${prov.id})` });
+    }
+  }
+
+  for (const envName of Object.keys(state.envValues)) {
+    if (!seen.has(envName)) {
+      seen.add(envName);
+      rows.push({ key: envName, label: "Custom .env key" });
+    }
+  }
+
+  return rows;
 }
 
 function buildProviderRows(state: TuiState): ProviderListRow[] {
   const providersMap = asObj(state.rawConfig.providers);
   const seen = new Set<string>();
-  const rows: ProviderListRow[] = [];
+  const rows: ProviderListRow[] = [
+    {
+      id: "__add_custom__",
+      label: "Add Custom API Provider (OpenAI / Anthropic / Gemini)...",
+      type: "custom",
+      enabled: false,
+      configured: false,
+      custom: false,
+      modelsCount: 0,
+      isAddAction: true,
+    },
+  ];
 
   for (const entry of PROVIDER_CATALOG) {
     seen.add(entry.id);
@@ -539,12 +674,16 @@ function buildProviderRows(state: TuiState): ProviderListRow[] {
   for (const [id, val] of Object.entries(providersMap)) {
     if (seen.has(id)) continue;
     const obj = asObj(val);
+    const envVar = extractEnvVarName(obj.apiKey);
+    const configured = envVar
+      ? Boolean(state.envValues[envVar] || process.env[envVar])
+      : true;
     rows.push({
       id,
       label: `Custom (${String(obj.baseUrl ?? id)})`,
       type: String(obj.type ?? "openai"),
       enabled: true,
-      configured: true,
+      configured,
       custom: true,
       modelsCount: Object.keys(asObj(obj.models)).length,
     });
@@ -607,6 +746,16 @@ export function createInitialTuiState(opts?: {
     discovery: null,
     envPath,
     envValues: envParsed.values,
+    backgroundJob: null,
+    jobSpinnerFrame: 0,
+    benchmarkSettings: {
+      preset: "fast",
+      mode: "router-only",
+      profile: activeProfileName,
+      useClassifier: true,
+      concurrency: 2,
+      saveReport: true,
+    },
     dashboardIndex: 0,
     wizard,
     settingsIndex: 0,
@@ -622,6 +771,12 @@ export function createInitialTuiState(opts?: {
 
 function getDashboardActions(state: TuiState) {
   const isRunning = state.daemonStatus.state === "running";
+  const calRunning =
+    state.backgroundJob?.status === "running" &&
+    state.backgroundJob.kind === "calibration";
+  const benchRunning =
+    state.backgroundJob?.status === "running" &&
+    state.backgroundJob.kind === "benchmark";
   return [
     {
       id: "toggle",
@@ -630,12 +785,88 @@ function getDashboardActions(state: TuiState) {
     },
     { id: "restart", hotkey: "r", label: "Restart Router Daemon" },
     { id: "test-route", hotkey: "t", label: "Test Route (Preview Routing Decision)" },
-    { id: "calibrate", hotkey: "c", label: "Run Active Calibration (20 Probes)" },
+    {
+      id: "calibrate",
+      hotkey: "c",
+      label: calRunning
+        ? "View Active Calibration Progress"
+        : "Run Active Calibration (20 Probes)",
+    },
+    {
+      id: "benchmark",
+      hotkey: "b",
+      label: benchRunning
+        ? "View Benchmark Progress"
+        : "Run Benchmark Suite (Fast / Balanced / Complete)",
+    },
+    {
+      id: "add-custom-api",
+      hotkey: "a",
+      label: "Add Custom API Provider (URL / Key / Models)",
+    },
     { id: "reset-cal", hotkey: "x", label: "Reset Saved Calibration State" },
     { id: "snippets", hotkey: "p", label: "Client Setup Snippets (PowerShell / CMD / Bash)" },
     { id: "dashboard", hotkey: "d", label: "Open Web Dashboard in Browser" },
     { id: "setup", hotkey: "w", label: "Launch Quick Setup" },
   ];
+}
+
+function getSpinnerGlyph(spinnerFrame: number, unicode: boolean): string {
+  const frames = unicode
+    ? ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    : ["|", "/", "-", "\\"];
+  return frames[Math.abs(spinnerFrame) % frames.length];
+}
+
+function renderBackgroundJobSummaryLines(
+  job: BackgroundJobState,
+  cols: number,
+  unicode: boolean,
+  spinnerFrame: number,
+  compact: boolean,
+): string[] {
+  const innerW = Math.max(24, cols - 4);
+  const ratio = job.total > 0 ? job.completed / job.total : 0;
+  const pct = job.total > 0 ? Math.min(100, Math.round(ratio * 100)) : 0;
+  const elapsedSec = Math.max(
+    0,
+    Math.round(((job.finishedAtMs ?? Date.now()) - job.startedAtMs) / 1000),
+  );
+
+  if (job.status === "running") {
+    const spin = getSpinnerGlyph(spinnerFrame, unicode);
+    const bar = renderBar(ratio, compact ? 14 : 24, unicode);
+    const titleStr = truncateAnsi(job.title, compact ? 24 : 36);
+    const line1 = `${ANSI.yellow}${spin}${ANSI.reset} ${ANSI.bold}${titleStr}${ANSI.reset}  ${bar} ${job.completed}/${job.total} (${pct}%) | ${job.phase} | ${elapsedSec}s`;
+    const itemStr = truncateAnsi(
+      job.currentItem ?? "starting...",
+      compact ? 22 : Math.max(24, innerW - 56),
+    );
+    const line2 = `${ANSI.green}Pass:${job.passed}${ANSI.reset}  ${ANSI.yellow}Fail:${job.failed}${ANSI.reset}  ${ANSI.red}Err:${job.errors}${ANSI.reset} | ${itemStr}  ${ANSI.dim}[v] Details  [K] Cancel${ANSI.reset}`;
+    const out = [line1, line2];
+    if (!compact && job.recentEvents.length > 0) {
+      for (const ev of job.recentEvents.slice(0, 2)) {
+        const clr =
+          ev.ok === true ? ANSI.green : ev.ok === false ? ANSI.red : ANSI.dim;
+        out.push(`${clr}${truncateAnsi(ev.text, innerW)}${ANSI.reset}`);
+      }
+    }
+    return out;
+  }
+
+  const badge =
+    job.status === "done"
+      ? `${ANSI.green}DONE${ANSI.reset}`
+      : job.status === "cancelled"
+        ? `${ANSI.yellow}CANCELLED${ANSI.reset}`
+        : `${ANSI.red}ERROR${ANSI.reset}`;
+  const detailText = job.summaryLine ?? job.errorMessage ?? "";
+  const line1 = `${badge} ${ANSI.bold}${truncateAnsi(job.title, compact ? 26 : 38)}${ANSI.reset} (${elapsedSec}s)${detailText ? ` — ${truncateAnsi(detailText, Math.max(16, innerW - 48))}` : ""}`;
+  const savedSuffix = job.savedPaths
+    ? `   Saved: ${path.basename(job.savedPaths.markdownPath)}`
+    : "";
+  const line2 = `${ANSI.dim}[v] View Full Report   [X] Dismiss${savedSuffix}${ANSI.reset}`;
+  return [line1, line2];
 }
 
 function renderDashboardBody(
@@ -655,26 +886,35 @@ function renderDashboardBody(
       ? `${ANSI.yellow}~ STARTING${ANSI.reset}`
       : `${ANSI.red}${state.unicode ? "○" : "o"} STOPPED${ANSI.reset}`;
 
+  const profileNames = Object.keys(cfg.profiles);
+  const altProfiles = profileNames
+    .filter((p) => p !== state.activeProfileName)
+    .slice(0, 3);
   const serverLines = [
     `Status:    ${statusBadge}${state.daemonStatus.pid ? ` (PID ${state.daemonStatus.pid})` : ""}${state.daemonStatus.external ? " [external]" : ""}`,
     `Uptime:    ${formatDuration(state.daemonStatus.uptimeSec)}`,
     `OpenAI:    ${ANSI.cyan}${baseUrl}/v1${ANSI.reset}`,
     `Anthropic: ${ANSI.cyan}${baseUrl}${ANSI.reset}`,
+    `Client Mdl:${ANSI.green} ${state.activeProfileName}${ANSI.reset}${altProfiles.length > 0 ? ` ${ANSI.dim}(or ${altProfiles.join(", ")})${ANSI.reset}` : ""}`,
     `Web UI:    ${cfg.server.dashboardEnabled ? `${baseUrl}/_router` : "(disabled)"}`,
-    `Config:    ${path.basename(state.configPath)}${state.configExists ? "" : " (not saved yet)"}`,
-    `Profile:   ${state.activeProfileName} | Keys: ${cfg.decisionModel.apiKeys.length || 0} decision`,
+    `Config:    ${path.basename(state.configPath)}${state.configExists ? "" : " (unsaved)"} | Keys: ${cfg.decisionModel.apiKeys.length || 0} decision`,
   ];
 
   const actions = getDashboardActions(state);
-  const actionLines = actions.map((act, idx) => {
-    const selected = idx === state.dashboardIndex;
+  const formatActionRow = (
+    act: (typeof actions)[number],
+    _idx: number,
+    selected: boolean,
+  ) => {
     const pointer = selected
       ? `${ANSI.cyan}${state.unicode ? "❯" : ">"}${ANSI.reset}`
       : " ";
     const keyTag = `${ANSI.yellow}[${act.hotkey}]${ANSI.reset}`;
-    const label = selected ? `${ANSI.bold}${ANSI.cyan}${act.label}${ANSI.reset}` : act.label;
+    const label = selected
+      ? `${ANSI.bold}${ANSI.cyan}${act.label}${ANSI.reset}`
+      : act.label;
     return `${pointer} ${keyTag} ${label}`;
-  });
+  };
 
   const stats = state.stats;
   const statsLines: string[] = [];
@@ -697,7 +937,7 @@ function renderDashboardBody(
   } else {
     statsLines.push("No recorded proxy traffic in the last 24h.");
     statsLines.push(
-      `Point any OpenAI or Anthropic client to ${ANSI.cyan}${baseUrl}${ANSI.reset} to start routing.`,
+      `Point any OpenAI/Anthropic client to ${ANSI.cyan}${baseUrl}${ANSI.reset} with model ${ANSI.green}${state.activeProfileName}${ANSI.reset} ([p] snippets).`,
     );
   }
 
@@ -713,24 +953,124 @@ function renderDashboardBody(
   if (cols >= 96) {
     const leftW = Math.floor((cols - 2) / 2);
     const rightW = cols - leftW - 2;
+    const jobBox: string[] = state.backgroundJob
+      ? renderBox(
+          state.backgroundJob.status === "running"
+            ? `Live Progress — ${state.backgroundJob.title}`
+            : `Last Run — ${state.backgroundJob.title}`,
+          renderBackgroundJobSummaryLines(
+            state.backgroundJob,
+            cols,
+            state.unicode,
+            state.jobSpinnerFrame,
+            maxLines < 26,
+          ),
+          cols,
+          state.unicode,
+          state.backgroundJob.status === "running"
+            ? ANSI.yellow
+            : state.backgroundJob.status === "done"
+              ? ANSI.green
+              : ANSI.red,
+        )
+      : [];
+
+    const reservedStatsRows = Math.min(6, statsLines.length + 2);
+    const topMaxRows = Math.max(9, maxLines - jobBox.length - reservedStatsRows);
+    const actionInnerCap = Math.min(actions.length, Math.max(5, topMaxRows - 2));
+    const actionLines = renderListWindow(
+      actions,
+      state.dashboardIndex,
+      actionInnerCap,
+      formatActionRow,
+    );
+
     const leftBox = renderBox("Server Status", serverLines, leftW, state.unicode);
-    const rightBox = renderBox("Quick Actions (↑/↓ + Enter or hotkey)", actionLines, rightW, state.unicode);
+    const rightBox = renderBox(
+      "Quick Actions (↑/↓ + Enter or hotkey)",
+      actionLines,
+      rightW,
+      state.unicode,
+    );
     const pairH = Math.max(leftBox.length, rightBox.length);
     for (let i = 0; i < pairH; i++) {
       const l = leftBox[i] ?? " ".repeat(leftW);
       const r = rightBox[i] ?? " ".repeat(rightW);
       lines.push(`${l}  ${r}`);
     }
+    if (jobBox.length > 0) {
+      lines.push(...jobBox);
+    }
+    const rem = maxLines - lines.length;
+    if (rem >= 4) {
+      const trimmedStats =
+        statsLines.length + 2 > rem ? statsLines.slice(0, rem - 2) : statsLines;
+      lines.push(
+        ...renderBox("24h Routing & Calibration", trimmedStats, cols, state.unicode),
+      );
+    }
   } else {
-    lines.push(...renderBox("Server Status", serverLines, cols, state.unicode));
-    lines.push(
-      ...renderBox("Quick Actions (↑/↓ + Enter)", actionLines, cols, state.unicode),
+    const compactServerLines = [
+      `Status: ${statusBadge}${state.daemonStatus.pid ? ` (${state.daemonStatus.pid})` : ""} | Up: ${formatDuration(state.daemonStatus.uptimeSec)} | Keys: ${cfg.decisionModel.apiKeys.length || 0}`,
+      `URLs:   ${ANSI.cyan}${baseUrl}/v1${ANSI.reset} (OAI) | ${ANSI.cyan}${baseUrl}${ANSI.reset} (Ant)`,
+      `Model:  ${ANSI.green}${state.activeProfileName}${ANSI.reset} | AutoCal hi=${eff.highRiskThreshold.toFixed(2)} fr=${eff.frontierRiskThreshold.toFixed(2)} (${savedCal}p)`,
+    ];
+    lines.push(...renderBox("Server Status", compactServerLines, cols, state.unicode));
+
+    if (state.backgroundJob) {
+      const jobBorder =
+        state.backgroundJob.status === "running"
+          ? ANSI.yellow
+          : state.backgroundJob.status === "done"
+            ? ANSI.green
+            : ANSI.red;
+      const jobTitle =
+        state.backgroundJob.status === "running"
+          ? "Live Progress"
+          : "Last Run";
+      lines.push(
+        ...renderBox(
+          jobTitle,
+          renderBackgroundJobSummaryLines(
+            state.backgroundJob,
+            cols,
+            state.unicode,
+            state.jobSpinnerFrame,
+            true,
+          ),
+          cols,
+          state.unicode,
+          jobBorder,
+        ),
+      );
+    }
+
+    const rem = maxLines - lines.length;
+    const reserveStats = !state.backgroundJob && rem >= 11 ? 5 : 0;
+    const actionInnerCap = Math.max(3, rem - reserveStats - 2);
+    const actionLines = renderListWindow(
+      actions,
+      state.dashboardIndex,
+      actionInnerCap,
+      formatActionRow,
     );
+    lines.push(
+      ...renderBox("Quick Actions (↑/↓ + Enter or hotkey)", actionLines, cols, state.unicode),
+    );
+
+    const remAfter = maxLines - lines.length;
+    if (reserveStats > 0 && remAfter >= 4) {
+      lines.push(
+        ...renderBox(
+          "24h Routing & Calibration",
+          statsLines.slice(0, remAfter - 2),
+          cols,
+          state.unicode,
+        ),
+      );
+    }
   }
 
-  lines.push(
-    ...renderBox("24h Routing & Calibration", statsLines, cols, state.unicode),
-  );
   return lines.slice(0, maxLines);
 }
 
@@ -834,14 +1174,21 @@ function renderModelsBody(
     );
   } else {
     const providers = buildProviderRows(state);
+    const safeIdx = Math.max(0, Math.min(state.modelsIndex, providers.length - 1));
     const listLines = renderListWindow(
       providers,
-      state.modelsIndex,
+      safeIdx,
       visibleCap,
       (p, _idx, selected) => {
         const pointer = selected
           ? `${ANSI.cyan}${state.unicode ? "❯" : ">"}${ANSI.reset}`
           : " ";
+        if (p.isAddAction) {
+          const addLbl = selected
+            ? `${ANSI.bold}${ANSI.cyan}${p.label}${ANSI.reset}`
+            : `${ANSI.green}${p.label}${ANSI.reset}`;
+          return `${pointer} ${ANSI.green}[+]${ANSI.reset} ${addLbl}`;
+        }
         const status = p.enabled
           ? `${ANSI.green}[ON ]${ANSI.reset}`
           : `${ANSI.dim}[off]${ANSI.reset}`;
@@ -853,7 +1200,7 @@ function renderModelsBody(
       },
     );
     boxLines = renderBox(
-      "Providers (Enter/Space: toggle | a: add custom endpoint | x: remove custom)",
+      "Providers (Enter: add/toggle/edit | a: custom API | h: auth/hdrs | p: probe | x: del)",
       listLines,
       cols,
       state.unicode,
@@ -869,14 +1216,22 @@ function renderKeysBody(
   maxLines: number,
 ): string[] {
   const visibleCap = Math.max(6, maxLines - 5);
+  const keyRows = buildEnvKeyRows(state);
+  const safeIdx = Math.max(0, Math.min(state.keysIndex, keyRows.length - 1));
   const listLines = renderListWindow(
-    MANAGED_ENV_KEYS,
-    state.keysIndex,
+    keyRows,
+    safeIdx,
     visibleCap,
     (item, _idx, selected) => {
       const pointer = selected
         ? `${ANSI.cyan}${state.unicode ? "❯" : ">"}${ANSI.reset}`
         : " ";
+      if (item.isAddAction) {
+        const addLbl = selected
+          ? `${ANSI.bold}${ANSI.cyan}${item.label}${ANSI.reset}`
+          : `${ANSI.green}${item.label}${ANSI.reset}`;
+        return `${pointer} ${ANSI.green}[+]${ANSI.reset} ${addLbl}`;
+      }
       const rawVal = state.envValues[item.key] || process.env[item.key] || "";
       const isSet = rawVal.trim().length > 0;
       const badge = isSet
@@ -891,7 +1246,7 @@ function renderKeysBody(
   );
 
   return [
-    `Env file: ${ANSI.cyan}${state.envPath}${ANSI.reset}  (masked display; Enter sets key, x clears, p probes live)`,
+    `Env file: ${ANSI.cyan}${state.envPath}${ANSI.reset}  (Enter sets/adds, a adds var, x clears, p probes)`,
     ...renderBox("API Keys & Secrets (.env)", listLines, cols, state.unicode),
   ].slice(0, maxLines);
 }
@@ -1018,17 +1373,19 @@ function overlayModal(
       inner.push("");
     }
     const onBtns = modal.focusIndex === modal.fields.length;
+    const primaryLabel = modal.submitLabel ?? "Save";
     const saveBtn =
       onBtns && modal.buttonIndex === 0
-        ? `${ANSI.bold}${ANSI.inverse}${ANSI.cyan} [ Save ] ${ANSI.reset}`
-        : " [ Save ] ";
+        ? `${ANSI.bold}${ANSI.inverse}${ANSI.cyan} [ ${primaryLabel} ] ${ANSI.reset}`
+        : ` [ ${primaryLabel} ] `;
     const cancelBtn =
       onBtns && modal.buttonIndex === 1
         ? `${ANSI.bold}${ANSI.inverse}${ANSI.cyan} [ Cancel ] ${ANSI.reset}`
         : " [ Cancel ] ";
     inner.push(`              ${saveBtn}   ${cancelBtn}`);
+    const hasEnum = modal.fields.some((f) => f.kind === "enum");
     inner.push(
-      `${ANSI.dim}Tab/↑↓: move   Ctrl+U: clear   Enter: next/save   Esc: cancel${ANSI.reset}`,
+      `${ANSI.dim}Tab/↑↓: move   ${hasEnum ? "←/→/Space: cycle   " : "Ctrl+U: clear   "}Enter: next/${primaryLabel.toLowerCase()}   Esc: cancel${ANSI.reset}`,
     );
   } else if (modal.kind === "checklist") {
     if (modal.subtitle) {
@@ -1157,16 +1514,33 @@ export function renderTuiFrame(
             ? ANSI.green
             : ANSI.cyan;
     statusLine = ` ${color}${state.toast.text}${ANSI.reset}`;
+  } else if (state.backgroundJob?.status === "running") {
+    const job = state.backgroundJob;
+    const spin = getSpinnerGlyph(state.jobSpinnerFrame, state.unicode);
+    const ratio = job.total > 0 ? job.completed / job.total : 0;
+    const pct = job.total > 0 ? Math.min(100, Math.round(ratio * 100)) : 0;
+    const elapsedSec = Math.max(0, Math.round((now - job.startedAtMs) / 1000));
+    const bar = renderBar(ratio, 12, state.unicode);
+    statusLine = ` ${ANSI.yellow}${spin} ${truncateAnsi(job.title, 26)}${ANSI.reset} ${bar} ${job.completed}/${job.total} (${pct}%) ${job.phase} ${elapsedSec}s  ${ANSI.dim}[v] View [K] Cancel${ANSI.reset}`;
+  } else if (state.backgroundJob) {
+    const job = state.backgroundJob;
+    const color =
+      job.status === "done"
+        ? ANSI.green
+        : job.status === "cancelled"
+          ? ANSI.yellow
+          : ANSI.red;
+    statusLine = ` ${color}${job.status.toUpperCase()}: ${truncateAnsi(job.summaryLine ?? job.title, Math.max(20, safeCols - 28))}${ANSI.reset}  ${ANSI.dim}[v] Report${ANSI.reset}`;
   }
 
   const hintByTab: Record<TuiTab, string> = {
-    dashboard: "1-6 Tabs | Tab Next | s Start/Stop | r Restart | t Test Route | c Calibrate | ? Help | q Quit",
+    dashboard: "1-6 Tabs | s Start/Stop | c Calibrate | b Bench | v Job | a Custom API | ? Help | q Quit",
     setup: state.standaloneSetup
       ? "↑↓/jk Move | Enter Action | b/Esc Back | n Next | ? Help | q Quit"
       : "1-6 Tabs | ↑↓/jk Move | Enter Action | b/Esc Back | n Next | ? Help | q Quit",
     settings: "1-6 Tabs | ↑↓/jk Select | Enter Edit/Toggle | S Save | R Save+Restart | u Revert | q Quit",
     models: "1-6 Tabs | ←/→ Tiers/Providers | Enter Edit/Toggle | a Add | S Save | R Save+Restart | q Quit",
-    keys: "1-6 Tabs | ↑↓/jk Select | Enter Set Key (.env) | x Clear | p Probe Live | q Quit",
+    keys: "1-6 Tabs | ↑↓/jk Select | Enter Set/Add | a Add Var | x Clear | p Probe | q Quit",
     logs: "1-6 Tabs | v Switch Server/Decisions | ↑↓/jk Scroll | f Refresh | q Quit",
   };
   const footerLine = `${ANSI.dim} ${hintByTab[state.tab]}${ANSI.reset}`;
@@ -1231,6 +1605,49 @@ function collectCandidateOptions(state: TuiState): Array<{
     value: "__custom__",
   });
   return out;
+}
+
+function parseAuthHeaderFormFields(vals: Record<string, string>): {
+  authHeader?: string;
+  authPrefix?: string;
+  queryParams?: Record<string, string>;
+  headers?: Record<string, string>;
+} {
+  const authHeader = (vals.authHeader ?? "").trim() || undefined;
+  const rawPrefix = (vals.authPrefix ?? "").trim();
+  const authPrefix =
+    rawPrefix === '""' || rawPrefix === "''"
+      ? ""
+      : rawPrefix || undefined;
+
+  const qp: Record<string, string> = {};
+  const qpRaw = (vals.queryParams ?? "").trim();
+  if (qpRaw) {
+    for (const pair of qpRaw.split("&")) {
+      const eq = pair.indexOf("=");
+      if (eq > 0) {
+        qp[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+      }
+    }
+  }
+
+  const hdrs: Record<string, string> = {};
+  const hdrRaw = (vals.headers ?? "").trim();
+  if (hdrRaw) {
+    for (const pair of hdrRaw.split(";")) {
+      const colon = pair.indexOf(":");
+      if (colon > 0) {
+        hdrs[pair.slice(0, colon).trim()] = pair.slice(colon + 1).trim();
+      }
+    }
+  }
+
+  return {
+    authHeader,
+    authPrefix,
+    queryParams: Object.keys(qp).length > 0 ? qp : undefined,
+    headers: Object.keys(hdrs).length > 0 ? hdrs : undefined,
+  };
 }
 
 function parseCandidateString(raw: string): CandidateRef | null {
@@ -1306,6 +1723,8 @@ export async function runControlCenterTui(opts?: {
   let polling = false;
   let modalLock = false;
   let activeAbortController: AbortController | null = null;
+  const activeJobAbort: { controller: AbortController | null } = { controller: null };
+  let jobTicker: NodeJS.Timeout | null = null;
   let savedSuccessfully = false;
   let pausedChecklistModal: Extract<TuiModal, { kind: "checklist" }> | null = null;
 
@@ -1322,6 +1741,11 @@ export async function runControlCenterTui(opts?: {
     screen.draw(renderTuiFrame(state, cols, rows));
   };
 
+  const resolveStoreDbPath = (cfg: RouterConfig): string =>
+    path.isAbsolute(cfg.server.dbPath)
+      ? cfg.server.dbPath
+      : path.join(path.dirname(state.configPath), cfg.server.dbPath);
+
   const refreshRuntimeData = async () => {
     if (polling) return;
     polling = true;
@@ -1331,9 +1755,7 @@ export async function runControlCenterTui(opts?: {
       state.daemonStatus = status;
       state.logLines = readDaemonLogs({ configPath: state.configPath, lines: 200 });
 
-      const dbPath = path.isAbsolute(cfg.server.dbPath)
-        ? cfg.server.dbPath
-        : path.join(path.dirname(state.configPath), cfg.server.dbPath);
+      const dbPath = resolveStoreDbPath(cfg);
       if (fs.existsSync(dbPath)) {
         const store = new DecisionStore(dbPath);
         try {
@@ -1529,7 +1951,10 @@ export async function runControlCenterTui(opts?: {
         : [
             "Control Center Shortcuts:",
             "  1-6 / Tab    : Switch view tabs (Dashboard..Logs)",
+            "  c / b / a    : Dashboard: Calibrate / Benchmark Suite / Add Custom API",
+            "  v / K / X    : View live job or report / Cancel running job / Dismiss job",
             "  Enter / Space: Activate or toggle selected item",
+            "  h / p        : Models Providers: Edit Auth+Headers / Probe /models",
             "  S / R / u    : Save config / Save+Restart / Revert unsaved",
           ];
     state.modal = {
@@ -1539,6 +1964,7 @@ export async function runControlCenterTui(opts?: {
       lines: [
         "Global Navigation:",
         "  Up/Down or k/j : Move cursor in lists (always safe, zero collisions)",
+        "  K              : Cancel running background calibration/benchmark",
         "  q              : Quit TUI (asks confirmation if unsaved changes exist)",
         "  Ctrl+U / Ctrl+W: Clear text field / delete previous word in modals",
         "  ?              : Toggle this Help overlay",
@@ -1546,6 +1972,432 @@ export async function runControlCenterTui(opts?: {
         ...wizardHelp,
       ],
       scroll: 0,
+    };
+    draw();
+  };
+
+  const buildJobModalLines = (job: BackgroundJobState): string[] => {
+    if (job.status === "running") {
+      const elapsedSec = Math.max(
+        0,
+        Math.round((Date.now() - job.startedAtMs) / 1000),
+      );
+      const ratio = job.total > 0 ? job.completed / job.total : 0;
+      const pct = job.total > 0 ? Math.min(100, Math.round(ratio * 100)) : 0;
+      const spin = getSpinnerGlyph(state.jobSpinnerFrame, state.unicode);
+      const bar = renderBar(ratio, 26, state.unicode);
+      return [
+        `${spin} ${job.title}   [${job.phase}]   ${elapsedSec}s elapsed`,
+        `${bar}  ${job.completed}/${job.total} (${pct}%)`,
+        `Results: passed=${job.passed}  failed=${job.failed}  errors=${job.errors}`,
+        `Current: ${job.currentItem ?? "initializing..."}`,
+        "",
+        "Recent Progress:",
+        ...(job.recentEvents.length > 0
+          ? job.recentEvents.slice(0, 8).map((e) => `  ${e.text}`)
+          : ["  (waiting for first completion...)"]),
+        "",
+        "Esc/Enter: close (keeps running in background) | K: cancel job",
+      ];
+    }
+    return job.reportLines ?? [job.errorMessage ?? job.summaryLine ?? "No report available."];
+  };
+
+  const syncLiveJobModal = () => {
+    if (
+      state.modal?.kind === "info" &&
+      state.modal.id === "job-progress" &&
+      state.backgroundJob
+    ) {
+      state.modal.title =
+        state.backgroundJob.status === "running"
+          ? `Live Progress — ${state.backgroundJob.title}`
+          : (state.backgroundJob.reportTitle ?? state.backgroundJob.title);
+      state.modal.lines = buildJobModalLines(state.backgroundJob);
+    }
+  };
+
+  const openJobModal = () => {
+    if (!state.backgroundJob) {
+      setToast("info", "No calibration or benchmark run yet — press [c] or [b].");
+      draw();
+      return;
+    }
+    state.modal = {
+      kind: "info",
+      id: "job-progress",
+      title:
+        state.backgroundJob.status === "running"
+          ? `Live Progress — ${state.backgroundJob.title}`
+          : (state.backgroundJob.reportTitle ?? state.backgroundJob.title),
+      lines: buildJobModalLines(state.backgroundJob),
+      scroll: 0,
+    };
+    draw();
+  };
+
+  const stopJobTicker = () => {
+    if (jobTicker) {
+      clearInterval(jobTicker);
+      jobTicker = null;
+    }
+  };
+
+  const startJobTicker = () => {
+    stopJobTicker();
+    jobTicker = setInterval(() => {
+      if (!running || state.backgroundJob?.status !== "running") {
+        stopJobTicker();
+        return;
+      }
+      state.jobSpinnerFrame += 1;
+      syncLiveJobModal();
+      draw();
+    }, 350);
+    jobTicker.unref();
+  };
+
+  const cancelRunningJob = () => {
+    if (activeJobAbort.controller && state.backgroundJob?.status === "running") {
+      activeJobAbort.controller.abort();
+      state.backgroundJob.phase = "cancelling";
+      state.backgroundJob.currentItem = "stopping in-flight requests...";
+      setToast("warn", `Cancelling ${state.backgroundJob.title}...`);
+      syncLiveJobModal();
+      draw();
+    }
+  };
+
+  const startCalibrationJob = () => {
+    if (state.backgroundJob?.status === "running") {
+      setToast("warn", "A background job is already running ([v] View, [K] Cancel).");
+      openJobModal();
+      return;
+    }
+    let cfg: RouterConfig;
+    try {
+      cfg = validateRawConfig(state.rawConfig);
+    } catch (err) {
+      setToast("error", err instanceof Error ? err.message : String(err), 6500);
+      draw();
+      return;
+    }
+
+    const job: BackgroundJobState = {
+      id: `cal-${Date.now()}`,
+      kind: "calibration",
+      title: "Active Calibration (20 Probes)",
+      status: "running",
+      phase: "classify",
+      completed: 0,
+      total: 20,
+      passed: 0,
+      failed: 0,
+      errors: 0,
+      currentItem: "scoring probes...",
+      startedAtMs: Date.now(),
+      recentEvents: [],
+    };
+    state.backgroundJob = job;
+    state.jobSpinnerFrame = 0;
+
+    const ac = new AbortController();
+    activeJobAbort.controller = ac;
+    startJobTicker();
+    setToast(
+      "info",
+      "Calibration started in background — dashboard stays responsive ([v] View, [K] Cancel).",
+    );
+    draw();
+
+    void (async () => {
+      const store = new DecisionStore(resolveStoreDbPath(cfg));
+      try {
+        const report = await runActiveCalibration({
+          config: cfg,
+          store,
+          signal: ac.signal,
+          onProgress: (ev: CalibrationProgressEvent) => {
+            if (!running) return;
+            job.phase = ev.phase;
+            job.completed = ev.completed;
+            job.total = ev.total;
+            if (ev.phase === "probe") {
+              if (ev.passed) job.passed += 1;
+              else if (ev.error) job.errors += 1;
+              else job.failed += 1;
+              const lat =
+                ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
+              const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
+              const errNote = ev.error ? ` err:${ev.error.slice(0, 28)}` : "";
+              job.currentItem = `${ev.candidateKey ?? ""} · ${ev.probeId ?? ""}${lat}`;
+              job.recentEvents.unshift({
+                text: `${mark} ${ev.candidateKey ?? ""} ${ev.probeId ?? ""} (${ev.band ?? ""})${lat}${errNote}`,
+                ok: ev.passed,
+              });
+              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+            } else if (ev.phase === "classify") {
+              job.currentItem = `scoring ${ev.probeId ?? ""} (${ev.band ?? ""})`;
+            } else if (ev.phase === "solve") {
+              job.currentItem = `fitting thresholds (${ev.completed}/${ev.total})`;
+            }
+            syncLiveJobModal();
+            draw();
+          },
+        });
+        job.finishedAtMs = Date.now();
+        job.reportTitle = "Active Calibration Report";
+        job.reportLines = formatActiveCalibrationReport(report).split(/\r?\n/);
+        if (report.cancelled || ac.signal.aborted) {
+          job.status = "cancelled";
+          job.summaryLine = "Cancelled (saved thresholds unchanged)";
+          if (running) setToast("warn", "Active calibration cancelled.");
+        } else {
+          job.status = "done";
+          const avgAcc =
+            report.models.length > 0
+              ? Math.round(
+                  report.models.reduce((s, m) => s + m.accuracyPct, 0) /
+                    report.models.length,
+                )
+              : 0;
+          job.summaryLine = `${report.models.length} model(s), avg ${avgAcc}% acc, ${report.profiles.length} profile(s) calibrated`;
+          if (running) {
+            setToast("success", "Active calibration complete — press [v] to view report.");
+          }
+        }
+      } catch (err) {
+        job.finishedAtMs = Date.now();
+        const msg = err instanceof Error ? err.message : String(err);
+        job.status = ac.signal.aborted ? "cancelled" : "error";
+        job.errorMessage = msg;
+        job.summaryLine = msg;
+        job.reportTitle = "Calibration Error";
+        job.reportLines = [`Active calibration failed: ${msg}`];
+        if (running) setToast("error", `Calibration failed: ${msg}`, 6500);
+      } finally {
+        store.close();
+        if (activeJobAbort.controller === ac) activeJobAbort.controller = null;
+        stopJobTicker();
+        if (running) {
+          syncLiveJobModal();
+          void refreshRuntimeData();
+          draw();
+        }
+      }
+    })();
+  };
+
+  const startBenchmarkJob = (settings: BenchmarkUiSettings) => {
+    if (state.backgroundJob?.status === "running") {
+      setToast("warn", "A background job is already running ([v] View, [K] Cancel).");
+      openJobModal();
+      return;
+    }
+    let cfg: RouterConfig;
+    try {
+      cfg = validateRawConfig(state.rawConfig);
+    } catch (err) {
+      setToast("error", err instanceof Error ? err.message : String(err), 6500);
+      draw();
+      return;
+    }
+
+    const baseTaskEst =
+      settings.preset === "fast" ? 8 : settings.preset === "balanced" ? 16 : 32;
+    const job: BackgroundJobState = {
+      id: `bench-${Date.now()}`,
+      kind: "benchmark",
+      title: `Benchmark (${settings.preset} | ${settings.mode})`,
+      status: "running",
+      phase: settings.mode === "routing-only" ? "routing" : "router-arm",
+      completed: 0,
+      total: settings.mode === "ab-compare" ? baseTaskEst * 3 : baseTaskEst,
+      passed: 0,
+      failed: 0,
+      errors: 0,
+      currentItem: `profile=${settings.profile} conc=${settings.concurrency}`,
+      startedAtMs: Date.now(),
+      recentEvents: [],
+    };
+    state.backgroundJob = job;
+    state.jobSpinnerFrame = 0;
+
+    const ac = new AbortController();
+    activeJobAbort.controller = ac;
+    startJobTicker();
+    setToast(
+      "info",
+      `Benchmark (${settings.preset}, ${settings.mode}) started — dashboard stays responsive ([v] View, [K] Cancel).`,
+    );
+    draw();
+
+    void (async () => {
+      try {
+        const report = await runBenchmarkSuite({
+          config: cfg,
+          preset: settings.preset,
+          mode: settings.mode,
+          profileName: settings.profile,
+          useClassifier: settings.useClassifier,
+          concurrency: settings.concurrency,
+          signal: ac.signal,
+          onProgress: (ev: BenchmarkProgressEvent) => {
+            if (!running) return;
+            job.phase = ev.phase;
+            job.completed = ev.completed;
+            job.total = ev.total;
+            if (ev.phase !== "summarize") {
+              if (ev.passed) job.passed += 1;
+              else if (ev.error) job.errors += 1;
+              else job.failed += 1;
+              const lat =
+                ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
+              const mdl = ev.selectedModel ? ` ${ev.selectedModel}` : "";
+              const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
+              const errNote = ev.error ? ` err:${ev.error.slice(0, 24)}` : "";
+              job.currentItem = `${ev.arm ?? ev.phase} · ${ev.taskId ?? ""}${mdl}${lat}`;
+              job.recentEvents.unshift({
+                text: `${mark} [${ev.arm ?? ev.phase}] ${ev.taskId ?? ""} (${ev.band ?? ""})${mdl}${lat}${errNote}`,
+                ok: ev.passed,
+              });
+              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+            } else {
+              job.currentItem = "summarizing report...";
+            }
+            syncLiveJobModal();
+            draw();
+          },
+        });
+
+        job.finishedAtMs = Date.now();
+        const reportLines = formatBenchmarkReport(report).split(/\r?\n/);
+        if (
+          settings.saveReport &&
+          (report.arms.decisionRouter || report.routingAudit)
+        ) {
+          const saved = saveBenchmarkReportFiles(
+            report,
+            path.dirname(state.configPath),
+          );
+          job.savedPaths = saved;
+          reportLines.push(
+            "",
+            `Saved Markdown: ${saved.markdownPath}`,
+            `Saved JSON:     ${saved.jsonPath}`,
+          );
+        }
+        job.reportTitle = `Benchmark Report (${report.preset} | ${report.mode})`;
+        job.reportLines = reportLines;
+
+        if (report.cancelled || ac.signal.aborted) {
+          job.status = "cancelled";
+          job.summaryLine = `Cancelled (${job.completed}/${job.total} completed)`;
+          if (running) setToast("warn", "Benchmark cancelled.");
+        } else {
+          job.status = "done";
+          const dr = report.arms.decisionRouter;
+          const audit = report.routingAudit;
+          if (dr) {
+            const savedPct = report.comparisons?.costSavingsVsSmartPct;
+            job.summaryLine = `${dr.passed}/${dr.completed} (${dr.accuracyPct}%) | avg ${dr.avgLatencyMs}ms${savedPct !== undefined ? ` | ${savedPct}% cost saved` : ""}`;
+          } else if (audit) {
+            job.summaryLine = `exact ${audit.exactMatches}/${audit.total} (${audit.exactMatchPct}%) | under=${audit.underRoutedPct}%`;
+          } else {
+            job.summaryLine = `${job.passed}/${job.total} passed`;
+          }
+          if (running) {
+            setToast("success", "Benchmark complete — press [v] to view report.");
+          }
+        }
+      } catch (err) {
+        job.finishedAtMs = Date.now();
+        const msg = err instanceof Error ? err.message : String(err);
+        job.status = ac.signal.aborted ? "cancelled" : "error";
+        job.errorMessage = msg;
+        job.summaryLine = msg;
+        job.reportTitle = "Benchmark Error";
+        job.reportLines = [`Benchmark failed: ${msg}`];
+        if (running) setToast("error", `Benchmark failed: ${msg}`, 6500);
+      } finally {
+        if (activeJobAbort.controller === ac) activeJobAbort.controller = null;
+        stopJobTicker();
+        if (running) {
+          syncLiveJobModal();
+          void refreshRuntimeData();
+          draw();
+        }
+      }
+    })();
+  };
+
+  const openBenchmarkConfigModal = () => {
+    if (state.backgroundJob?.status === "running") {
+      setToast("warn", "A background job is already running ([v] View, [K] Cancel).");
+      openJobModal();
+      return;
+    }
+    const profilesObj = asObj(state.rawConfig.profiles);
+    const profileNames = Object.keys(profilesObj);
+    const optsProfiles = profileNames.length > 0 ? profileNames : ["auto"];
+    const currentProfile = optsProfiles.includes(state.benchmarkSettings.profile)
+      ? state.benchmarkSettings.profile
+      : optsProfiles.includes(state.activeProfileName)
+        ? state.activeProfileName
+        : optsProfiles[0];
+
+    state.modal = {
+      kind: "form",
+      id: "benchmark-config-form",
+      title: "Benchmark Suite Configuration",
+      subtitle: "fast=8 tasks | balanced=16 tasks | complete=32 tasks (non-blocking)",
+      submitLabel: "Run",
+      fields: [
+        {
+          key: "preset",
+          label: "Preset",
+          kind: "enum",
+          options: ["fast", "balanced", "complete"],
+          value: state.benchmarkSettings.preset,
+        },
+        {
+          key: "mode",
+          label: "Eval Mode",
+          kind: "enum",
+          options: ["router-only", "ab-compare", "routing-only"],
+          value: state.benchmarkSettings.mode,
+        },
+        {
+          key: "profile",
+          label: "Profile",
+          kind: "enum",
+          options: optsProfiles,
+          value: currentProfile,
+        },
+        {
+          key: "classifier",
+          label: "Classifier",
+          kind: "enum",
+          options: ["configured", "heuristic-only"],
+          value: state.benchmarkSettings.useClassifier ? "configured" : "heuristic-only",
+        },
+        {
+          key: "concurrency",
+          label: "Parallel",
+          kind: "enum",
+          options: ["1", "2", "3", "4", "6"],
+          value: String(state.benchmarkSettings.concurrency),
+        },
+        {
+          key: "saveReport",
+          label: "Save Files",
+          kind: "enum",
+          options: ["yes", "no"],
+          value: state.benchmarkSettings.saveReport ? "yes" : "no",
+        },
+      ],
+      focusIndex: 0,
+      buttonIndex: 0,
     };
     draw();
   };
@@ -1772,12 +2624,135 @@ export async function runControlCenterTui(opts?: {
     draw();
   };
 
+  const openModelsProviderHeadersForm = (providerId: string) => {
+    const rawProv = asObj(asObj(state.rawConfig.providers)[providerId]);
+    const rawQp = asObj(rawProv.queryParams);
+    const qpStr = Object.entries(rawQp)
+      .map(([k, v]) => `${k}=${String(v ?? "")}`)
+      .join("&");
+    const rawHdrs = asObj(rawProv.headers);
+    const hdrStr = Object.entries(rawHdrs)
+      .map(([k, v]) => `${k}:${String(v ?? "")}`)
+      .join("; ");
+    const prefixVal =
+      rawProv.authPrefix === ""
+        ? '""'
+        : typeof rawProv.authPrefix === "string"
+          ? rawProv.authPrefix
+          : "";
+
+    state.modal = {
+      kind: "form",
+      id: "models-provider-headers-form",
+      title: `Auth Header & Params: ${providerId}`,
+      subtitle: "Configure custom gateway headers & query params (e.g. api-version)",
+      fields: [
+        {
+          key: "authHeader",
+          label: "Auth Header",
+          value: typeof rawProv.authHeader === "string" ? rawProv.authHeader : "",
+          placeholder: "(blank = Authorization, or e.g. api-key)",
+        },
+        {
+          key: "authPrefix",
+          label: "Auth Prefix",
+          value: prefixVal,
+          placeholder: "(blank = Bearer, or '\"\"' for raw key)",
+        },
+        {
+          key: "queryParams",
+          label: "QueryParams",
+          value: qpStr,
+          placeholder: "api-version=2024-10-21",
+        },
+        {
+          key: "headers",
+          label: "Headers",
+          value: hdrStr,
+          placeholder: "X-Title:DecisionRouter; HTTP-Referer:...",
+        },
+      ],
+      focusIndex: 0,
+      buttonIndex: 0,
+      meta: { providerId },
+    };
+    draw();
+  };
+
+  const openSettingsCustomClassifierForm = () => {
+    const dm = asObj(state.rawConfig.decisionModel);
+    const curProv = String(dm.provider ?? "openai");
+    const validProv =
+      curProv === "anthropic" || curProv === "gemini" ? curProv : "openai";
+    const rawBase = String(dm.baseUrl ?? "");
+    const defaultUrl =
+      rawBase && rawBase !== "https://generativelanguage.googleapis.com/v1beta"
+        ? rawBase
+        : "http://127.0.0.1:11434/v1";
+    const models = asArr(dm.models).map((m) => asObj(m));
+    const defaultModel = String(models[0]?.id ?? "") || "qwen3.5:9b";
+    const firstKeyRef = asArr(dm.apiKeys)[0];
+    const defaultEnvKey = extractEnvVarName(firstKeyRef) ?? "";
+    const existingSecret = defaultEnvKey
+      ? state.envValues[defaultEnvKey] || process.env[defaultEnvKey] || ""
+      : "";
+
+    state.modal = {
+      kind: "form",
+      id: "settings-clf-custom-form",
+      title: "Custom API Classifier",
+      subtitle: "OpenAI-compat, Anthropic-compat, or Gemini-compat decision endpoint",
+      fields: [
+        {
+          key: "provider",
+          label: "Protocol",
+          kind: "enum",
+          options: ["openai", "anthropic", "gemini"],
+          value: validProv,
+        },
+        {
+          key: "baseUrl",
+          label: "Base URL",
+          value: defaultUrl,
+          placeholder: "http://127.0.0.1:11434/v1 or https://api.example.com/v1",
+        },
+        {
+          key: "modelId",
+          label: "Model ID",
+          value: defaultModel,
+          placeholder: "qwen3.5:9b, gpt-4o-mini, claude-haiku-4-5",
+        },
+        {
+          key: "envKeyName",
+          label: "Env Var",
+          value: defaultEnvKey,
+          placeholder: "(blank = keyless local server)",
+        },
+        {
+          key: "secretValue",
+          label: "API Key",
+          value: "",
+          masked: true,
+          placeholder: existingSecret
+            ? `keep ${maskSecret(existingSecret)} (or paste new)`
+            : "optional: paste key (saved to .env)",
+        },
+      ],
+      focusIndex: 0,
+      buttonIndex: 0,
+    };
+    draw();
+  };
+
   const openModelsCustomProviderForm = (existingId?: string) => {
     const rawProv = existingId
       ? asObj(asObj(state.rawConfig.providers)[existingId])
       : undefined;
     const keyRef = String(rawProv?.apiKey ?? "");
-    const envMatch = /\$\{([A-Za-z_][A-Za-z0-9_]*)/.exec(keyRef);
+    const envName = extractEnvVarName(keyRef) ?? "";
+    const existingKey = envName
+      ? state.envValues[envName] || process.env[envName] || ""
+      : "";
     const existingModels = rawProv ? Object.keys(asObj(rawProv.models)).join(", ") : "";
 
     state.modal = {
@@ -1804,20 +2779,29 @@ export async function runControlCenterTui(opts?: {
         {
           key: "baseUrl",
           label: "Base URL",
-          value: String(rawProv?.baseUrl ?? "http://127.0.0.1:8000/v1"),
-          placeholder: "http://127.0.0.1:8000/v1",
+          value: rawProv ? String(rawProv.baseUrl ?? "") : "",
+          placeholder: "https://api.example.com/v1 or http://127.0.0.1:8000/v1",
         },
         {
           key: "envKeyName",
           label: "Env Var",
-          value: envMatch?.[1] ?? "",
-          placeholder: "CUSTOM_API_KEY (blank = keyless)",
+          value: envName,
+          placeholder: "MY_API_KEY (blank + API Key = auto-named)",
+        },
+        {
+          key: "secretValue",
+          label: "API Key",
+          value: "",
+          masked: true,
+          placeholder: existingKey
+            ? `keep ${maskSecret(existingKey)} (or paste new)`
+            : "optional: paste key (saved to .env)",
         },
         {
           key: "models",
           label: "Models",
-          value: existingModels || "default-model",
-          placeholder: "model-1, model-2",
+          value: existingModels,
+          placeholder: "gpt-4o-mini, deepseek-chat, default-model",
         },
       ],
       focusIndex: existingId ? 2 : 0,
@@ -1889,7 +2873,7 @@ export async function runControlCenterTui(opts?: {
             key: "id",
             label: "Provider ID",
             value: "",
-            placeholder: "e.g. vllm, openrouter-eu, my-gateway",
+            placeholder: "e.g. vllm, litellm, my-gateway",
           },
           {
             key: "type",
@@ -1901,20 +2885,27 @@ export async function runControlCenterTui(opts?: {
           {
             key: "baseUrl",
             label: "Base URL",
-            value: "http://127.0.0.1:8000/v1",
-            placeholder: "http://127.0.0.1:8000/v1",
+            value: "",
+            placeholder: "https://api.example.com/v1 or http://127.0.0.1:8000/v1",
           },
           {
             key: "envKeyName",
             label: "Env Var",
             value: "",
-            placeholder: "CUSTOM_API_KEY (blank = keyless)",
+            placeholder: "MY_API_KEY (blank + API Key = auto-named)",
+          },
+          {
+            key: "secretValue",
+            label: "API Key",
+            value: "",
+            masked: true,
+            placeholder: "optional: paste key (saved to .env)",
           },
           {
             key: "models",
             label: "Models",
             value: "",
-            placeholder: "qwen2.5-coder:32b, default-model",
+            placeholder: "qwen2.5-coder:32b, gpt-4o-mini, default-model",
           },
         ],
         focusIndex: 0,
@@ -2254,26 +3245,14 @@ export async function runControlCenterTui(opts?: {
         );
         state.standaloneSetup = false;
         state.tab = "dashboard";
-      } else if (after === "calibrate") {
-        state.busyMessage = "Running 20-probe active calibration...";
-        draw();
-        const cfg = validateRawConfig(state.rawConfig);
-        const store = new DecisionStore(cfg.server.dbPath);
-        try {
-          const report = await runActiveCalibration({ config: cfg, store });
-          state.modal = {
-            kind: "info",
-            id: "calibration-report",
-            title: "Active Calibration Report",
-            lines: formatActiveCalibrationReport(report).split(/\r?\n/),
-            scroll: 0,
-          };
-          setToast("success", "20-probe calibration saved.");
-        } finally {
-          store.close();
-        }
       }
     });
+
+    if (after === "calibrate") {
+      state.standaloneSetup = false;
+      state.tab = "dashboard";
+      startCalibrationJob();
+    }
   };
 
   const goWizardNext = () => {
@@ -2388,27 +3367,15 @@ export async function runControlCenterTui(opts?: {
       };
       draw();
     } else if (actionId === "calibrate") {
-      await runAsyncAction("Running 20-probe active calibration...", async () => {
-        const cfg = validateRawConfig(state.rawConfig);
-        const store = new DecisionStore(cfg.server.dbPath);
-        try {
-          const report = await runActiveCalibration({ config: cfg, store });
-          state.modal = {
-            kind: "info",
-            id: "calibration-report",
-            title: "Active Calibration Report",
-            lines: formatActiveCalibrationReport(report).split(/\r?\n/),
-            scroll: 0,
-          };
-          setToast("success", "Active calibration complete.");
-        } finally {
-          store.close();
-        }
-      });
+      startCalibrationJob();
+    } else if (actionId === "benchmark") {
+      openBenchmarkConfigModal();
+    } else if (actionId === "add-custom-api") {
+      openModelsCustomProviderForm();
     } else if (actionId === "reset-cal") {
       await runAsyncAction("Resetting calibration state...", async () => {
         const cfg = validateRawConfig(state.rawConfig);
-        const store = new DecisionStore(cfg.server.dbPath);
+        const store = new DecisionStore(resolveStoreDbPath(cfg));
         try {
           const removed = new AutoCalibrator(cfg, store).reset();
           setToast("info", `Reset ${removed} persisted AutoCalibrator record(s).`);
@@ -2422,7 +3389,19 @@ export async function runControlCenterTui(opts?: {
         cfg.server.host,
         cfg.server.port,
         Boolean(cfg.server.authToken),
+        state.activeProfileName,
       );
+      const profileNames = Object.keys(cfg.profiles);
+      const firstDirectEntry = Object.entries(cfg.providers).find(
+        ([, pCfg]) => Object.keys(pCfg.models).length > 0,
+      );
+      const exampleDirect = firstDirectEntry
+        ? `direct/${firstDirectEntry[0]}/${Object.keys(firstDirectEntry[1].models)[0]}`
+        : "";
+      const interceptSummary =
+        cfg.intercepts.length > 0
+          ? cfg.intercepts.map((r) => `${r.pattern}->${r.profile}`).join(", ")
+          : "";
       state.modal = {
         kind: "info",
         id: "client-snippets",
@@ -2430,6 +3409,11 @@ export async function runControlCenterTui(opts?: {
         lines: [
           `OpenAI / Cursor Base URL: ${snips.openaiBaseUrl}`,
           `Anthropic / Claude Code:  ${snips.anthropicBaseUrl}`,
+          `Client Model to Add:      ${snips.defaultModel}`,
+          `All Routed Models:        ${profileNames.join(", ")}`,
+          `API Key / Auth Token:     ${cfg.server.authToken ? "<YOUR_ROUTER_AUTH_TOKEN>" : "local (any non-empty string)"}`,
+          `Direct Bypass Format:     direct/<provider>/<model>${exampleDirect ? ` (e.g. ${exampleDirect})` : ""}`,
+          ...(interceptSummary ? [`Intercepted Aliases:      ${interceptSummary}`] : []),
           "",
           "--- Windows PowerShell ---",
           ...snips.powershell.split("\n"),
@@ -2570,7 +3554,7 @@ export async function runControlCenterTui(opts?: {
           probed: false,
           custom: true,
         });
-        state.wizard.acpIdx = state.wizard.acpAgents.length - 1;
+        state.wizard.acpIdx = state.wizard.acpAgents.length;
       }
       state.wizard.dirty = true;
       state.modal = null;
@@ -2636,42 +3620,110 @@ export async function runControlCenterTui(opts?: {
         draw();
         return;
       }
-      const authHeader = (vals.authHeader ?? "").trim();
-      const rawPrefix = (vals.authPrefix ?? "").trim();
-      prov.authHeader = authHeader || undefined;
-      prov.authPrefix =
-        rawPrefix === '""' || rawPrefix === "''"
-          ? ""
-          : rawPrefix || undefined;
-
-      const qp: Record<string, string> = {};
-      const qpRaw = (vals.queryParams ?? "").trim();
-      if (qpRaw) {
-        for (const pair of qpRaw.split("&")) {
-          const eq = pair.indexOf("=");
-          if (eq > 0) {
-            qp[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
-          }
-        }
-      }
-      prov.queryParams = Object.keys(qp).length > 0 ? qp : undefined;
-
-      const hdrs: Record<string, string> = {};
-      const hdrRaw = (vals.headers ?? "").trim();
-      if (hdrRaw) {
-        for (const pair of hdrRaw.split(";")) {
-          const colon = pair.indexOf(":");
-          if (colon > 0) {
-            hdrs[pair.slice(0, colon).trim()] = pair.slice(colon + 1).trim();
-          }
-        }
-      }
-      prov.headers = Object.keys(hdrs).length > 0 ? hdrs : undefined;
+      const parsed = parseAuthHeaderFormFields(vals);
+      prov.authHeader = parsed.authHeader;
+      prov.authPrefix = parsed.authPrefix;
+      prov.queryParams = parsed.queryParams;
+      prov.headers = parsed.headers;
       prov.enabled = true;
       state.wizard.dirty = true;
       state.modal = null;
       setToast("success", `Updated Auth/Headers for '${prov.id}'`);
       draw();
+      return;
+    }
+
+    if (modal.id === "models-provider-headers-form") {
+      const providerId = modal.meta?.providerId ?? "";
+      if (!providerId) {
+        state.modal = null;
+        draw();
+        return;
+      }
+      const parsed = parseAuthHeaderFormFields(vals);
+      state.rawConfig = upsertProviderAuthHeadersRaw(
+        state.rawConfig,
+        providerId,
+        parsed,
+      );
+      state.modal = null;
+      setToast("success", `Updated Auth/Headers for '${providerId}' (press [S] to save)`);
+      draw();
+      return;
+    }
+
+    if (modal.id === "settings-clf-custom-form") {
+      const provider = ((vals.provider ?? "openai").trim() || "openai") as
+        | "openai"
+        | "anthropic"
+        | "gemini";
+      const baseUrl = (vals.baseUrl ?? "").trim();
+      const modelId = (vals.modelId ?? "").trim();
+      const envKeyName = (vals.envKeyName ?? "").trim();
+      const secret = (vals.secretValue ?? "").trim();
+
+      if (!/^https?:\/\/.+/.test(baseUrl)) {
+        modal.error = "Base URL must start with http:// or https://";
+        draw();
+        return;
+      }
+      if (!modelId) {
+        modal.error = "Model ID is required";
+        draw();
+        return;
+      }
+      if (envKeyName && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKeyName)) {
+        modal.error = "Env Var must match [A-Za-z_][A-Za-z0-9_]*";
+        draw();
+        return;
+      }
+      const effectiveEnvKey =
+        envKeyName || (secret ? "CLASSIFIER_API_KEY" : "");
+      if (secret && effectiveEnvKey) {
+        upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
+        state.envValues = readEnvFile(state.envPath).values;
+      }
+      state.rawConfig = updateClassifierSettings(state.rawConfig, {
+        customApi: {
+          provider,
+          baseUrl,
+          modelId,
+          ...(effectiveEnvKey ? { apiKeyEnvVar: effectiveEnvKey } : {}),
+        },
+      });
+      state.modal = null;
+      if (effectiveEnvKey && !secret && !hasEnvKey(effectiveEnvKey)) {
+        openMaskedKeyModal(effectiveEnvKey, `Paste key for classifier (${modelId}):`);
+        return;
+      }
+      setToast(
+        "success",
+        `Updated classifier to ${provider}/${modelId} (press [S] to save)`,
+      );
+      draw();
+      return;
+    }
+
+    if (modal.id === "benchmark-config-form") {
+      const preset = (vals.preset ?? "fast") as BenchmarkPreset;
+      const mode = (vals.mode ?? "router-only") as BenchmarkEvalMode;
+      const profile = (vals.profile ?? state.activeProfileName).trim() || "auto";
+      const useClassifier = vals.classifier !== "heuristic-only";
+      const parsedConc = Number(vals.concurrency ?? "2");
+      const concurrency =
+        Number.isFinite(parsedConc) && parsedConc >= 1 ? Math.min(8, parsedConc) : 2;
+      const saveReport = vals.saveReport !== "no";
+
+      state.benchmarkSettings = {
+        preset,
+        mode,
+        profile,
+        useClassifier,
+        concurrency,
+        saveReport,
+      };
+      state.modal = null;
+      startBenchmarkJob(state.benchmarkSettings);
       return;
     }
 
@@ -2683,6 +3735,7 @@ export async function runControlCenterTui(opts?: {
         | "gemini";
       const baseUrl = (vals.baseUrl ?? "").trim();
       const envKeyName = (vals.envKeyName ?? "").trim();
+      const secret = (vals.secretValue ?? "").trim();
       const models = (vals.models ?? "")
         .split(",")
         .map((s) => s.trim())
@@ -2697,6 +3750,17 @@ export async function runControlCenterTui(opts?: {
         draw();
         return;
       }
+      if (envKeyName && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKeyName)) {
+        modal.error = "Env Var must match [A-Za-z_][A-Za-z0-9_]*";
+        draw();
+        return;
+      }
+      const effectiveEnvKey =
+        envKeyName || (secret ? deriveCustomEnvKeyName(id) : "");
+      if (secret && effectiveEnvKey) {
+        upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
+        state.envValues = readEnvFile(state.envPath).values;
+      }
       if (modal.meta?.existingId && modal.meta.existingId !== id) {
         state.rawConfig = toggleCatalogProvider(
           state.rawConfig,
@@ -2708,11 +3772,26 @@ export async function runControlCenterTui(opts?: {
         id,
         type,
         baseUrl,
-        ...(envKeyName ? { apiKeyEnvVar: envKeyName } : {}),
+        ...(effectiveEnvKey ? { apiKeyEnvVar: effectiveEnvKey } : {}),
         models: models.length > 0 ? models : ["default-model"],
       });
+      const updatedRows = buildProviderRows(state);
+      const savedIdx = updatedRows.findIndex((r) => r.id === id);
+      if (savedIdx >= 0) state.modelsIndex = savedIdx;
       state.modal = null;
-      setToast("success", `Saved custom provider '${id}' (press [S] to save)`);
+      const fromDashboard = state.tab === "dashboard";
+      if (fromDashboard) {
+        saveConfigToDisk();
+      }
+      if (effectiveEnvKey && !secret && !hasEnvKey(effectiveEnvKey)) {
+        openMaskedKeyModal(effectiveEnvKey, `Paste key for ${id}:`, {
+          providerId: id,
+        });
+        return;
+      }
+      if (!fromDashboard) {
+        setToast("success", `Saved custom provider '${id}' (press [S] to save)`);
+      }
       draw();
       return;
     }
@@ -2725,6 +3804,7 @@ export async function runControlCenterTui(opts?: {
         | "gemini";
       const baseUrl = (vals.baseUrl ?? "").trim();
       const envKeyName = (vals.envKeyName ?? "").trim();
+      const secret = (vals.secretValue ?? "").trim();
       const rawModels = (vals.models ?? "")
         .split(",")
         .map((s) => s.trim())
@@ -2735,17 +3815,23 @@ export async function runControlCenterTui(opts?: {
         draw();
         return;
       }
+      if (envKeyName && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKeyName)) {
+        modal.error = "Env Var must match [A-Za-z_][A-Za-z0-9_]*";
+        draw();
+        return;
+      }
 
       if (idx >= 0 && state.wizard.apiProviders[idx]) {
         const prov = state.wizard.apiProviders[idx];
+        const effectiveEnvKey =
+          envKeyName || (secret ? deriveCustomEnvKeyName(prov.id) : "");
         prov.type = type;
         prov.baseUrl = baseUrl;
-        prov.envKeyName = envKeyName || undefined;
-        prov.needsApiKey = Boolean(envKeyName);
+        prov.envKeyName = effectiveEnvKey || undefined;
+        prov.needsApiKey = Boolean(effectiveEnvKey);
         if (rawModels.length > 0) prov.models = rawModels;
-        const secret = (vals.secretValue ?? "").trim();
-        if (secret && envKeyName) {
-          upsertEnvVars(state.envPath, { [envKeyName]: secret });
+        if (secret && effectiveEnvKey) {
+          upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
           state.envValues = readEnvFile(state.envPath).values;
         }
         prov.enabled = true;
@@ -2767,6 +3853,12 @@ export async function runControlCenterTui(opts?: {
         draw();
         return;
       }
+      const effectiveEnvKey =
+        envKeyName || (secret ? deriveCustomEnvKeyName(id) : "");
+      if (secret && effectiveEnvKey) {
+        upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
+        state.envValues = readEnvFile(state.envPath).values;
+      }
       const models = rawModels.length > 0 ? rawModels : ["default-model"];
       state.wizard.apiProviders.push({
         id,
@@ -2774,17 +3866,17 @@ export async function runControlCenterTui(opts?: {
         type,
         enabled: true,
         baseUrl,
-        ...(envKeyName ? { envKeyName } : {}),
-        needsApiKey: Boolean(envKeyName),
+        ...(effectiveEnvKey ? { envKeyName: effectiveEnvKey } : {}),
+        needsApiKey: Boolean(effectiveEnvKey),
         models,
         liveModels: [],
         custom: true,
       });
-      state.wizard.apiIdx = state.wizard.apiProviders.length - 1;
+      state.wizard.apiIdx = state.wizard.apiProviders.length;
       state.wizard.dirty = true;
       state.modal = null;
-      if (envKeyName && !hasEnvKey(envKeyName)) {
-        openMaskedKeyModal(envKeyName, `Paste key for ${id}:`, {
+      if (effectiveEnvKey && !secret && !hasEnvKey(effectiveEnvKey)) {
+        openMaskedKeyModal(effectiveEnvKey, `Paste key for ${id}:`, {
           providerId: id,
         });
         return;
@@ -3178,6 +4270,17 @@ export async function runControlCenterTui(opts?: {
       return;
     }
 
+    if (modal.id === "env-key-add-name") {
+      const name = (chosenValue ?? "").trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        setToast("error", "Invalid env var name (use A-Z, 0-9, _)");
+        draw();
+        return;
+      }
+      openMaskedKeyModal(name, "Set");
+      return;
+    }
+
     if (modal.id === "env-key-edit" && modal.meta?.key) {
       const envKey = modal.meta.key;
       const trimmed = (chosenValue ?? "").trim();
@@ -3193,6 +4296,9 @@ export async function runControlCenterTui(opts?: {
             : `Cleared ${envKey}`,
         );
       }
+      const rowsAfter = buildEnvKeyRows(state);
+      const savedKeyIdx = rowsAfter.findIndex((r) => r.key === envKey);
+      if (savedKeyIdx >= 0) state.keysIndex = savedKeyIdx;
       const keyIsNowSet = hasEnvKey(envKey);
       if (keyIsNowSet) {
         for (const prov of state.wizard.apiProviders) {
@@ -3285,6 +4391,10 @@ export async function runControlCenterTui(opts?: {
     if (modal.id === "setting-select" && modal.meta?.settingId && chosenValue) {
       const sid = modal.meta.settingId;
       if (sid === "dm.mode") {
+        if (chosenValue === "custom-api") {
+          openSettingsCustomClassifierForm();
+          return;
+        }
         state.rawConfig = updateClassifierSettings(state.rawConfig, {
           mode: chosenValue as ClassifierSetupMode,
         });
@@ -3565,6 +4675,10 @@ export async function runControlCenterTui(opts?: {
       }
 
       if (modal.kind === "info") {
+        if (modal.id === "job-progress" && key.char === "K") {
+          cancelRunningJob();
+          return;
+        }
         if (
           key.name === "escape" ||
           key.name === "enter" ||
@@ -3589,8 +4703,21 @@ export async function runControlCenterTui(opts?: {
     }
 
     // 2. Global shortcuts (Esc NEVER quits!)
+    if (key.char === "K" && state.backgroundJob?.status === "running") {
+      cancelRunningJob();
+      return;
+    }
     if (key.char === "?") {
       openHelpModal();
+      return;
+    }
+    if (
+      key.char === "v" &&
+      state.tab !== "setup" &&
+      state.tab !== "logs" &&
+      (state.tab === "dashboard" || state.backgroundJob)
+    ) {
+      openJobModal();
       return;
     }
     if (key.char === "q") {
@@ -3644,6 +4771,17 @@ export async function runControlCenterTui(opts?: {
       }
       if (key.name === "down" || key.char === "j") {
         state.dashboardIndex = (state.dashboardIndex + 1) % actions.length;
+        draw();
+        return;
+      }
+      if (key.char === "X" && state.backgroundJob && state.backgroundJob.status !== "running") {
+        state.backgroundJob = null;
+        setToast("info", "Cleared background job banner.");
+        draw();
+        return;
+      }
+      if (key.char === "S" && isDirty(state)) {
+        saveConfigToDisk();
         draw();
         return;
       }
@@ -3790,14 +4928,14 @@ export async function runControlCenterTui(opts?: {
       }
 
       if (w.step === "acp") {
-        const nAgents = w.acpAgents.length;
-        if ((key.name === "up" || key.char === "k") && nAgents > 0) {
-          w.acpIdx = (w.acpIdx - 1 + nAgents) % nAgents;
+        const nRows = w.acpAgents.length + 1;
+        if (key.name === "up" || key.char === "k") {
+          w.acpIdx = (w.acpIdx - 1 + nRows) % nRows;
           draw();
           return;
         }
-        if ((key.name === "down" || key.char === "j") && nAgents > 0) {
-          w.acpIdx = (w.acpIdx + 1) % nAgents;
+        if (key.name === "down" || key.char === "j") {
+          w.acpIdx = (w.acpIdx + 1) % nRows;
           draw();
           return;
         }
@@ -3812,7 +4950,17 @@ export async function runControlCenterTui(opts?: {
           openWizardAcpAddPicker();
           return;
         }
-        const agent = w.acpAgents[w.acpIdx];
+        if (w.acpIdx === 0) {
+          if (key.name === "enter" || key.name === "space" || key.char === "e") {
+            openWizardAcpAddPicker();
+          } else if (key.char === "p" || key.char === "v" || key.char === "m") {
+            setToast("info", "Press Enter to add a custom ACP agent, or ↓ to select an agent.");
+            draw();
+          }
+          return;
+        }
+        const agentIdx = w.acpIdx - 1;
+        const agent = w.acpAgents[agentIdx];
         if (!agent) return;
 
         if (key.name === "space") {
@@ -3822,21 +4970,21 @@ export async function runControlCenterTui(opts?: {
           return;
         }
         if (key.name === "enter" || key.char === "e") {
-          openWizardAcpForm(w.acpIdx);
+          openWizardAcpForm(agentIdx);
           return;
         }
         if (key.char === "v") {
-          openWizardAcpEnvForm(w.acpIdx);
+          openWizardAcpEnvForm(agentIdx);
           return;
         }
         if (key.char === "m") {
-          openWizardModelChecklist("acp", w.acpIdx);
+          openWizardModelChecklist("acp", agentIdx);
           return;
         }
         if (key.char === "x" || key.name === "delete") {
           if (agent.custom) {
-            w.acpAgents.splice(w.acpIdx, 1);
-            w.acpIdx = Math.max(0, Math.min(w.acpIdx, w.acpAgents.length - 1));
+            w.acpAgents.splice(agentIdx, 1);
+            w.acpIdx = Math.max(0, Math.min(w.acpIdx, w.acpAgents.length));
             w.dirty = true;
             setToast("info", `Removed custom ACP agent '${agent.id}'`);
           } else {
@@ -3913,14 +5061,14 @@ export async function runControlCenterTui(opts?: {
       }
 
       if (w.step === "api") {
-        const nProvs = w.apiProviders.length;
-        if ((key.name === "up" || key.char === "k") && nProvs > 0) {
-          w.apiIdx = (w.apiIdx - 1 + nProvs) % nProvs;
+        const nRows = w.apiProviders.length + 1;
+        if (key.name === "up" || key.char === "k") {
+          w.apiIdx = (w.apiIdx - 1 + nRows) % nRows;
           draw();
           return;
         }
-        if ((key.name === "down" || key.char === "j") && nProvs > 0) {
-          w.apiIdx = (w.apiIdx + 1) % nProvs;
+        if (key.name === "down" || key.char === "j") {
+          w.apiIdx = (w.apiIdx + 1) % nRows;
           draw();
           return;
         }
@@ -3935,7 +5083,17 @@ export async function runControlCenterTui(opts?: {
           openWizardApiForm();
           return;
         }
-        const prov = w.apiProviders[w.apiIdx];
+        if (w.apiIdx === 0) {
+          if (key.name === "enter" || key.name === "space" || key.char === "e") {
+            openWizardApiForm();
+          } else if (key.char === "h" || key.char === "m" || key.char === "p") {
+            setToast("info", "Press Enter to add a custom API URL, or ↓ to select a provider.");
+            draw();
+          }
+          return;
+        }
+        const provIdx = w.apiIdx - 1;
+        const prov = w.apiProviders[provIdx];
         if (!prov) return;
 
         if (key.name === "space") {
@@ -3945,29 +5103,29 @@ export async function runControlCenterTui(opts?: {
           return;
         }
         if (key.name === "enter") {
-          if (prov.needsApiKey && prov.envKeyName) {
+          if (!prov.custom && prov.needsApiKey && prov.envKeyName) {
             openMaskedKeyModal(prov.envKeyName, "Set");
           } else {
-            openWizardApiForm(w.apiIdx);
+            openWizardApiForm(provIdx);
           }
           return;
         }
         if (key.char === "e") {
-          openWizardApiForm(w.apiIdx);
+          openWizardApiForm(provIdx);
           return;
         }
         if (key.char === "h") {
-          openWizardApiHeadersForm(w.apiIdx);
+          openWizardApiHeadersForm(provIdx);
           return;
         }
         if (key.char === "m") {
-          openWizardModelChecklist("api", w.apiIdx);
+          openWizardModelChecklist("api", provIdx);
           return;
         }
         if (key.char === "x" || key.name === "delete") {
           if (prov.custom) {
-            w.apiProviders.splice(w.apiIdx, 1);
-            w.apiIdx = Math.max(0, Math.min(w.apiIdx, w.apiProviders.length - 1));
+            w.apiProviders.splice(provIdx, 1);
+            w.apiIdx = Math.max(0, Math.min(w.apiIdx, w.apiProviders.length));
             w.dirty = true;
             setToast("info", `Removed custom provider '${prov.id}'`);
           } else {
@@ -4457,6 +5615,7 @@ export async function runControlCenterTui(opts?: {
             options = [
               { label: "gemini-decisions", hint: "Decisions API + inline self-answer", value: "gemini-decisions" },
               { label: "gemini-flash", hint: "gemini-2.5-flash-lite / flash", value: "gemini-flash" },
+              { label: "custom-api", hint: "Custom OpenAI / Anthropic / Gemini URL & model", value: "custom-api" },
               { label: "heuristic-only", hint: "Zero external classifier calls", value: "heuristic-only" },
             ];
           } else if (row.id === "profile.active") {
@@ -4470,9 +5629,13 @@ export async function runControlCenterTui(opts?: {
               value: t,
             }));
           }
+          const matchVal =
+            row.id === "dm.mode" && row.valueText.startsWith("custom-api")
+              ? "custom-api"
+              : row.valueText;
           const selIdx = Math.max(
             0,
-            options.findIndex((o) => o.value === row.valueText),
+            options.findIndex((o) => o.value === matchVal),
           );
           state.modal = {
             kind: "select",
@@ -4624,12 +5787,169 @@ export async function runControlCenterTui(opts?: {
         const prov = providers[state.modelsIndex];
         if (!prov) return;
 
+        if (prov.isAddAction) {
+          if (key.name === "enter" || key.name === "space" || key.char === "e") {
+            openModelsCustomProviderForm();
+          }
+          return;
+        }
+
         if (key.char === "e" && prov.custom) {
           openModelsCustomProviderForm(prov.id);
           return;
         }
 
+        if (key.char === "h") {
+          if (!prov.enabled || prov.type === "acp") {
+            setToast(
+              "warn",
+              prov.type === "acp"
+                ? "ACP providers do not use HTTP auth headers."
+                : "Enable provider ([Space]) first before editing Auth/Headers.",
+            );
+            draw();
+            return;
+          }
+          openModelsProviderHeadersForm(prov.id);
+          return;
+        }
+
+        if (key.char === "p") {
+          if (prov.type === "acp") {
+            setToast(
+              "info",
+              "Probe ACP models in [2] Setup -> Step 2a or `decision-router probe-acp`.",
+            );
+            draw();
+            return;
+          }
+          const rawProv = asObj(asObj(state.rawConfig.providers)[prov.id]);
+          const cat = PROVIDER_CATALOG.find((c) => c.id === prov.id);
+          const provType = String(rawProv.type ?? cat?.type ?? "openai");
+          const baseUrl = String(rawProv.baseUrl ?? cat?.baseUrl ?? "");
+          const envVar =
+            extractEnvVarName(rawProv.apiKey) ?? cat?.envKeyName ?? "";
+          const keyVal = envVar
+            ? state.envValues[envVar] || process.env[envVar] || ""
+            : "";
+          const authHeader =
+            typeof rawProv.authHeader === "string"
+              ? rawProv.authHeader
+              : cat?.authHeader;
+          const authPrefix =
+            typeof rawProv.authPrefix === "string"
+              ? rawProv.authPrefix
+              : cat?.authPrefix;
+          const rawQp = asObj(rawProv.queryParams);
+          const queryParams =
+            Object.keys(rawQp).length > 0
+              ? (rawQp as Record<string, string>)
+              : cat?.queryParams;
+          const rawHdrs = asObj(rawProv.headers);
+          const headers =
+            Object.keys(rawHdrs).length > 0
+              ? (rawHdrs as Record<string, string>)
+              : cat?.defaultHeaders;
+
+          await runAsyncAction(
+            `Probing ${prov.id}...`,
+            async (signal, setBusy) => {
+              const lines: string[] = [];
+              if (provType === "openai" && baseUrl) {
+                setBusy(`Probing ${prov.id} /models...`);
+                const res = await probeOpenAICompatModels({
+                  baseUrl,
+                  apiKey: keyVal,
+                  authHeader,
+                  authPrefix,
+                  headers,
+                  queryParams,
+                  timeoutMs: 4_000,
+                  signal,
+                });
+                if (res.cancelled) {
+                  setToast("info", `Cancelled probe for '${prov.id}'`);
+                  return;
+                }
+                if (res.ok && res.models.length > 0) {
+                  lines.push(
+                    `${prov.id} /models: OK (${res.models.length} models in ${res.latencyMs}ms)`,
+                  );
+                  lines.push(...res.models.slice(0, 14).map((m) => `  - ${m}`));
+                  if (res.models.length > 14) {
+                    lines.push(`  ... +${res.models.length - 14} more`);
+                  }
+                  if (asObj(state.rawConfig.providers)[prov.id]) {
+                    const curProviders = asObj(
+                      structuredClone(state.rawConfig.providers),
+                    );
+                    const curProv = asObj(curProviders[prov.id]);
+                    const curModels = asObj(curProv.models);
+                    let added = 0;
+                    for (const m of res.models) {
+                      if (!curModels[m]) {
+                        curModels[m] = {
+                          contextWindow: 128_000,
+                          supportsTools: true,
+                        };
+                        added += 1;
+                      }
+                    }
+                    curProv.models = curModels;
+                    curProviders[prov.id] = curProv;
+                    state.rawConfig = {
+                      ...state.rawConfig,
+                      providers: curProviders,
+                    };
+                    if (added > 0) {
+                      lines.push(
+                        "",
+                        `Added ${added} new model(s) to '${prov.id}' (press [S] to save).`,
+                      );
+                    }
+                  }
+                } else {
+                  lines.push(
+                    `${prov.id} /models: ${res.error ?? "0 models"} (${res.latencyMs}ms)`,
+                  );
+                }
+              } else {
+                setBusy("Probing local & Gemini endpoints...");
+                const disc = await discoverEnvironment({ probeLive: true });
+                if (signal.aborted) {
+                  setToast("info", "Probe cancelled.");
+                  return;
+                }
+                state.discovery = disc;
+                lines.push(
+                  `Ollama Local : ${disc.ollamaModels.length > 0 ? disc.ollamaModels.join(", ") : "not running"}`,
+                  `LM Studio    : ${disc.lmStudioModels.length > 0 ? disc.lmStudioModels.join(", ") : "not running"}`,
+                  `Gemini Keys  : ${disc.envKeys.geminiKeyCount}`,
+                  "",
+                  ...disc.geminiModelProbes.map(
+                    (g) =>
+                      `${g.model}: ${g.ok ? `OK (${g.latencyMs}ms)` : `FAIL (${g.status ?? g.detail ?? "err"})`}`,
+                  ),
+                );
+              }
+              state.modal = {
+                kind: "info",
+                id: "probe-results",
+                title: `Provider Probe: ${prov.id}`,
+                lines,
+                scroll: 0,
+              };
+            },
+            { cancellable: true },
+          );
+          return;
+        }
+
         if (key.name === "enter" || key.name === "space") {
+          if (prov.custom && key.name === "enter") {
+            openModelsCustomProviderForm(prov.id);
+            return;
+          }
           if (!prov.custom) {
             const acpAvail =
               state.discovery?.acpProfiles
@@ -4661,19 +5981,41 @@ export async function runControlCenterTui(opts?: {
     }
 
     if (state.tab === "keys") {
+      const keyRows = buildEnvKeyRows(state);
       if (key.name === "up" || key.char === "k") {
         state.keysIndex =
-          (state.keysIndex - 1 + MANAGED_ENV_KEYS.length) % MANAGED_ENV_KEYS.length;
+          (state.keysIndex - 1 + keyRows.length) % keyRows.length;
         draw();
         return;
       }
       if (key.name === "down" || key.char === "j") {
-        state.keysIndex = (state.keysIndex + 1) % MANAGED_ENV_KEYS.length;
+        state.keysIndex = (state.keysIndex + 1) % keyRows.length;
         draw();
         return;
       }
-      const entry = MANAGED_ENV_KEYS[state.keysIndex];
+      const openAddCustomKeyModal = () => {
+        state.modal = {
+          kind: "input",
+          id: "env-key-add-name",
+          title: "Add Custom API Key (.env)",
+          subtitle: "Enter environment variable name (e.g. MY_GATEWAY_API_KEY):",
+          value: "",
+        };
+        draw();
+      };
+      if (key.char === "a") {
+        openAddCustomKeyModal();
+        return;
+      }
+      const entry = keyRows[state.keysIndex];
       if (!entry) return;
+
+      if (entry.isAddAction) {
+        if (key.name === "enter" || key.name === "space" || key.char === "e") {
+          openAddCustomKeyModal();
+        }
+        return;
+      }
 
       if (key.name === "enter" || key.char === "e") {
         openMaskedKeyModal(entry.key, "Set");
@@ -4797,6 +6139,8 @@ export async function runControlCenterTui(opts?: {
     onResize: () => draw(),
     onInterrupt: () => {
       running = false;
+      activeJobAbort.controller?.abort();
+      stopJobTicker();
       resolveExit();
     },
   });
@@ -4814,6 +6158,9 @@ export async function runControlCenterTui(opts?: {
   try {
     await exitPromise;
   } finally {
+    running = false;
+    activeJobAbort.controller?.abort();
+    stopJobTicker();
     clearInterval(timer);
     screen.stop();
   }

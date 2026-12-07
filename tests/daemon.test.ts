@@ -151,10 +151,15 @@ describe("Cross-platform daemon manager", () => {
     expect(stopEmpty.stopped).toBe(true);
     expect(stopEmpty.wasRunning).toBe(false);
 
-    const snippets = buildClientSnippets("0.0.0.0", 4000, true);
+    const snippets = buildClientSnippets("0.0.0.0", 4000, true, "auto:quality");
     expect(snippets.openaiBaseUrl).toBe("http://127.0.0.1:4000/v1");
+    expect(snippets.defaultModel).toBe("auto:quality");
     expect(snippets.powershell).toContain('$env:ANTHROPIC_BASE_URL="http://127.0.0.1:4000"');
+    expect(snippets.powershell).toContain('$env:ANTHROPIC_MODEL="auto:quality"');
+    expect(snippets.powershell).toContain('$env:OPENAI_MODEL="auto:quality"');
     expect(snippets.cmd).toContain("set ANTHROPIC_BASE_URL=http://127.0.0.1:4000");
+    expect(snippets.cmd).toContain("set OPENAI_MODEL=auto:quality");
     expect(snippets.bash).toContain('export ANTHROPIC_BASE_URL="http://127.0.0.1:4000"');
+    expect(snippets.bash).toContain('export OPENAI_MODEL="auto:quality"');
   });
 });

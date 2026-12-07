@@ -978,8 +978,8 @@ export function createSetupWizardState(opts: {
     port,
     authToken,
     sourceIdx: sourceMode === "hybrid" ? 0 : sourceMode === "acp" ? 1 : 2,
-    acpIdx: 0,
-    apiIdx: 0,
+    acpIdx: acpAgents.length > 0 ? 1 : 0,
+    apiIdx: apiProviders.length > 0 ? 1 : 0,
     tiersIdx: 0,
     classifierIdx:
       classifierKind === "gemini-decisions"
@@ -1877,7 +1877,7 @@ export function renderSetupWizardBody(
       },
       {
         label: `API Keys / Local Servers Only${recTag(!anyAcp)}`,
-        desc: "Cloud APIs (Gemini, OpenAI, Anthropic, DeepSeek...) & Ollama",
+        desc: "Cloud APIs, Custom OpenAI/Anthropic/Gemini URLs & Ollama",
       },
       {
         label: "Express Quick-Fill from Detected -> Review",
@@ -1906,27 +1906,40 @@ export function renderSetupWizardBody(
     );
     navHint = "[Enter] Select + Next ->   [f] Re-scan   [b/Esc] Back   [?] Help";
   } else if (draft.step === "acp") {
-    const totalAcp = draft.acpAgents.length;
+    type AcpVisualRow = { isAdd: true } | { isAdd: false; agent: WizardAcpAgent };
+    const visualAcpRows: AcpVisualRow[] = [
+      { isAdd: true },
+      ...draft.acpAgents.map((agent) => ({ isAdd: false as const, agent })),
+    ];
+    const totalAcp = visualAcpRows.length;
+    const safeAcpIdx = Math.max(0, Math.min(draft.acpIdx, totalAcp - 1));
     const listCap = Math.max(4, innerCap - 6);
     let acpStart = 0;
     if (totalAcp > listCap) {
       acpStart = Math.max(
         0,
-        Math.min(draft.acpIdx - Math.floor(listCap / 2), totalAcp - listCap),
+        Math.min(safeAcpIdx - Math.floor(listCap / 2), totalAcp - listCap),
       );
     }
     const acpEnd = Math.min(totalAcp, acpStart + listCap);
     boxTitle = `Step 2a: ACP Agents (${acpStart + 1}-${acpEnd} of ${totalAcp})`;
     inner.push(
-      "Toggle ACP CLIs ([Space]), configure ([Enter]), probe models ([p]):",
+      "Toggle ACP CLIs ([Space]), configure/add ([Enter]), probe models ([p]):",
     );
     inner.push(hr);
     const rows = renderListSlice(
-      draft.acpAgents,
-      draft.acpIdx,
+      visualAcpRows,
+      safeAcpIdx,
       listCap,
-      (agent, _i, sel) => {
+      (row, _i, sel) => {
         const ptr = sel ? `${ANSI.cyan}${ptrChar}${ANSI.reset}` : " ";
+        if (row.isAdd) {
+          const addLbl = sel
+            ? `${ANSI.bold}${ANSI.cyan}Add Custom ACP Agent / Preset...${ANSI.reset}`
+            : `${ANSI.green}Add Custom ACP Agent / Preset...${ANSI.reset}`;
+          return `${ptr} ${ANSI.green}[+]${ANSI.reset} ${addLbl}  ${ANSI.dim}(command, args, env, QwenPaw)${ANSI.reset}`;
+        }
+        const agent = row.agent;
         const chk = agent.enabled
           ? `${ANSI.green}[x]${ANSI.reset}`
           : "[ ]";
@@ -1947,16 +1960,21 @@ export function renderSetupWizardBody(
     while (inner.length < innerCap - 4) inner.push("");
     inner.push(hr);
 
-    const focused = draft.acpAgents[draft.acpIdx];
+    const focusedRow = visualAcpRows[safeAcpIdx];
+    const focused = focusedRow && !focusedRow.isAdd ? focusedRow.agent : undefined;
     const envCount = focused ? Object.keys(focused.env).length : 0;
-    const cmdLine = focused
-      ? `Cmd: ${focused.command} ${focused.args.join(" ")}${focused.profiles.length > 0 ? ` (prof: ${focused.profiles.join(",")})` : ""}${envCount > 0 ? ` [Env:${envCount}]` : ""}`
-      : "";
-    const mdlLine = focused
-      ? focused.probeNote
-        ? `Probe: ${focused.probeNote}`
-        : `Models: ${focused.models.slice(0, 4).join(", ")}${focused.models.length > 4 ? ` (+${focused.models.length - 4})` : ""}`
-      : "";
+    const cmdLine = focusedRow?.isAdd
+      ? "Action: Press [Enter] or [a] to add any custom ACP CLI or preset"
+      : focused
+        ? `Cmd: ${focused.command} ${focused.args.join(" ")}${focused.profiles.length > 0 ? ` (prof: ${focused.profiles.join(",")})` : ""}${envCount > 0 ? ` [Env:${envCount}]` : ""}`
+        : "";
+    const mdlLine = focusedRow?.isAdd
+      ? "Presets: NOC Cowork, GDEClaw, CSIO CoDev Studio, Kimi, Kiro, Cline..."
+      : focused
+        ? focused.probeNote
+          ? `Probe: ${focused.probeNote}`
+          : `Models: ${focused.models.slice(0, 4).join(", ")}${focused.models.length > 4 ? ` (+${focused.models.length - 4})` : ""}`
+        : "";
     inner.push(cmdLine);
     inner.push(mdlLine);
     inner.push(
@@ -1967,27 +1985,40 @@ export function renderSetupWizardBody(
         ? "[n] Next: API & Local ->   [b/Esc] Back   [f] Re-scan   [?] Help"
         : "[n] Next: 3 Tiers ->   [b/Esc] Back   [f] Re-scan   [?] Help";
   } else if (draft.step === "api") {
-    const totalApi = draft.apiProviders.length;
+    type ApiVisualRow = { isAdd: true } | { isAdd: false; prov: WizardApiProvider };
+    const visualApiRows: ApiVisualRow[] = [
+      { isAdd: true },
+      ...draft.apiProviders.map((prov) => ({ isAdd: false as const, prov })),
+    ];
+    const totalApi = visualApiRows.length;
+    const safeApiIdx = Math.max(0, Math.min(draft.apiIdx, totalApi - 1));
     const listCap = Math.max(4, innerCap - 6);
     let apiStart = 0;
     if (totalApi > listCap) {
       apiStart = Math.max(
         0,
-        Math.min(draft.apiIdx - Math.floor(listCap / 2), totalApi - listCap),
+        Math.min(safeApiIdx - Math.floor(listCap / 2), totalApi - listCap),
       );
     }
     const apiEnd = Math.min(totalApi, apiStart + listCap);
-    boxTitle = `Step 2${draft.sourceMode === "hybrid" ? "b" : ""}: API Keys & Local (${apiStart + 1}-${apiEnd} of ${totalApi})`;
+    boxTitle = `Step 2${draft.sourceMode === "hybrid" ? "b" : ""}: API Keys & Custom URLs (${apiStart + 1}-${apiEnd} of ${totalApi})`;
     inner.push(
-      "Toggle providers ([Space]), set key/URL ([Enter]), pick models ([m]):",
+      "Toggle ([Space]), configure/add ([Enter]), pick models ([m]):",
     );
     inner.push(hr);
     const rows = renderListSlice(
-      draft.apiProviders,
-      draft.apiIdx,
+      visualApiRows,
+      safeApiIdx,
       listCap,
-      (prov, _i, sel) => {
+      (row, _i, sel) => {
         const ptr = sel ? `${ANSI.cyan}${ptrChar}${ANSI.reset}` : " ";
+        if (row.isAdd) {
+          const addLbl = sel
+            ? `${ANSI.bold}${ANSI.cyan}Add Custom API Provider...${ANSI.reset}`
+            : `${ANSI.green}Add Custom API Provider...${ANSI.reset}`;
+          return `${ptr} ${ANSI.green}[+]${ANSI.reset} ${addLbl}  ${ANSI.dim}(OpenAI / Anthropic / Gemini URL)${ANSI.reset}`;
+        }
+        const prov = row.prov;
         const chk = prov.enabled
           ? `${ANSI.green}[x]${ANSI.reset}`
           : "[ ]";
@@ -2017,13 +2048,18 @@ export function renderSetupWizardBody(
     while (inner.length < innerCap - 4) inner.push("");
     inner.push(hr);
 
-    const focused = draft.apiProviders[draft.apiIdx];
-    const line1 = focused
-      ? `URL: ${focused.baseUrl}${focused.envKeyName ? ` | Env: ${focused.envKeyName}` : " (keyless)"}`
-      : "";
-    const line2 = focused
-      ? `Models: ${focused.models.slice(0, 4).join(", ")}${focused.models.length > 4 ? ` (+${focused.models.length - 4})` : ""}`
-      : "";
+    const focusedRow = visualApiRows[safeApiIdx];
+    const focused = focusedRow && !focusedRow.isAdd ? focusedRow.prov : undefined;
+    const line1 = focusedRow?.isAdd
+      ? "Action: Press [Enter] or [a] to add any custom API Base URL & key"
+      : focused
+        ? `URL: ${focused.baseUrl}${focused.envKeyName ? ` | Env: ${focused.envKeyName}` : " (keyless)"}`
+        : "";
+    const line2 = focusedRow?.isAdd
+      ? "Supports: OpenAI-compat (/v1), Anthropic-compat, Gemini-compat & headers"
+      : focused
+        ? `Models: ${focused.models.slice(0, 4).join(", ")}${focused.models.length > 4 ? ` (+${focused.models.length - 4})` : ""}`
+        : "";
     inner.push(line1);
     inner.push(line2);
     inner.push(
@@ -2230,7 +2266,7 @@ export function renderSetupWizardBody(
       cands.length > 0 ? cands.map(formatCandidateKey).join(" -> ") : "(none)";
 
     inner.push(
-      `Server: http://${draft.host}:${draft.port} | Auth: ${draft.authToken && !draft.authToken.includes(":-}") ? "set" : "env/none"} | Profile: ${draft.defaultProfile}`,
+      `Server: http://${draft.host}:${draft.port}/v1 | Client Model: ${draft.defaultProfile} | Auth: ${draft.authToken && !draft.authToken.includes(":-}") ? "set" : "env/none"}`,
     );
     inner.push(
       `Classifier: ${draft.classifierKind} | AutoCal: ${draft.autoCalibrate ? "ON" : "off"} | Self: ${config.decisionModel.allowSelfAnswer ? "ON" : "off"} | Cascade: ${draft.cascadeVerifyEnabled ? "ON" : "off"}`,

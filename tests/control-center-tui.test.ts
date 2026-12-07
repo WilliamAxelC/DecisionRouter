@@ -3,10 +3,16 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  updateClassifierSettings,
+  upsertCustomProviderRaw,
+  upsertProviderAuthHeadersRaw,
+} from "../src/config/editor.js";
 import { RouterConfigSchema } from "../src/config/schema.js";
 import {
   createInitialTuiState,
   renderTuiFrame,
+  type BackgroundJobState,
   type TuiTab,
 } from "../src/tui/app.js";
 import {
@@ -167,15 +173,37 @@ describe("Control Center TUI frame renderer", () => {
           const f2 = renderTuiFrame(state, cols, rows);
           expect(f2.length).toBeLessThanOrEqual(rows);
           for (const line of f2) expect(visibleLength(line)).toBeLessThanOrEqual(cols);
+          expect(f2.map(stripAnsi).join("\n")).toContain("Add Custom API Provider");
         } else {
           const frame = renderTuiFrame(state, cols, rows);
           expect(frame.length).toBeLessThanOrEqual(rows);
           for (const line of frame) {
             expect(visibleLength(line)).toBeLessThanOrEqual(cols);
           }
+          if (tab === "keys") {
+            expect(frame.map(stripAnsi).join("\n")).toContain("Add Custom API Key");
+          }
         }
       }
     }
+
+    // Dynamic custom provider env var appears in [5] Keys (scrollable down to end)
+    state.rawConfig = {
+      ...state.rawConfig,
+      providers: {
+        ...(state.rawConfig.providers as Record<string, unknown>),
+        "custom-gw": {
+          type: "openai",
+          baseUrl: "https://gw.example.com/v1",
+          apiKey: "${MY_CUSTOM_GATEWAY_KEY:-}",
+          models: { "gw-model": {} },
+        },
+      },
+    };
+    state.tab = "keys";
+    state.keysIndex = 16;
+    const keysDynamicFrame = renderTuiFrame(state, 80, 24);
+    expect(keysDynamicFrame.map(stripAnsi).join("\n")).toContain("MY_CUSTOM_GATEWAY_KEY");
 
     // Verify modal overlays stay strictly inside 80x24
     state.tab = "keys";
@@ -399,9 +427,16 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
         if (cols >= 112 && step !== "source") {
           expect(joined).toContain("Live Draft Summary");
         }
+        if (step === "acp") {
+          expect(joined).toContain("Add Custom ACP Agent");
+        }
+        if (step === "api") {
+          expect(joined).toContain("Add Custom API Provider");
+        }
         if (step === "review") {
           expect(joined).toContain("[g] Jump Step");
           expect(joined).toContain("(write config.yaml + .bak)");
+          expect(joined).toContain("Client Model: auto:quality");
         }
       }
     }
@@ -463,6 +498,30 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     const envFormFrame = renderTuiFrame(state, 80, 24);
     expect(envFormFrame.length).toBeLessThanOrEqual(24);
     for (const l of envFormFrame) expect(visibleLength(l)).toBeLessThanOrEqual(80);
+
+    state.wizard.step = "api";
+    state.modal = {
+      kind: "form",
+      id: "wizard-api-form",
+      title: "Add Custom API / Local Provider",
+      subtitle: "OpenAI-compat, Anthropic-compat, or Gemini-compat endpoint",
+      fields: [
+        { key: "id", label: "Provider ID", value: "my-gateway" },
+        { key: "type", label: "Protocol", kind: "enum", options: ["openai", "anthropic", "gemini"], value: "openai" },
+        { key: "baseUrl", label: "Base URL", value: "https://gw.example.com/v1" },
+        { key: "envKeyName", label: "Env Var", value: "MY_GATEWAY_API_KEY" },
+        { key: "secretValue", label: "API Key", value: "sk-secret", masked: true },
+        { key: "models", label: "Models", value: "gpt-4o-mini, deepseek-chat" },
+      ],
+      focusIndex: 4,
+      buttonIndex: 0,
+    };
+    const apiFormFrame = renderTuiFrame(state, 80, 24);
+    expect(apiFormFrame.length).toBeLessThanOrEqual(24);
+    for (const l of apiFormFrame) expect(visibleLength(l)).toBeLessThanOrEqual(80);
+    const apiFormText = apiFormFrame.map(stripAnsi).join("\n");
+    expect(apiFormText).toContain("Add Custom API / Local Provider");
+    expect(apiFormText).not.toContain("sk-secret");
 
     state.wizard.step = "api";
     state.modal = {
@@ -585,5 +644,192 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
+  });
+});
+
+describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers", () => {
+  it("renders running and completed background jobs cleanly at 80x24, 120x36, and across non-dashboard tabs", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-tui-jobs-"));
+    tempDirs.push(dir);
+    const cfgPath = path.join(dir, "config.yaml");
+    const { yaml } = buildConfigFromWizardAnswers({
+      preset: "gemini-free",
+      acpProfiles: [],
+      defaultProfile: "auto:quality",
+      autoCalibrate: true,
+      cascadeVerifyEnabled: true,
+      allowSelfAnswer: true,
+      host: "127.0.0.1",
+      port: 4000,
+      includeCodingSpecialist: true,
+    });
+    writeSetupConfig(cfgPath, yaml);
+
+    const state = createInitialTuiState({ configPath: cfgPath, unicode: true });
+    const runningCal: BackgroundJobState = {
+      id: "cal-1",
+      kind: "calibration",
+      title: "Active Calibration (20 Probes)",
+      status: "running",
+      phase: "probe",
+      completed: 9,
+      total: 40,
+      passed: 7,
+      failed: 2,
+      errors: 0,
+      currentItem: "gemini/gemini-3.5-flash-lite · std-04 (120ms)",
+      startedAtMs: Date.now() - 4000,
+      recentEvents: [
+        { text: "✓ gemini/gemini-3.5-flash-lite std-04 (standard) 120ms", ok: true },
+        { text: "✗ gemini/gemini-3.5-flash-lite cpx-01 (complex) 210ms", ok: false },
+      ],
+    };
+    state.backgroundJob = runningCal;
+    state.jobSpinnerFrame = 2;
+
+    for (const { cols, rows } of [
+      { cols: 80, rows: 24 },
+      { cols: 120, rows: 36 },
+    ]) {
+      state.tab = "dashboard";
+      const dashFrame = renderTuiFrame(state, cols, rows);
+      expect(dashFrame.length).toBeLessThanOrEqual(rows);
+      for (const line of dashFrame) expect(visibleLength(line)).toBeLessThanOrEqual(cols);
+      const dashText = dashFrame.map(stripAnsi).join("\n");
+      expect(dashText).toContain("9/40 (23%)");
+      expect(dashText).toContain("[v] Details");
+      expect(dashText).toContain("[K] Cancel");
+      expect(dashText).toContain("Benchmark Suite");
+      expect(dashText).toContain("Add Custom API");
+      if (cols >= 96) {
+        expect(dashText).toContain("Client Mdl: auto:quality");
+      } else {
+        expect(dashText).toContain("Model:  auto:quality");
+      }
+
+      // Switching tabs keeps live progress visible in global status bar
+      state.tab = "logs";
+      const logsFrame = renderTuiFrame(state, cols, rows);
+      expect(logsFrame.length).toBeLessThanOrEqual(rows);
+      for (const line of logsFrame) expect(visibleLength(line)).toBeLessThanOrEqual(cols);
+      expect(logsFrame.map(stripAnsi).join("\n")).toContain("9/40 (23%)");
+    }
+
+    // Completed benchmark job summary renders cleanly
+    state.tab = "dashboard";
+    state.backgroundJob = {
+      id: "bench-1",
+      kind: "benchmark",
+      title: "Benchmark (fast | ab-compare)",
+      status: "done",
+      phase: "summarize",
+      completed: 24,
+      total: 24,
+      passed: 21,
+      failed: 3,
+      errors: 0,
+      startedAtMs: Date.now() - 6000,
+      finishedAtMs: Date.now(),
+      summaryLine: "7/8 (87.5%) | avg 140ms | 65% cost saved",
+      recentEvents: [],
+    };
+    const doneFrame = renderTuiFrame(state, 80, 24);
+    expect(doneFrame.length).toBeLessThanOrEqual(24);
+    for (const line of doneFrame) expect(visibleLength(line)).toBeLessThanOrEqual(80);
+    const doneText = doneFrame.map(stripAnsi).join("\n");
+    expect(doneText).toContain("DONE");
+    expect(doneText).toContain("[v] View Full Report");
+    expect(doneText).toContain("[X] Dismiss");
+
+    // Verify Benchmark Config & Custom API Classifier modals fit strictly within 80x24
+    state.modal = {
+      kind: "form",
+      id: "benchmark-config-form",
+      title: "Benchmark Suite Configuration",
+      subtitle: "fast=8 tasks | balanced=16 tasks | complete=32 tasks (non-blocking)",
+      submitLabel: "Run",
+      fields: [
+        { key: "preset", label: "Preset", kind: "enum", options: ["fast", "balanced", "complete"], value: "fast" },
+        { key: "mode", label: "Eval Mode", kind: "enum", options: ["router-only", "ab-compare", "routing-only"], value: "ab-compare" },
+        { key: "profile", label: "Profile", kind: "enum", options: ["auto", "auto:quality"], value: "auto:quality" },
+        { key: "classifier", label: "Classifier", kind: "enum", options: ["configured", "heuristic-only"], value: "configured" },
+        { key: "concurrency", label: "Parallel", kind: "enum", options: ["1", "2", "4"], value: "2" },
+        { key: "saveReport", label: "Save Files", kind: "enum", options: ["yes", "no"], value: "yes" },
+      ],
+      focusIndex: 0,
+      buttonIndex: 0,
+    };
+    const benchForm = renderTuiFrame(state, 80, 24);
+    expect(benchForm.length).toBeLessThanOrEqual(24);
+    for (const line of benchForm) expect(visibleLength(line)).toBeLessThanOrEqual(80);
+    const benchFormText = benchForm.map(stripAnsi).join("\n");
+    expect(benchFormText).toContain("[ Run ]");
+    expect(benchFormText).toContain("ab-compare");
+
+    state.modal = {
+      kind: "form",
+      id: "settings-clf-custom-form",
+      title: "Custom API Classifier",
+      subtitle: "OpenAI-compat, Anthropic-compat, or Gemini-compat decision endpoint",
+      fields: [
+        { key: "provider", label: "Protocol", kind: "enum", options: ["openai", "anthropic", "gemini"], value: "openai" },
+        { key: "baseUrl", label: "Base URL", value: "https://gw.example.com/v1" },
+        { key: "modelId", label: "Model ID", value: "qwen3.5:9b" },
+        { key: "envKeyName", label: "Env Var", value: "GW_KEY" },
+        { key: "secretValue", label: "API Key", value: "secret-val", masked: true },
+      ],
+      focusIndex: 4,
+      buttonIndex: 0,
+    };
+    const clfForm = renderTuiFrame(state, 80, 24);
+    expect(clfForm.length).toBeLessThanOrEqual(24);
+    for (const line of clfForm) expect(visibleLength(line)).toBeLessThanOrEqual(80);
+    const clfText = clfForm.map(stripAnsi).join("\n");
+    expect(clfText).toContain("Custom API Classifier");
+    expect(clfText).not.toContain("secret-val");
+  });
+
+  it("preserves custom auth/headers on upsertCustomProviderRaw and configures customApi classifier cleanly", () => {
+    let raw: Record<string, unknown> = { providers: {}, decisionModel: {} };
+    raw = upsertCustomProviderRaw(raw, {
+      id: "my-gw",
+      type: "openai",
+      baseUrl: "https://gw.example.com/v1",
+      apiKeyEnvVar: "MY_GW_KEY",
+      models: ["m1"],
+    });
+    raw = upsertProviderAuthHeadersRaw(raw, "my-gw", {
+      authHeader: "api-key",
+      authPrefix: "",
+      queryParams: { "api-version": "2024-10-21" },
+      headers: { "X-Custom": "1" },
+    });
+    // Editing models/URL via upsertCustomProviderRaw must NOT wipe existing headers/authHeader/authPrefix
+    raw = upsertCustomProviderRaw(raw, {
+      id: "my-gw",
+      type: "openai",
+      baseUrl: "https://gw2.example.com/v1",
+      apiKeyEnvVar: "MY_GW_KEY",
+      models: ["m1", "m2"],
+    });
+    const prov = (raw.providers as Record<string, Record<string, unknown>>)["my-gw"];
+    expect(prov.baseUrl).toBe("https://gw2.example.com/v1");
+    expect(prov.authHeader).toBe("api-key");
+    expect(prov.authPrefix).toBe("");
+    expect(prov.queryParams).toEqual({ "api-version": "2024-10-21" });
+    expect(prov.headers).toEqual({ "X-Custom": "1" });
+
+    raw = updateClassifierSettings(raw, {
+      customApi: {
+        provider: "openai",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        modelId: "qwen3.5:9b",
+      },
+    });
+    const parsed = RouterConfigSchema.parse(raw);
+    expect(parsed.decisionModel.provider).toBe("openai");
+    expect(parsed.decisionModel.baseUrl).toBe("http://127.0.0.1:11434/v1");
+    expect(parsed.decisionModel.models[0].id).toBe("qwen3.5:9b");
+    expect(parsed.decisionModel.apiKeys).toEqual([]);
   });
 });

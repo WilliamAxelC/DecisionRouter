@@ -9,6 +9,13 @@ import {
 } from "./providers/acp-adapter.js";
 import { AutoCalibrator } from "./router/auto-calibrator.js";
 import {
+  formatBenchmarkReport,
+  runBenchmarkSuite,
+  saveBenchmarkReportFiles,
+  type BenchmarkEvalMode,
+  type BenchmarkPreset,
+} from "./router/benchmark-suite.js";
+import {
   formatActiveCalibrationReport,
   runActiveCalibration,
 } from "./router/calibration-suite.js";
@@ -41,6 +48,8 @@ const BOOLEAN_CLI_FLAGS = new Set([
   "dry-run",
   "reset",
   "all",
+  "save",
+  "no-save",
 ]);
 
 function parseArgs(argv: string[]) {
@@ -95,6 +104,7 @@ Usage:
   decision-router logs [--config path] [--lines 50] [--follow|-f]
   decision-router setup [--config config.yaml] [--non-interactive] [--preset hybrid-3tier|local-cloud|multi-api|acp-3tier|gemini-free|custom]
   decision-router calibrate [--config path] [--profile auto|all] [--concurrency 2] [--no-classifier] [--dry-run] [--reset] [--json]
+  decision-router benchmark [--config path] [--preset fast|balanced|complete] [--mode router-only|ab-compare|routing-only] [--profile auto] [--concurrency 2] [--no-classifier] [--save|--no-save] [--json]
   decision-router probe-acp [preset|command|--all] [--args "..."] [--working-dir path] [--secret-dir path] [--cwd path] [--runtime-provider openai-env] [--timeout ms] [--json]
   decision-router stats [--hours 24] [--db path] [--config path]
   decision-router test-route "<prompt>" [--profile auto] [--config path]`);
@@ -286,21 +296,132 @@ async function main() {
       }
 
       const parsedConc = flags.concurrency ? Number(flags.concurrency) : 2;
-      const report = await runActiveCalibration({
-        config: loaded.config,
-        store,
-        profileNames,
-        concurrency: Number.isFinite(parsedConc) ? parsedConc : 2,
-        useClassifier: flags["no-classifier"] !== "true",
-        dryRun: flags["dry-run"] === "true",
-      });
-      if (flags.json === "true") {
-        console.log(JSON.stringify(report, null, 2));
-      } else {
-        console.log(formatActiveCalibrationReport(report));
+      const ac = new AbortController();
+      const onSigint = () => {
+        ac.abort();
+        if (flags.json !== "true") {
+          process.stderr.write("\n[calibrate] Cancelling...\n");
+        }
+      };
+      process.once("SIGINT", onSigint);
+      let wroteProgress = false;
+      try {
+        const report = await runActiveCalibration({
+          config: loaded.config,
+          store,
+          profileNames,
+          concurrency: Number.isFinite(parsedConc) ? parsedConc : 2,
+          useClassifier: flags["no-classifier"] !== "true",
+          dryRun: flags["dry-run"] === "true",
+          signal: ac.signal,
+          onProgress:
+            flags.json === "true"
+              ? undefined
+              : (ev) => {
+                  const pct = ev.total > 0 ? Math.round((ev.completed / ev.total) * 100) : 0;
+                  const detail = ev.candidateKey
+                    ? `${ev.candidateKey} ${ev.probeId ?? ""}`
+                    : (ev.probeId ?? "");
+                  const line = `[calibrate:${ev.phase}] ${ev.completed}/${ev.total} (${pct}%)${detail ? ` ${detail}` : ""}`;
+                  if (process.stderr.isTTY) {
+                    process.stderr.write(`\r\x1b[K${line}`);
+                    wroteProgress = true;
+                  } else if (ev.completed === 1 || ev.completed === ev.total || ev.completed % 5 === 0) {
+                    process.stderr.write(`${line}\n`);
+                  }
+                },
+        });
+        if (wroteProgress && process.stderr.isTTY) {
+          process.stderr.write("\r\x1b[K");
+        }
+        if (flags.json === "true") {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatActiveCalibrationReport(report));
+        }
+      } finally {
+        process.removeListener("SIGINT", onSigint);
       }
     } finally {
       store.close();
+    }
+    return;
+  }
+
+  if (command === "benchmark") {
+    const rawPreset = (flags.preset ?? "fast").trim();
+    if (rawPreset !== "fast" && rawPreset !== "balanced" && rawPreset !== "complete") {
+      console.error(`Error: invalid --preset '${rawPreset}'. Expected fast, balanced, or complete.`);
+      process.exit(1);
+    }
+    const rawMode = (flags.mode ?? "router-only").trim();
+    if (rawMode !== "router-only" && rawMode !== "ab-compare" && rawMode !== "routing-only") {
+      console.error(`Error: invalid --mode '${rawMode}'. Expected router-only, ab-compare, or routing-only.`);
+      process.exit(1);
+    }
+    const preset: BenchmarkPreset = rawPreset;
+    const mode: BenchmarkEvalMode = rawMode;
+    const loaded = loadConfig(flags.config);
+    const parsedConc = flags.concurrency ? Number(flags.concurrency) : 2;
+    const shouldSave =
+      flags["no-save"] !== "true" && (flags.save === "true" || flags.json !== "true");
+
+    const ac = new AbortController();
+    const onSigint = () => {
+      ac.abort();
+      if (flags.json !== "true") {
+        process.stderr.write("\n[benchmark] Cancelling...\n");
+      }
+    };
+    process.once("SIGINT", onSigint);
+    let wroteProgress = false;
+    try {
+      const report = await runBenchmarkSuite({
+        config: loaded.config,
+        preset,
+        mode,
+        profileName: flags.profile?.trim() || undefined,
+        useClassifier: flags["no-classifier"] !== "true",
+        concurrency: Number.isFinite(parsedConc) && parsedConc > 0 ? parsedConc : 2,
+        signal: ac.signal,
+        onProgress:
+          flags.json === "true"
+            ? undefined
+            : (ev) => {
+                const pct = ev.total > 0 ? Math.round((ev.completed / ev.total) * 100) : 0;
+                const detail = ev.taskId
+                  ? `${ev.arm ?? ev.phase} ${ev.taskId}${ev.selectedModel ? ` (${ev.selectedModel})` : ""}`
+                  : ev.phase;
+                const line = `[benchmark:${ev.phase}] ${ev.completed}/${ev.total} (${pct}%) ${detail}`;
+                if (process.stderr.isTTY) {
+                  process.stderr.write(`\r\x1b[K${line}`);
+                  wroteProgress = true;
+                } else if (ev.completed === 1 || ev.completed === ev.total || ev.completed % 4 === 0) {
+                  process.stderr.write(`${line}\n`);
+                }
+              },
+      });
+      if (wroteProgress && process.stderr.isTTY) {
+        process.stderr.write("\r\x1b[K");
+      }
+
+      const saved =
+        shouldSave && (report.arms.decisionRouter || report.routingAudit)
+          ? saveBenchmarkReportFiles(report, path.dirname(loaded.configPath))
+          : undefined;
+
+      if (flags.json === "true") {
+        console.log(JSON.stringify(saved ? { ...report, saved } : report, null, 2));
+      } else {
+        console.log(formatBenchmarkReport(report));
+        if (saved) {
+          console.log("");
+          console.log(`Saved Markdown: ${saved.markdownPath}`);
+          console.log(`Saved JSON:     ${saved.jsonPath}`);
+        }
+      }
+    } finally {
+      process.removeListener("SIGINT", onSigint);
     }
     return;
   }

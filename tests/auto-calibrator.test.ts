@@ -950,5 +950,34 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     expect(deadReport.profiles[0].after.highRiskThreshold).toBe(
       deadReport.profiles[0].before.highRiskThreshold,
     );
+
+    // Mid-run AbortSignal cancels calibration without overwriting persisted thresholds
+    const seededHigh = reloadedA.getEffectiveThresholds("auto", configA.profiles.auto).highRiskThreshold;
+    const ac = new AbortController();
+    const progressEvents: Array<{ phase: string; completed: number; total: number; band?: string; passed?: boolean; latencyMs?: number }> = [];
+    const cancelledReport = await runActiveCalibration({
+      config: configA,
+      store: storeA,
+      concurrency: 1,
+      useClassifier: false,
+      signal: ac.signal,
+      onProgress: (ev) => {
+        progressEvents.push(ev);
+        if (ev.phase === "probe" && ev.completed >= 3) {
+          ac.abort();
+        }
+      },
+    });
+    expect(cancelledReport.cancelled).toBe(true);
+    expect(cancelledReport.profiles).toHaveLength(0);
+    const probeProgress = progressEvents.filter((e) => e.phase === "probe");
+    expect(probeProgress.length).toBeGreaterThanOrEqual(3);
+    expect(probeProgress[0].band).toBeDefined();
+    expect(typeof probeProgress[0].passed).toBe("boolean");
+    expect(typeof probeProgress[0].latencyMs).toBe("number");
+    expect(formatActiveCalibrationReport(cancelledReport)).toContain("[CANCELLED");
+    expect(
+      new AutoCalibrator(configA, storeA).getEffectiveThresholds("auto", configA.profiles.auto).highRiskThreshold,
+    ).toBe(seededHigh);
   });
 });

@@ -53,6 +53,7 @@ export interface ClientSnippetSet {
   openaiBaseUrl: string;
   anthropicBaseUrl: string;
   dashboardUrl: string;
+  defaultModel: string;
   powershell: string;
   cmd: string;
   bash: string;
@@ -607,6 +608,7 @@ export function buildClientSnippets(
   host: string,
   port: number,
   hasAuthToken: boolean,
+  defaultModel = "auto",
 ): ClientSnippetSet {
   const connectHost = normalizeProbeHost(host);
   const baseUrl = `http://${connectHost}:${port}`;
@@ -617,23 +619,30 @@ export function buildClientSnippets(
     openaiBaseUrl: `${baseUrl}/v1`,
     anthropicBaseUrl: baseUrl,
     dashboardUrl: `${baseUrl}/_router`,
+    defaultModel,
     powershell: [
       `$env:ANTHROPIC_BASE_URL="${baseUrl}"`,
       `$env:ANTHROPIC_AUTH_TOKEN="${token}"`,
+      `$env:ANTHROPIC_MODEL="${defaultModel}"`,
       `$env:OPENAI_BASE_URL="${baseUrl}/v1"`,
       `$env:OPENAI_API_KEY="${token}"`,
+      `$env:OPENAI_MODEL="${defaultModel}"`,
     ].join("\n"),
     cmd: [
       `set ANTHROPIC_BASE_URL=${baseUrl}`,
       `set ANTHROPIC_AUTH_TOKEN=${token}`,
+      `set ANTHROPIC_MODEL=${defaultModel}`,
       `set OPENAI_BASE_URL=${baseUrl}/v1`,
       `set OPENAI_API_KEY=${token}`,
+      `set OPENAI_MODEL=${defaultModel}`,
     ].join("\n"),
     bash: [
       `export ANTHROPIC_BASE_URL="${baseUrl}"`,
       `export ANTHROPIC_AUTH_TOKEN="${token}"`,
+      `export ANTHROPIC_MODEL="${defaultModel}"`,
       `export OPENAI_BASE_URL="${baseUrl}/v1"`,
       `export OPENAI_API_KEY="${token}"`,
+      `export OPENAI_MODEL="${defaultModel}"`,
     ].join("\n"),
   };
 }

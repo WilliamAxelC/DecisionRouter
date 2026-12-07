@@ -288,6 +288,7 @@ export interface CustomProviderWizardSpec {
   authHeader?: string;
   authPrefix?: string;
   queryParams?: Record<string, string>;
+  headers?: Record<string, string>;
   models: string[];
 }
 
@@ -786,6 +787,9 @@ export function buildConfigFromWizardAnswers(answers: SetupWizardAnswers): {
       ...(cp.authPrefix !== undefined ? { authPrefix: cp.authPrefix } : {}),
       ...(cp.queryParams && Object.keys(cp.queryParams).length > 0
         ? { queryParams: cp.queryParams }
+        : {}),
+      ...(cp.headers && Object.keys(cp.headers).length > 0
+        ? { headers: cp.headers }
         : {}),
       timeoutMs: 60_000,
       models: modelMap,

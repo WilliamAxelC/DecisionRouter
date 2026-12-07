@@ -17,8 +17,28 @@ export {
   resolveTierLadder,
 } from "./router/auto-calibrator.js";
 export {
+  BENCHMARK_TASKS,
+  formatBenchmarkMarkdown,
+  formatBenchmarkReport,
+  runBenchmarkSuite,
+  saveBenchmarkReportFiles,
+  selectBenchmarkTasks,
+  type BenchmarkArmSummary,
+  type BenchmarkEvalMode,
+  type BenchmarkPreset,
+  type BenchmarkProgressEvent,
+  type BenchmarkSuiteReport,
+  type BenchmarkTask,
+  type RoutingAuditSummary,
+  type RunBenchmarkSuiteOptions,
+} from "./router/benchmark-suite.js";
+export {
   CALIBRATION_PROBES,
+  formatActiveCalibrationReport,
   runActiveCalibration,
+  type ActiveCalibrationReport,
+  type CalibrationProgressEvent,
+  type RunActiveCalibrationOptions,
 } from "./router/calibration-suite.js";
 export { DecisionEngine } from "./router/engine.js";
 export { DecisionStore, type CalibrationRecord } from "./storage/db.js";
