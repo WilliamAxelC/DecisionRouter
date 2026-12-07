@@ -13,6 +13,11 @@ import {
 } from "./auto-calibrator.js";
 import { extractFeatures } from "./features.js";
 import { GeminiDecisionClassifier } from "./gemini-classifier.js";
+import {
+  runCandidatePreflight,
+  type PreflightProbeResult,
+  type PreflightSummary,
+} from "./preflight.js";
 
 export interface CalibrationProbe {
   id: string;
@@ -38,9 +43,14 @@ export interface ModelCalibrationSummary {
   roles: string[];
   passed: number;
   total: number;
+  validTasks?: number;
+  infraErrors?: number;
+  taskFailures?: number;
   errors: number;
-  accuracyPct: number;
+  accuracyPct: number | null;
   avgLatencyMs: number;
+  preflightFailed?: boolean;
+  lastError?: string;
   byBand: Record<BaseTier, { passed: number; total: number }>;
 }
 
@@ -63,14 +73,17 @@ export interface ProfileCalibrationSummary {
 export interface ActiveCalibrationReport {
   probesEvaluated: number;
   usedClassifier: boolean;
+  classifierProvider?: string;
   dryRun: boolean;
   cancelled?: boolean;
+  abortedReason?: string;
+  preflight?: PreflightSummary;
   models: ModelCalibrationSummary[];
   profiles: ProfileCalibrationSummary[];
 }
 
 export interface CalibrationProgressEvent {
-  phase: "classify" | "probe" | "solve";
+  phase: "preflight" | "classify" | "probe" | "solve";
   candidateKey?: string;
   probeId?: string;
   band?: BaseTier;
@@ -89,6 +102,7 @@ export interface RunActiveCalibrationOptions {
   concurrency?: number;
   useClassifier?: boolean;
   dryRun?: boolean;
+  skipPreflight?: boolean;
   probes?: CalibrationProbe[];
   signal?: AbortSignal;
   onProgress?: (ev: CalibrationProgressEvent) => void;
@@ -496,8 +510,16 @@ export async function runActiveCalibration(
   const probes = options.probes ?? CALIBRATION_PROBES;
   const dryRun = options.dryRun ?? false;
   const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 2));
+  const dm = config.decisionModel;
+  const isLocalOpenAi =
+    dm.provider === "openai" &&
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?\b/i.test(
+      dm.baseUrl.trim(),
+    );
   const useClassifier =
-    (options.useClassifier ?? true) && config.decisionModel.apiKeys.length > 0;
+    (options.useClassifier ?? true) &&
+    dm.provider !== "heuristic" &&
+    (dm.apiKeys.length > 0 || isLocalOpenAi);
 
   const targetProfileNames =
     options.profileNames && options.profileNames.length > 0
@@ -537,60 +559,96 @@ export async function runActiveCalibration(
     registerCand(ladder.frontierPair.smartCand, "frontier.smart");
   }
 
-  // 1. Assign probe risk scores (live gemini-decision-1 when enabled, deterministic prior otherwise)
-  const classifier = useClassifier ? new GeminiDecisionClassifier() : null;
+  // 0. Preflight health check across distinct candidate rungs
+  let preflight: PreflightSummary | undefined;
+  const unreachableByKey = new Map<string, PreflightProbeResult>();
+  if (!options.skipPreflight && candidateMap.size > 0 && !options.signal?.aborted) {
+    preflight = await runCandidatePreflight({
+      config,
+      candidates: [...candidateMap.values()].map((v) => v.cand),
+      concurrency,
+      signal: options.signal,
+      onProgress: (ev) => {
+        options.onProgress?.({
+          phase: "preflight",
+          candidateKey: ev.result.candidateKey,
+          completed: ev.completed,
+          total: ev.total,
+          passed: ev.result.ok,
+          latencyMs: ev.result.latencyMs,
+          ...(ev.result.error ? { error: ev.result.error } : {}),
+        });
+      },
+    });
+    for (const r of preflight.results) {
+      if (!r.ok) unreachableByKey.set(r.candidateKey, r);
+    }
+  }
+
+  const allPreflightUnreachable = Boolean(preflight?.allUnreachable);
+  const abortedReason =
+    !options.signal?.aborted && allPreflightUnreachable
+      ? "Preflight failed: all calibration candidates are unreachable; kept prior thresholds"
+      : undefined;
+
+  // 1. Assign probe risk scores (live classifier when enabled & any candidate reachable)
+  const classifier =
+    useClassifier && !allPreflightUnreachable ? new GeminiDecisionClassifier() : null;
   const primaryProfile = activeProfiles[0] ?? "auto";
   const riskScores = new Map<string, number>();
   let usedClassifierCount = 0;
 
-  for (let i = 0; i < probes.length; i++) {
-    if (options.signal?.aborted) break;
-    const probe = probes[i];
-    let score = probe.fallbackRiskScore;
-    if (classifier) {
-      const req = buildProbeRequest(probe);
-      const features = extractFeatures(req, config.decisionModel.maxContextChars);
-      try {
-        const res = await raceWithAbort(
-          classifier.classify(
-            features,
-            primaryProfile,
-            config.decisionModel,
-            { allowSelfAnswer: false },
-          ),
-          options.signal,
-        );
-        if (res?.riskScore !== undefined) {
-          score = res.riskScore;
-          usedClassifierCount++;
+  if (!allPreflightUnreachable) {
+    for (let i = 0; i < probes.length; i++) {
+      if (options.signal?.aborted) break;
+      const probe = probes[i];
+      let score = probe.fallbackRiskScore;
+      if (classifier) {
+        const req = buildProbeRequest(probe);
+        const features = extractFeatures(req, config.decisionModel.maxContextChars);
+        try {
+          const res = await raceWithAbort(
+            classifier.classify(
+              features,
+              primaryProfile,
+              config.decisionModel,
+              { allowSelfAnswer: false },
+            ),
+            options.signal,
+          );
+          if (res?.riskScore !== undefined) {
+            score = res.riskScore;
+            usedClassifierCount++;
+          }
+        } catch (err) {
+          if (isAbortError(err)) break;
+          // fallback cleanly to deterministic prior score
         }
-      } catch (err) {
-        if (isAbortError(err)) break;
-        // fallback cleanly to deterministic prior score
       }
+      riskScores.set(probe.id, score);
+      options.onProgress?.({
+        phase: "classify",
+        probeId: probe.id,
+        band: probe.band,
+        completed: i + 1,
+        total: probes.length,
+      });
     }
-    riskScores.set(probe.id, score);
-    options.onProgress?.({
-      phase: "classify",
-      probeId: probe.id,
-      band: probe.band,
-      completed: i + 1,
-      total: probes.length,
-    });
   }
 
-  // 2. Execute probes across all distinct configured rung models
+  // 2. Execute probes across reachable configured rung models
   const outcomesByModel = new Map<string, Map<string, ProbeOutcome>>();
   const jobs: Array<{ key: string; cand: CandidateRef; probe: CalibrationProbe }> = [];
   for (const [key, entry] of candidateMap.entries()) {
     outcomesByModel.set(key, new Map());
+    if (unreachableByKey.has(key)) continue;
     for (const probe of probes) {
       jobs.push({ key, cand: entry.cand, probe });
     }
   }
 
   let completedProbes = 0;
-  if (!options.signal?.aborted) {
+  if (!options.signal?.aborted && jobs.length > 0) {
     await runWithConcurrency(
       jobs,
       concurrency,
@@ -646,34 +704,65 @@ export async function runActiveCalibration(
   // 3. Summarize per-model performance
   const modelSummaries: ModelCalibrationSummary[] = [];
   for (const [key, entry] of candidateMap.entries()) {
-    const outcomes = [...outcomesByModel.get(key)!.values()];
-    const byBand: Record<BaseTier, { passed: number; total: number }> = {
+    const emptyBands: Record<BaseTier, { passed: number; total: number }> = {
       trivial: { passed: 0, total: 0 },
       standard: { passed: 0, total: 0 },
       complex: { passed: 0, total: 0 },
       frontier: { passed: 0, total: 0 },
     };
+    const preflightFail = unreachableByKey.get(key);
+    if (preflightFail) {
+      modelSummaries.push({
+        candidateKey: key,
+        roles: [...entry.roles],
+        passed: 0,
+        total: 0,
+        validTasks: 0,
+        infraErrors: 1,
+        taskFailures: 0,
+        errors: 1,
+        accuracyPct: null,
+        avgLatencyMs: preflightFail.latencyMs,
+        preflightFailed: true,
+        ...(preflightFail.error ? { lastError: preflightFail.error } : {}),
+        byBand: emptyBands,
+      });
+      continue;
+    }
+
+    const outcomes = [...outcomesByModel.get(key)!.values()];
+    const byBand = emptyBands;
     let passed = 0;
     let errors = 0;
     let totalLat = 0;
+    let firstErr: string | undefined;
     for (const o of outcomes) {
       byBand[o.band].total += 1;
-      if (o.passed) {
+      if (o.error) {
+        errors += 1;
+        if (!firstErr) firstErr = o.error;
+      } else if (o.passed) {
         passed += 1;
         byBand[o.band].passed += 1;
       }
-      if (o.error) errors += 1;
       totalLat += o.latencyMs;
     }
     const total = outcomes.length;
+    const validTasks = Math.max(0, total - errors);
+    const taskFailures = Math.max(0, validTasks - passed);
     modelSummaries.push({
       candidateKey: key,
       roles: [...entry.roles],
       passed,
       total,
+      validTasks,
+      infraErrors: errors,
+      taskFailures,
       errors,
-      accuracyPct: total > 0 ? Number(((passed / total) * 100).toFixed(1)) : 0,
+      accuracyPct:
+        validTasks > 0 ? Number(((passed / validTasks) * 100).toFixed(1)) : null,
       avgLatencyMs: total > 0 ? Number((totalLat / total).toFixed(1)) : 0,
+      ...(firstErr ? { lastError: firstErr } : {}),
       byBand,
     });
   }
@@ -683,8 +772,10 @@ export async function runActiveCalibration(
     return {
       probesEvaluated: probes.length,
       usedClassifier: usedClassifierCount > 0,
+      ...(useClassifier ? { classifierProvider: dm.provider } : {}),
       dryRun,
       cancelled: true,
+      ...(preflight ? { preflight } : {}),
       models: modelSummaries,
       profiles: [],
     };
@@ -753,13 +844,22 @@ export async function runActiveCalibration(
         continue;
       }
 
-      if (
-        lightSummary.errors === lightSummary.total ||
-        smartSummary.errors === smartSummary.total
-      ) {
+      const lightBad =
+        Boolean(lightSummary.preflightFailed) ||
+        lightSummary.errors === lightSummary.total;
+      const smartBad =
+        Boolean(smartSummary.preflightFailed) ||
+        smartSummary.errors === smartSummary.total;
+
+      if (lightBad || smartBad) {
+        const badKey = lightBad ? pair.lightKey : pair.smartKey;
+        const badSummary = lightBad ? lightSummary : smartSummary;
+        const detail = badSummary.preflightFailed
+          ? `preflight failed: ${badSummary.lastError ?? "connection failed"}`
+          : `${badSummary.errors}/${badSummary.total} errors${badSummary.lastError ? `: ${badSummary.lastError}` : ""}`;
         skippedBoundaries.push({
           boundary: item.boundary,
-          reason: `Upstream unreachable on ${lightSummary.errors === lightSummary.total ? pair.lightKey : pair.smartKey} (${probes.length}/${probes.length} errors); kept prior threshold`,
+          reason: `Upstream unreachable on ${badKey} (${detail}); kept prior threshold`,
         });
         continue;
       }
@@ -804,8 +904,11 @@ export async function runActiveCalibration(
   return {
     probesEvaluated: probes.length,
     usedClassifier: usedClassifierCount > 0,
+    ...(useClassifier ? { classifierProvider: dm.provider } : {}),
     dryRun,
     cancelled: false,
+    ...(abortedReason ? { abortedReason } : {}),
+    ...(preflight ? { preflight } : {}),
     models: modelSummaries,
     profiles: profileSummaries,
   };
@@ -817,21 +920,38 @@ export async function runActiveCalibration(
 export function formatActiveCalibrationReport(
   report: ActiveCalibrationReport,
 ): string {
+  const classifierLabel = report.usedClassifier
+    ? (report.classifierProvider ?? "gemini")
+    : "fallback-prior";
   const lines: string[] = [
-    `DecisionRouter Active Calibration (${report.probesEvaluated} probes, classifier=${report.usedClassifier ? "gemini" : "fallback-prior"}, dryRun=${report.dryRun})`,
-    ...(report.cancelled
-      ? ["[CANCELLED — partial results; saved thresholds unchanged]"]
+    `DecisionRouter Active Calibration (${report.probesEvaluated} probes, classifier=${classifierLabel}, dryRun=${report.dryRun})`,
+    ...(report.abortedReason
+      ? [`[INFRA ABORT — ${report.abortedReason}]`]
+      : report.cancelled
+        ? ["[CANCELLED — partial results; saved thresholds unchanged]"]
+        : []),
+    ...(report.preflight && report.preflight.unreachable > 0
+      ? [
+          "",
+          `Preflight Health Check: ${report.preflight.reachable}/${report.preflight.checked} reachable`,
+          ...report.preflight.results.map(
+            (r) =>
+              `  - ${r.candidateKey}: ${r.ok ? "OK" : "FAIL"} (${r.latencyMs}ms)${r.error ? ` | ${r.error.slice(0, 80)}` : ""}`,
+          ),
+        ]
       : []),
     "",
     "Model Probe Results:",
   ];
 
   for (const m of report.models) {
+    const validDenom = m.validTasks ?? m.total;
+    const accStr = m.accuracyPct === null ? "n/a" : `${m.accuracyPct}%`;
     const bandStr = (["trivial", "standard", "complex", "frontier"] as BaseTier[])
       .map((b) => `${b}=${m.byBand[b].passed}/${m.byBand[b].total}`)
       .join(" ");
     lines.push(
-      `  - ${m.candidateKey} [${m.roles.join(", ")}]: ${m.passed}/${m.total} (${m.accuracyPct}%) | ${m.avgLatencyMs}ms avg${m.errors > 0 ? ` | errors=${m.errors}` : ""} | ${bandStr}`,
+      `  - ${m.candidateKey} [${m.roles.join(", ")}]: ${m.preflightFailed ? "PREFLIGHT FAIL (n/a)" : `${m.passed}/${validDenom} valid (${accStr})`} | ${m.avgLatencyMs}ms avg${m.errors > 0 ? ` | infraErr=${m.errors}` : ""}${m.lastError ? ` | err=${m.lastError.slice(0, 70)}` : ""} | ${bandStr}`,
     );
   }
 

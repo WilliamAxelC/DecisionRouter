@@ -15,3 +15,7 @@ const adapters: Record<ProviderType, UpstreamAdapter> = {
 export function getUpstreamAdapter(type: ProviderType): UpstreamAdapter {
   return adapters[type];
 }
+
+export function resetAcpAdapterState(providerName?: string): void {
+  (adapters.acp as AcpAdapter).resetProviderState(providerName);
+}

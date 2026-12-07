@@ -29,6 +29,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - Moved Huawei-specific ACP agent presets (`noc-cowork`, `gdeclaw`, `csio-codev`) out of `main` and onto the `huawei` branch while keeping generic `qwenpaw` / `copaw` ACP support on `main`.
 
+### Fixed
+- **TUI & CLI `.env` Key Resolution & ACP Failure Diagnostics (`src/config/loader.ts`, `src/config/editor.ts`, `src/tui/app.ts`, `src/providers/acp-adapter.ts`, `src/providers/registry.ts`, `src/router/engine.ts`)**:
+  - Updated `buildEffectiveEnv` + `validateRawConfig` / `saveRawConfig` in the TUI and sibling `.env` loading in `loadConfig` so `.env` secrets saved in the Control Center or adjacent to `--config` take effect immediately for calibration, benchmark, and `test-route` without a restart, and reset ACP cooldowns on credential/config changes (`resetAcpAdapterState`).
+  - Changed `WarmAcpWorker` exit listener from `exit` to `close` so trailing stderr flushes before reporting failure, surfaced exact per-profile cooldown/quarantine/`lastError` diagnostics instead of bare `"All ACP profiles unavailable"`, capped busy wait when errors exist, and deduplicated failed ACP provider failovers across `DecisionEngine.dispatchCandidates` while preserving real classifier `source` and `decisionMs` on upstream failures (`DecisionEngine.executePlan`).
+- **Benchmark & Calibration Preflight, Error Classification & Degenerate Metric Guards (`src/router/preflight.ts`, `src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`, `src/cli.ts`)**:
+  - Added shared `runCandidatePreflight` single-probe health check before full benchmark and calibration runs to abort fast (and flag `infraAbort` / `abortedReason`) when all upstream candidates are unreachable, while preserving prior calibrated thresholds in SQLite.
+  - Separated `infraErrors` (`kind: "infra"`) from `taskFailures` (`kind: "task"`), excluded infra errors from `accuracyPct` (`null` / `n/a (no valid runs)` when `validTasks === 0`), guarded degenerate comparison metrics (`null` instead of bogus `0` / `100%`), enabled local OpenAI-compat classifiers without dummy API keys during active calibration, and updated CLI/Markdown/TUI job reports cleanly.
+
 ### Added (Earlier)
 - **Cancellable, Faster ACP & Custom API Probing (`src/providers/acp-adapter.ts`, `src/tui/setup-wizard.ts`, `src/tui/app.ts`)**:
   - Upgraded `probeAcpAgentModels` with staged `initialize` + total timeouts (`5s/10s` direct, `8s/14s` `qwenpaw`/`copaw`, `12s/18s` `npx`), live stage progress messages, `configOptions` model extraction, non-blocking handling of server->client handshake requests (`session/request_permission`), and immediate `AbortSignal` process-tree teardown.

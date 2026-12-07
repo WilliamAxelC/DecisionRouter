@@ -143,6 +143,14 @@ export interface ExecutionOutcome {
   result: UpstreamResult;
 }
 
+export interface DecisionPlan {
+  decision: RoutingDecision;
+  candidates: CandidateRef[];
+  features: RequestFeatures;
+  profile: ProfileConfig;
+  session?: SessionState;
+}
+
 export class DecisionEngine {
   readonly sessions = new SessionStore();
   readonly classifier = new GeminiDecisionClassifier();
@@ -296,13 +304,7 @@ export class DecisionEngine {
     return [...healthy, ...tripped];
   }
 
-  async decide(req: CanonicalRequest): Promise<{
-    decision: RoutingDecision;
-    candidates: CandidateRef[];
-    features: RequestFeatures;
-    profile: ProfileConfig;
-    session?: SessionState;
-  }> {
+  async decide(req: CanonicalRequest): Promise<DecisionPlan> {
     const startMs = performance.now();
     const features = extractFeatures(req, this.config.decisionModel.maxContextChars);
     const resolved = this.resolveProfile(req.requestedModel);
@@ -869,18 +871,27 @@ export class DecisionEngine {
   }> {
     let lastError: unknown;
     let failovers = 0;
+    const failedAcpProviders = new Set<string>();
+    const attemptErrors: string[] = [];
 
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i];
       const providerCfg = this.config.providers[candidate.provider];
       if (!providerCfg) {
+        const msg = `Provider "${candidate.provider}" is not configured`;
         lastError = new UpstreamError({
           status: 500,
           retryable: true,
           provider: candidate.provider,
           model: candidate.model,
-          message: `Provider "${candidate.provider}" is not configured`,
+          message: msg,
         });
+        attemptErrors.push(`${candidate.provider}/${candidate.model}: ${msg}`);
+        failovers += 1;
+        continue;
+      }
+
+      if (providerCfg.type === "acp" && failedAcpProviders.has(candidate.provider)) {
         failovers += 1;
         continue;
       }
@@ -906,20 +917,56 @@ export class DecisionEngine {
         };
       } catch (err) {
         lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = err instanceof UpstreamError ? err.status : 500;
         const retryable = err instanceof UpstreamError ? err.retryable : true;
-        this.breaker.recordFailure(
-          candidate.provider,
-          candidate.model,
-          err instanceof Error ? err.message : String(err),
-        );
+        attemptErrors.push(`${candidate.provider}/${candidate.model}: ${msg}`);
+        this.breaker.recordFailure(candidate.provider, candidate.model, msg);
+
+        if (
+          providerCfg.type === "acp" &&
+          (status === 401 ||
+            status === 403 ||
+            status === 503 ||
+            /All ACP profiles/i.test(msg))
+        ) {
+          failedAcpProviders.add(candidate.provider);
+        }
+
         if (!retryable || i === candidates.length - 1) {
+          if (attemptErrors.length > 1) {
+            throw new UpstreamError({
+              status,
+              retryable,
+              provider: candidate.provider,
+              model: candidate.model,
+              message: `All candidates failed: ${attemptErrors.join(" | ")}`,
+            });
+          }
           throw err;
         }
         failovers += 1;
       }
     }
 
-    throw lastError ?? new Error("All upstream candidates failed");
+    const lastMsg =
+      attemptErrors.length > 1
+        ? `All candidates failed: ${attemptErrors.join(" | ")}`
+        : attemptErrors.length === 1
+          ? attemptErrors[0]
+          : lastError instanceof Error
+            ? lastError.message
+            : "All upstream candidates failed";
+    if (lastError instanceof UpstreamError) {
+      throw new UpstreamError({
+        status: lastError.status,
+        retryable: lastError.retryable,
+        provider: lastError.provider,
+        model: lastError.model,
+        message: lastMsg,
+      });
+    }
+    throw new Error(lastMsg);
   }
 
   private updateSessionState(
@@ -974,6 +1021,13 @@ export class DecisionEngine {
 
   async execute(req: CanonicalRequest): Promise<ExecutionOutcome> {
     const plan = await this.decide(req);
+    return this.executePlan(req, plan);
+  }
+
+  async executePlan(
+    req: CanonicalRequest,
+    plan: DecisionPlan,
+  ): Promise<ExecutionOutcome> {
     const { decision, candidates, features, profile, session } = plan;
 
     if (decision.selfHandled && decision.selfAnswer !== undefined) {

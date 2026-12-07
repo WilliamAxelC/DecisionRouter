@@ -251,4 +251,161 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     expect(report.cancelled).toBe(true);
     expect(report.arms.decisionRouter?.completed ?? 0).toBeLessThan(32);
   });
+
+  it("aborts immediately in preflight when all upstream models are unreachable without running tasks", async () => {
+    const deadCfg = RouterConfigSchema.parse({
+      providers: {
+        dead: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:1/v1",
+          apiKey: "test-key",
+          timeoutMs: 250,
+          models: {
+            "light-model": {},
+            "smart-model": {},
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "dead", model: "light-model" }],
+        standard: [{ provider: "dead", model: "light-model" }],
+        complex: [{ provider: "dead", model: "smart-model" }],
+        frontier: [{ provider: "dead", model: "smart-model" }],
+      },
+    });
+
+    const events: BenchmarkProgressEvent[] = [];
+    const report = await runBenchmarkSuite({
+      config: deadCfg,
+      preset: "fast",
+      mode: "ab-compare",
+      useClassifier: false,
+      concurrency: 2,
+      onProgress: (ev) => events.push(ev),
+    });
+
+    expect(report.cancelled).toBe(true);
+    expect(report.infraAbort).toBe(true);
+    expect(report.abortedReason).toContain("Preflight failed");
+    expect(report.preflight).toBeDefined();
+    expect(report.preflight!.allUnreachable).toBe(true);
+    expect(report.preflight!.reachable).toBe(0);
+    expect(report.arms.decisionRouter).toBeUndefined();
+    expect(report.arms.lightOnly).toBeUndefined();
+    expect(report.arms.smartOnly).toBeUndefined();
+    expect(report.failures.length).toBe(report.preflight!.checked);
+    expect(report.failures.every((f) => f.kind === "infra")).toBe(true);
+    expect(events.some((e) => e.phase === "preflight")).toBe(true);
+
+    const txt = formatBenchmarkReport(report);
+    const md = formatBenchmarkMarkdown(report);
+    expect(txt).toContain("Preflight Health Check");
+    expect(txt).toContain("FAIL");
+    expect(md).toContain("## Preflight Health Check");
+  });
+
+  it("classifies infra errors separately from task failures, guards degenerate comparisons, and preserves real classifier audit when upstream execution fails", async () => {
+    // Mock OpenAI-compatible classifier server so useClassifier=true records non-zero latency and real source
+    const clfServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "clf-1",
+            object: "chat.completion",
+            model: "mock-clf",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    tier: "complex",
+                    confidence: 0.9,
+                    reason: "mock-classifier-ok",
+                  }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+          }),
+        );
+      });
+    });
+    serversToClose.push(clfServer);
+    await new Promise<void>((resolve) =>
+      clfServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const clfPort = (clfServer.address() as { port: number }).port;
+
+    const cfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "openai",
+        baseUrl: `http://127.0.0.1:${clfPort}/v1`,
+        apiKeys: ["clf-key"],
+        models: [{ id: "mock-clf", rpm: 1000, rpd: 10000 }],
+      },
+      providers: {
+        dead: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:1/v1",
+          apiKey: "test-key",
+          timeoutMs: 200,
+          models: {
+            "light-model": {},
+            "smart-model": {},
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "dead", model: "light-model" }],
+        standard: [{ provider: "dead", model: "light-model" }],
+        complex: [{ provider: "dead", model: "smart-model" }],
+        frontier: [{ provider: "dead", model: "smart-model" }],
+      },
+    });
+
+    const report = await runBenchmarkSuite({
+      config: cfg,
+      preset: "fast",
+      mode: "ab-compare",
+      useClassifier: true,
+      skipPreflight: true,
+      concurrency: 4,
+    });
+
+    expect(report.infraAbort).toBe(true);
+    expect(report.abortedReason).toContain("infrastructure errors");
+    const dr = report.arms.decisionRouter!;
+    expect(dr.completed).toBe(8);
+    expect(dr.validTasks).toBe(0);
+    expect(dr.infraErrors).toBe(8);
+    expect(dr.taskFailures).toBe(0);
+    expect(dr.accuracyPct).toBeNull();
+
+    expect(report.comparisons).toBeDefined();
+    expect(report.comparisons!.valid).toBe(false);
+    expect(report.comparisons!.accuracyDeltaVsLightPct).toBeNull();
+    expect(report.comparisons!.accuracyRetentionVsSmartPct).toBeNull();
+    expect(report.comparisons!.speedupVsSmart).toBeNull();
+    expect(report.comparisons!.costSavingsVsSmartPct).toBeNull();
+
+    // Routing audit still recorded non-zero classifier decision timing even though upstream execution failed
+    expect(report.routingAudit).toBeDefined();
+    expect(report.routingAudit!.avgDecisionMs).toBeGreaterThan(0);
+    expect(
+      (report.routingAudit!.sourceCounts.gemini ?? 0) +
+        (report.routingAudit!.sourceCounts.decision_cache ?? 0),
+    ).toBeGreaterThan(0);
+
+    const txt = formatBenchmarkReport(report);
+    const md = formatBenchmarkMarkdown(report);
+    expect(txt).toContain("n/a (no valid runs)");
+    expect(txt).toContain("Infrastructure Errors");
+    expect(md).toContain("n/a (no valid runs)");
+    expect(md).toContain("## Infrastructure Errors");
+  });
 });

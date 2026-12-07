@@ -1159,4 +1159,90 @@ rl.on("line", (line) => {
     });
     expect(bareProbe.models).toEqual([]);
   });
+
+  it("includes per-profile failure details instead of bare unavailable errors and clears cooldown on resetProviderState", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-acp-diag-"));
+    tempDirs.push(dir);
+    const flagFile = path.join(dir, "healthy.flag");
+    const mockScript = path.join(dir, "mock-flaky-acp.cjs");
+    fs.writeFileSync(
+      mockScript,
+      `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const flagFile = process.argv[2];
+if (!fs.existsSync(flagFile)) {
+  process.stderr.write("unauthorized 401: missing api token\\n");
+  process.exit(1);
+}
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  } else if (m.method === "session/new") {
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "ok-sess" } });
+  } else if (m.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "ok-sess",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered-ok" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const adapter = new AcpAdapter();
+    adaptersToShutdown.push(adapter);
+    const cfg = ProviderConfigSchema.parse({
+      type: "acp",
+      acpCommand: process.execPath,
+      acpArgs: [mockScript, flagFile],
+      acpThinkingSuffix: false,
+      acpCwd: dir,
+      timeoutMs: 5_000,
+    });
+    const req = {
+      protocol: "openai" as const,
+      requestedModel: "auto",
+      messages: [{ role: "user" as const, content: [{ type: "text" as const, text: "ping" }] }],
+      stream: false,
+      headers: {},
+    };
+
+    // 1. First failure returns concrete underlying stderr reason
+    await expect(adapter.send(req, "test-acp", cfg, "default")).rejects.toThrow(
+      /unauthorized 401/i,
+    );
+
+    // 2. Second failure while quarantined explains quarantined profile + lastError (never bare "All ACP profiles unavailable")
+    let secondErr = "";
+    try {
+      await adapter.send(req, "test-acp", cfg, "default");
+    } catch (err) {
+      secondErr = err instanceof Error ? err.message : String(err);
+    }
+    expect(secondErr).toContain('All ACP profiles unavailable for "test-acp"');
+    expect(secondErr).toContain("quarantined");
+    expect(secondErr).toContain("unauthorized 401");
+
+    // 3. After fixing credentials/flag and resetting provider state, adapter retries live and succeeds
+    fs.writeFileSync(flagFile, "ok", "utf8");
+    adapter.resetProviderState("test-acp");
+    const recovered = await adapter.send(req, "test-acp", cfg, "default");
+    expect(recovered.kind).toBe("response");
+    if (recovered.kind === "response") {
+      expect(
+        recovered.response.content.find((b) => b.type === "text")?.text,
+      ).toBe("recovered-ok");
+    }
+  });
 });

@@ -64,6 +64,7 @@ import {
   probeAcpAgentModels,
   resolveAcpBinary,
 } from "../providers/acp-adapter.js";
+import { resetAcpAdapterState } from "../providers/registry.js";
 import {
   DecisionStore,
   type CalibrationRecord,
@@ -320,11 +321,34 @@ function isDirty(state: TuiState): boolean {
   return JSON.stringify(state.rawConfig) !== state.savedRawConfigJson;
 }
 
+/**
+ * Merges `process.env` with TUI `.env` values so config validation picks up freshly
+ * loaded or edited secrets without requiring a process restart.
+ */
+export function buildEffectiveEnv(
+  state: Pick<TuiState, "envValues">,
+): Record<string, string | undefined> {
+  const merged: Record<string, string | undefined> = { ...process.env };
+  for (const [k, v] of Object.entries(state.envValues)) {
+    if (v && v.trim()) {
+      const lower = k.toLowerCase();
+      for (const existing of Object.keys(merged)) {
+        if (existing.toLowerCase() === lower && existing !== k) {
+          delete merged[existing];
+        }
+      }
+      merged[k] = v.trim();
+    }
+  }
+  return merged;
+}
+
 function safeValidatedConfig(state: TuiState): RouterConfig {
+  const env = buildEffectiveEnv(state);
   try {
-    return validateRawConfig(state.rawConfig);
+    return validateRawConfig(state.rawConfig, env);
   } catch {
-    return validateRawConfig({});
+    return validateRawConfig({}, env);
   }
 }
 
@@ -1850,10 +1874,15 @@ export async function runControlCenterTui(opts?: {
 
   const saveConfigToDisk = (): RouterConfig | null => {
     try {
-      const res = saveRawConfig(state.configPath, state.rawConfig);
+      const res = saveRawConfig(
+        state.configPath,
+        state.rawConfig,
+        buildEffectiveEnv(state),
+      );
       state.savedRawConfigJson = JSON.stringify(state.rawConfig);
       state.configExists = true;
       savedSuccessfully = true;
+      resetAcpAdapterState();
       setToast(
         "success",
         `Saved ${path.basename(res.writtenPath)}${res.backupPath ? " (backup created)" : ""}`,
@@ -2112,7 +2141,7 @@ export async function runControlCenterTui(opts?: {
     }
     let cfg: RouterConfig;
     try {
-      cfg = validateRawConfig(state.rawConfig);
+      cfg = validateRawConfig(state.rawConfig, buildEffectiveEnv(state));
     } catch (err) {
       setToast("error", err instanceof Error ? err.message : String(err), 6500);
       draw();
@@ -2158,7 +2187,18 @@ export async function runControlCenterTui(opts?: {
             job.phase = ev.phase;
             job.completed = ev.completed;
             job.total = ev.total;
-            if (ev.phase === "probe") {
+            if (ev.phase === "preflight") {
+              const lat =
+                ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
+              const mark = ev.passed ? "✓" : "!";
+              const errNote = ev.error ? ` err:${ev.error.slice(0, 28)}` : "";
+              job.currentItem = `preflight ${ev.candidateKey ?? ""}${lat}`;
+              job.recentEvents.unshift({
+                text: `${mark} [preflight] ${ev.candidateKey ?? ""}${lat}${errNote}`,
+                ok: ev.passed,
+              });
+              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+            } else if (ev.phase === "probe") {
               if (ev.passed) job.passed += 1;
               else if (ev.error) job.errors += 1;
               else job.failed += 1;
@@ -2190,16 +2230,26 @@ export async function runControlCenterTui(opts?: {
           job.status = "cancelled";
           job.summaryLine = "Cancelled (saved thresholds unchanged)";
           if (running) setToast("warn", "Active calibration cancelled.");
+        } else if (report.abortedReason) {
+          job.status = "error";
+          job.errorMessage = report.abortedReason;
+          job.summaryLine = report.abortedReason;
+          if (running) {
+            setToast(
+              "warn",
+              "Calibration aborted: all upstreams unreachable — press [v] to view report.",
+            );
+          }
         } else {
           job.status = "done";
-          const avgAcc =
-            report.models.length > 0
-              ? Math.round(
-                  report.models.reduce((s, m) => s + m.accuracyPct, 0) /
-                    report.models.length,
-                )
-              : 0;
-          job.summaryLine = `${report.models.length} model(s), avg ${avgAcc}% acc, ${report.profiles.length} profile(s) calibrated`;
+          const validModels = report.models.filter(
+            (m): m is typeof m & { accuracyPct: number } => m.accuracyPct !== null,
+          );
+          const accText =
+            validModels.length > 0
+              ? `avg ${Math.round(validModels.reduce((s, m) => s + m.accuracyPct, 0) / validModels.length)}% acc`
+              : "n/a (all unreachable)";
+          job.summaryLine = `${report.models.length} model(s), ${accText}, ${report.profiles.length} profile(s) calibrated`;
           if (running) {
             setToast("success", "Active calibration complete — press [v] to view report.");
           }
@@ -2234,7 +2284,7 @@ export async function runControlCenterTui(opts?: {
     }
     let cfg: RouterConfig;
     try {
-      cfg = validateRawConfig(state.rawConfig);
+      cfg = validateRawConfig(state.rawConfig, buildEffectiveEnv(state));
     } catch (err) {
       setToast("error", err instanceof Error ? err.message : String(err), 6500);
       draw();
@@ -2285,7 +2335,18 @@ export async function runControlCenterTui(opts?: {
             job.phase = ev.phase;
             job.completed = ev.completed;
             job.total = ev.total;
-            if (ev.phase !== "summarize") {
+            if (ev.phase === "preflight") {
+              const lat =
+                ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
+              const mark = ev.passed ? "✓" : "!";
+              const errNote = ev.error ? ` err:${ev.error.slice(0, 24)}` : "";
+              job.currentItem = `preflight ${ev.selectedModel ?? ""}${lat}`;
+              job.recentEvents.unshift({
+                text: `${mark} [preflight] ${ev.selectedModel ?? ""}${lat}${errNote}`,
+                ok: ev.passed,
+              });
+              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+            } else if (ev.phase !== "summarize") {
               if (ev.passed) job.passed += 1;
               else if (ev.error) job.errors += 1;
               else job.failed += 1;
@@ -2312,7 +2373,7 @@ export async function runControlCenterTui(opts?: {
         const reportLines = formatBenchmarkReport(report).split(/\r?\n/);
         if (
           settings.saveReport &&
-          (report.arms.decisionRouter || report.routingAudit)
+          (report.arms.decisionRouter || report.routingAudit || report.preflight)
         ) {
           const saved = saveBenchmarkReportFiles(
             report,
@@ -2330,7 +2391,21 @@ export async function runControlCenterTui(opts?: {
         job.reportData = report;
         job.reportMarkdown = formatBenchmarkMarkdown(report);
 
-        if (report.cancelled || ac.signal.aborted) {
+        if (ac.signal.aborted) {
+          job.status = "cancelled";
+          job.summaryLine = `Cancelled (${job.completed}/${job.total} completed)`;
+          if (running) setToast("warn", "Benchmark cancelled.");
+        } else if (report.infraAbort || report.abortedReason) {
+          job.status = "error";
+          job.errorMessage = report.abortedReason ?? "All upstream models unreachable";
+          job.summaryLine = job.errorMessage;
+          if (running) {
+            setToast(
+              "warn",
+              "Benchmark aborted: all upstreams unreachable — press [v] to view report.",
+            );
+          }
+        } else if (report.cancelled) {
           job.status = "cancelled";
           job.summaryLine = `Cancelled (${job.completed}/${job.total} completed)`;
           if (running) setToast("warn", "Benchmark cancelled.");
@@ -2340,7 +2415,8 @@ export async function runControlCenterTui(opts?: {
           const audit = report.routingAudit;
           if (dr) {
             const savedPct = report.comparisons?.costSavingsVsSmartPct;
-            job.summaryLine = `${dr.passed}/${dr.completed} (${dr.accuracyPct}%) | avg ${dr.avgLatencyMs}ms${savedPct !== undefined ? ` | ${savedPct}% cost saved` : ""}`;
+            const accText = dr.accuracyPct === null ? "n/a" : `${dr.accuracyPct}%`;
+            job.summaryLine = `${dr.passed}/${dr.validTasks} valid (${accText}) | avg ${dr.avgLatencyMs}ms${typeof savedPct === "number" ? ` | ${savedPct}% cost saved` : ""}`;
           } else if (audit) {
             job.summaryLine = `exact ${audit.exactMatches}/${audit.total} (${audit.exactMatchPct}%) | under=${audit.underRoutedPct}%`;
           } else {
@@ -3466,7 +3542,7 @@ export async function runControlCenterTui(opts?: {
       openModelsCustomProviderForm();
     } else if (actionId === "reset-cal") {
       await runAsyncAction("Resetting calibration state...", async () => {
-        const cfg = validateRawConfig(state.rawConfig);
+        const cfg = validateRawConfig(state.rawConfig, buildEffectiveEnv(state));
         const store = new DecisionStore(resolveStoreDbPath(cfg));
         try {
           const removed = new AutoCalibrator(cfg, store).reset();
@@ -3776,6 +3852,7 @@ export async function runControlCenterTui(opts?: {
       if (secret && effectiveEnvKey) {
         upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
         state.envValues = readEnvFile(state.envPath).values;
+        resetAcpAdapterState();
       }
       state.rawConfig = updateClassifierSettings(state.rawConfig, {
         customApi: {
@@ -3854,6 +3931,7 @@ export async function runControlCenterTui(opts?: {
       if (secret && effectiveEnvKey) {
         upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
         state.envValues = readEnvFile(state.envPath).values;
+        resetAcpAdapterState();
       }
       if (modal.meta?.existingId && modal.meta.existingId !== id) {
         state.rawConfig = toggleCatalogProvider(
@@ -3927,6 +4005,7 @@ export async function runControlCenterTui(opts?: {
         if (secret && effectiveEnvKey) {
           upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
           state.envValues = readEnvFile(state.envPath).values;
+          resetAcpAdapterState();
         }
         prov.enabled = true;
         state.wizard.dirty = true;
@@ -3952,6 +4031,7 @@ export async function runControlCenterTui(opts?: {
       if (secret && effectiveEnvKey) {
         upsertEnvVars(state.envPath, { [effectiveEnvKey]: secret });
         state.envValues = readEnvFile(state.envPath).values;
+        resetAcpAdapterState();
       }
       const models = rawModels.length > 0 ? rawModels : ["default-model"];
       state.wizard.apiProviders.push({
@@ -4344,7 +4424,7 @@ export async function runControlCenterTui(opts?: {
       const promptText = (chosenValue ?? "").trim();
       if (!promptText) return;
       await runAsyncAction("Evaluating routing decision...", async () => {
-        const cfg = validateRawConfig(state.rawConfig);
+        const cfg = validateRawConfig(state.rawConfig, buildEffectiveEnv(state));
         const engine = new DecisionEngine(cfg);
         const req = parseOpenAIRequest({
           model: state.activeProfileName || "auto",
@@ -4397,6 +4477,7 @@ export async function runControlCenterTui(opts?: {
       } else {
         upsertEnvVars(state.envPath, { [envKey]: trimmed });
         state.envValues = readEnvFile(state.envPath).values;
+        resetAcpAdapterState();
         setToast(
           "success",
           trimmed
@@ -6164,6 +6245,7 @@ export async function runControlCenterTui(opts?: {
       if (key.char === "x" || key.name === "delete" || key.name === "backspace") {
         upsertEnvVars(state.envPath, { [entry.key]: "" });
         state.envValues = readEnvFile(state.envPath).values;
+        resetAcpAdapterState();
         setToast("info", `Cleared ${entry.key} in ${path.basename(state.envPath)}`);
         draw();
         return;

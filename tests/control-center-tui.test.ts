@@ -7,9 +7,12 @@ import {
   updateClassifierSettings,
   upsertCustomProviderRaw,
   upsertProviderAuthHeadersRaw,
+  validateRawConfig,
 } from "../src/config/editor.js";
+import { loadConfig } from "../src/config/loader.js";
 import { RouterConfigSchema } from "../src/config/schema.js";
 import {
+  buildEffectiveEnv,
   createInitialTuiState,
   renderTuiFrame,
   type BackgroundJobState,
@@ -852,5 +855,50 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
     expect(parsed.decisionModel.baseUrl).toBe("http://127.0.0.1:11434/v1");
     expect(parsed.decisionModel.models[0].id).toBe("qwen3.5:9b");
     expect(parsed.decisionModel.apiKeys).toEqual([]);
+  });
+
+  it("resolves keys stored only in sibling .env across buildEffectiveEnv, validateRawConfig, and loadConfig", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-env-resolve-"));
+    tempDirs.push(dir);
+    const envVarName = "DR_TEST_ONLY_ENV_KEY_991";
+    delete process.env[envVarName];
+    fs.writeFileSync(path.join(dir, ".env"), `${envVarName}=secret-from-dotenv\n`, "utf8");
+    const cfgPath = path.join(dir, "config.yaml");
+    fs.writeFileSync(
+      cfgPath,
+      [
+        "decisionModel:",
+        "  provider: gemini",
+        "  baseUrl: https://generativelanguage.googleapis.com/v1beta",
+        `  apiKeys: ["\${${envVarName}:-}"]`,
+        "  models:",
+        "    - id: gemini-2.5-flash",
+        "providers:",
+        "  gw:",
+        "    type: openai",
+        "    baseUrl: https://example.com/v1",
+        `    apiKey: "\${${envVarName}:-}"`,
+        "    models:",
+        "      m1: {}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const tuiState = createInitialTuiState({ configPath: cfgPath });
+    expect(tuiState.envValues[envVarName]).toBe("secret-from-dotenv");
+    const validatedFromTui = validateRawConfig(
+      tuiState.rawConfig,
+      buildEffectiveEnv(tuiState),
+    );
+    expect(validatedFromTui.decisionModel.apiKeys).toEqual(["secret-from-dotenv"]);
+    expect(validatedFromTui.providers.gw.apiKey).toBe("secret-from-dotenv");
+
+    try {
+      const loaded = loadConfig(cfgPath);
+      expect(loaded.config.decisionModel.apiKeys).toEqual(["secret-from-dotenv"]);
+      expect(loaded.config.providers.gw.apiKey).toBe("secret-from-dotenv");
+    } finally {
+      delete process.env[envVarName];
+    }
   });
 });

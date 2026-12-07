@@ -15,6 +15,7 @@ import {
 import { DecisionEngine } from "../src/router/engine.js";
 import { createApp } from "../src/server.js";
 import { DecisionStore } from "../src/storage/db.js";
+import { formatCalibrationMarkdown } from "../src/utils/report-export.js";
 
 const serversToClose: http.Server[] = [];
 const storesToClose: DecisionStore[] = [];
@@ -950,6 +951,58 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     expect(deadReport.profiles[0].after.highRiskThreshold).toBe(
       deadReport.profiles[0].before.highRiskThreshold,
     );
+
+    // When ALL candidates are unreachable, preflight aborts before 20-probe loops while preserving prior thresholds
+    const allDeadConfig = RouterConfigSchema.parse({
+      providers: {
+        deadA: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:1/v1",
+          timeoutMs: 200,
+          models: {},
+        },
+        deadB: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:2/v1",
+          timeoutMs: 200,
+          models: {},
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "deadA", model: "light" }],
+        standard: [{ provider: "deadA", model: "light" }],
+        complex: [{ provider: "deadB", model: "smart" }],
+        frontier: [{ provider: "deadB", model: "smart" }],
+      },
+    });
+    const allDeadStore = new DecisionStore(":memory:");
+    storesToClose.push(allDeadStore);
+    const allDeadReport = await runActiveCalibration({
+      config: allDeadConfig,
+      store: allDeadStore,
+      concurrency: 4,
+      useClassifier: false,
+    });
+    expect(allDeadReport.preflight?.allUnreachable).toBe(true);
+    expect(allDeadReport.abortedReason).toContain("Preflight failed");
+    expect(allDeadReport.models).toHaveLength(2);
+    expect(
+      allDeadReport.models.every(
+        (m) => m.total === 0 && m.preflightFailed === true && m.accuracyPct === null,
+      ),
+    ).toBe(true);
+    expect(allDeadReport.profiles[0].after.highRiskThreshold).toBe(
+      allDeadReport.profiles[0].before.highRiskThreshold,
+    );
+    expect(allDeadReport.profiles[0].skippedBoundaries[0].reason).toContain(
+      "Upstream unreachable",
+    );
+    const calTxt = formatActiveCalibrationReport(allDeadReport);
+    const calMd = formatCalibrationMarkdown(allDeadReport);
+    expect(calTxt).toContain("INFRA ABORT");
+    expect(calTxt).toContain("n/a");
+    expect(calMd).toContain("Preflight Health Check");
+    expect(calMd).toContain("n/a");
 
     // Mid-run AbortSignal cancels calibration without overwriting persisted thresholds
     const seededHigh = reloadedA.getEffectiveThresholds("auto", configA.profiles.auto).highRiskThreshold;

@@ -414,7 +414,8 @@ async function main() {
       }
 
       const saved =
-        shouldSave && (report.arms.decisionRouter || report.routingAudit)
+        shouldSave &&
+        (report.arms.decisionRouter || report.routingAudit || report.preflight)
           ? saveBenchmarkReportFiles(report, path.dirname(loaded.configPath))
           : undefined;
 

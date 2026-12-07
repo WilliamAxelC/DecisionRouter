@@ -105,28 +105,46 @@ export function redactLogLines(lines: string[]): string[] {
 export function formatCalibrationMarkdown(
   report: ActiveCalibrationReport,
 ): string {
+  const classifierLabel = report.usedClassifier
+    ? (report.classifierProvider ?? "gemini")
+    : "fallback-prior";
   const md: string[] = [
     "# DecisionRouter Active Calibration Report",
     "",
     `- **Probes Evaluated:** ${report.probesEvaluated}`,
-    `- **Classifier:** \`${report.usedClassifier ? "gemini" : "fallback-prior"}\``,
+    `- **Classifier:** \`${classifierLabel}\``,
     `- **Dry Run:** ${report.dryRun}`,
     `- **Cancelled:** ${Boolean(report.cancelled)}`,
+    ...(report.abortedReason ? [`- **Status / Abort Reason:** \`${report.abortedReason}\``] : []),
     "",
   ];
+
+  if (report.preflight && report.preflight.unreachable > 0) {
+    md.push("## Preflight Health Check", "");
+    md.push("| Candidate | Status | Latency | Error |");
+    md.push("|---|---|---:|---|");
+    for (const r of report.preflight.results) {
+      md.push(
+        `| \`${r.candidateKey}\` | ${r.ok ? "OK" : "FAIL"} | ${r.latencyMs} ms | ${r.error ?? "-"} |`,
+      );
+    }
+    md.push("");
+  }
 
   if (report.models.length > 0) {
     md.push("## Model Probe Results", "");
     md.push(
-      "| Candidate | Roles | Passed | Accuracy | Avg Latency | Errors | Bands |",
+      "| Candidate | Roles | Passed (Valid) | Accuracy | Avg Latency | Infra Errors | Bands | Last Error |",
     );
-    md.push("|---|---|---:|---:|---:|---:|---|");
+    md.push("|---|---|---:|---:|---:|---:|---|---|");
     for (const m of report.models) {
+      const validDenom = m.validTasks ?? m.total;
+      const accStr = m.accuracyPct === null ? "n/a" : `${m.accuracyPct}%`;
       const bands = (["trivial", "standard", "complex", "frontier"] as const)
         .map((b) => `${b}=${m.byBand[b].passed}/${m.byBand[b].total}`)
         .join(", ");
       md.push(
-        `| \`${m.candidateKey}\` | ${m.roles.join(", ")} | ${m.passed}/${m.total} | ${m.accuracyPct}% | ${m.avgLatencyMs} ms | ${m.errors} | ${bands} |`,
+        `| \`${m.candidateKey}\` | ${m.roles.join(", ")} | ${m.preflightFailed ? "0/0 (preflight fail)" : `${m.passed}/${validDenom}`} | ${accStr} | ${m.avgLatencyMs} ms | ${m.errors} | ${bands} | ${m.lastError ?? "-"} |`,
       );
     }
     md.push("");
