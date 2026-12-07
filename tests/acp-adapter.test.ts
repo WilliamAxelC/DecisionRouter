@@ -10,12 +10,14 @@ import {
   AcpError,
   DEFAULT_ACP_SANDBOX_DIR,
   detectAcpBannerError,
+  extractAcpModelsFromSessionResult,
   formatCanonicalRequestAsAcpPrompt,
   mergeAcpEnv,
   parseAcpToolCallsFromText,
   probeAcpAgentModels,
   resolveAcpBinary,
   resolveAcpModelId,
+  resolveAcpSpawnSpec,
   runAcpPrompt,
 } from "../src/providers/acp-adapter.js";
 import { getUpstreamAdapter } from "../src/providers/registry.js";
@@ -865,5 +867,307 @@ rl.on("line", (line) => {
       { modelId: "qwen3-max", name: "Qwen3 Max" },
       { modelId: "deepseek-r1" },
     ]);
+  });
+
+  it("bypasses Windows QwenPaw/CoPaw pip launchers via sibling python.exe and merges python env", () => {
+    const baseArgs = ["acp", "--agent", "default"];
+
+    const noc = resolveAcpSpawnSpec(
+      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      baseArgs,
+      {
+        platform: "win32",
+        existsSync: (p) => p === "D:\\Program Files\\NOC Cowork\\python.exe",
+      },
+    );
+    expect(noc).toEqual({
+      command: "D:\\Program Files\\NOC Cowork\\python.exe",
+      args: [
+        "-u",
+        "-c",
+        "from qwenpaw.cli.main import cli; cli()",
+        "acp",
+        "--agent",
+        "default",
+      ],
+      bypassedPipLauncher: true,
+    });
+
+    const gde = resolveAcpSpawnSpec(
+      "D:\\Program Files\\GDEClaw\\Scripts\\qwenpaw.exe",
+      baseArgs,
+      {
+        platform: "win32",
+        existsSync: (p) => p === "D:\\Program Files\\GDEClaw\\python.exe",
+      },
+    );
+    expect(gde.command).toBe("D:\\Program Files\\GDEClaw\\python.exe");
+    expect(gde.bypassedPipLauncher).toBe(true);
+
+    const csio = resolveAcpSpawnSpec(
+      "D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\qwenpaw.exe",
+      baseArgs,
+      {
+        platform: "win32",
+        existsSync: (p) => p === "D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\python.exe",
+      },
+    );
+    expect(csio.command).toBe("D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\python.exe");
+    expect(csio.bypassedPipLauncher).toBe(true);
+
+    const copaw = resolveAcpSpawnSpec(
+      "D:\\Tools\\CoPaw\\Scripts\\copaw.exe",
+      baseArgs,
+      {
+        platform: "win32",
+        existsSync: (p) => p === "D:\\Tools\\CoPaw\\python.exe",
+      },
+    );
+    expect(copaw.args[2]).toBe("from copaw.cli.main import cli; cli()");
+    expect(copaw.bypassedPipLauncher).toBe(true);
+
+    // Unchanged on POSIX or when sibling python.exe does not exist
+    const posix = resolveAcpSpawnSpec(
+      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      baseArgs,
+      { platform: "linux", existsSync: () => true },
+    );
+    expect(posix.bypassedPipLauncher).toBe(false);
+    expect(posix.command).toBe("D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe");
+
+    const noPython = resolveAcpSpawnSpec(
+      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      baseArgs,
+      { platform: "win32", existsSync: () => false },
+    );
+    expect(noPython.bypassedPipLauncher).toBe(false);
+
+    // Bypassed python.exe + QWENPAW_* env still gets Scripts, root dir, PYTHONNOUSERSITE & PYTHONUNBUFFERED
+    const pyEnv = mergeAcpEnv(
+      { Path: "C:\\Windows\\System32" },
+      {
+        QWENPAW_WORKING_DIR: "C:\\Users\\demo\\.noccowork",
+        QWENPAW_SECRET_DIR: "C:\\Users\\demo\\.noccowork.secret",
+      },
+      "D:\\Program Files\\NOC Cowork\\python.exe",
+      "win32",
+    );
+    expect(pyEnv.Path?.split(";")).toEqual([
+      "D:\\Program Files\\NOC Cowork\\Scripts",
+      "D:\\Program Files\\NOC Cowork",
+      "C:\\Windows\\System32",
+    ]);
+    expect(pyEnv.PYTHONNOUSERSITE).toBe("1");
+    expect(pyEnv.PYTHONUNBUFFERED).toBe("1");
+  });
+
+  it("parses snake_case acp v0.12.2 models, agent_info, bare 0-model fast exit, and executes snake_case ACP sessions", async () => {
+    // 1. Unit assertions for snake_case extractAcpModelsFromSessionResult
+    expect(
+      extractAcpModelsFromSessionResult({
+        models: {
+          available_models: [
+            { model_id: "runtime-openai:Qwen3.5", name: "Qwen3.5" },
+            { model_id: "dashscope:qwen3-max" },
+          ],
+          current_model_id: "runtime-openai:Qwen3.5",
+        },
+      }),
+    ).toEqual({
+      currentModelId: "runtime-openai:Qwen3.5",
+      models: [
+        { modelId: "runtime-openai:Qwen3.5", name: "Qwen3.5" },
+        { modelId: "dashscope:qwen3-max" },
+      ],
+    });
+
+    expect(
+      extractAcpModelsFromSessionResult({
+        models: {
+          available_models: [],
+          current_model_id: "openai:gpt-5.2",
+        },
+        config_options: [
+          {
+            id: "model",
+            options: [{ model_id: "openai:gpt-5.2", name: "GPT-5.2" }],
+          },
+        ],
+      }),
+    ).toEqual({
+      currentModelId: "openai:gpt-5.2",
+      models: [{ modelId: "openai:gpt-5.2", name: "GPT-5.2" }],
+    });
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-qwenpaw-snake-"));
+    tempDirs.push(dir);
+
+    // 2. Live probe against snake_case acp v0.12.2 server with available_models + runtime
+    const qwenScript = path.join(dir, "mock-qwenpaw-acp.cjs");
+    fs.writeFileSync(
+      qwenScript,
+      `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: {
+        protocol_version: 1,
+        agent_info: { name: "qwenpaw", version: "2.2.1rc0+htrunk14" },
+      },
+    });
+  } else if (m.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: {
+        session_id: "qp-sess-1",
+        models: {
+          available_models: [
+            { model_id: "runtime-openai:Qwen3.5", name: "Qwen3.5" },
+          ],
+          current_model_id: "runtime-openai:Qwen3.5",
+        },
+      },
+    });
+  } else if (m.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: m.id, result: {} });
+  } else if (m.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        session_id: m.params.sessionId,
+        update: {
+          session_update: "agent_thought_chunk",
+          content: { type: "text", text: "reasoning..." },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        session_id: m.params.sessionId,
+        update: {
+          session_update: "agent_message_chunk",
+          content: { type: "text", text: "qwenpaw-snake-ok" },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: {
+        stop_reason: "end_turn",
+        usage: { input_tokens: 15, output_tokens: 12, thought_tokens: 4 },
+      },
+    });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const probe = await probeAcpAgentModels({
+      command: process.execPath,
+      args: [qwenScript],
+      cwd: dir,
+      timeoutMs: 5_000,
+    });
+    expect(probe.ok).toBe(true);
+    expect(probe.agentInfo).toEqual({
+      name: "qwenpaw",
+      version: "2.2.1rc0+htrunk14",
+    });
+    expect(probe.currentModelId).toBe("runtime-openai:Qwen3.5");
+    expect(probe.models).toEqual([
+      { modelId: "runtime-openai:Qwen3.5", name: "Qwen3.5" },
+    ]);
+
+    const adapter = new AcpAdapter();
+    adaptersToShutdown.push(adapter);
+    const cfg = ProviderConfigSchema.parse({
+      type: "acp",
+      acpCommand: process.execPath,
+      acpArgs: [qwenScript],
+      acpThinkingSuffix: false,
+      acpCwd: dir,
+      timeoutMs: 5_000,
+    });
+    const runRes = await adapter.send(
+      {
+        protocol: "openai",
+        requestedModel: "auto",
+        messages: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+        stream: false,
+        headers: {},
+      },
+      "noc_cowork",
+      cfg,
+      "runtime-openai:Qwen3.5",
+    );
+    expect(runRes.kind).toBe("response");
+    if (runRes.kind === "response") {
+      expect(runRes.response.content.find((b) => b.type === "thinking")?.thinking).toBe("reasoning...");
+      expect(runRes.response.content.find((b) => b.type === "text")?.text).toBe("qwenpaw-snake-ok");
+      expect(runRes.response.usage.inputTokens).toBe(15);
+      expect(runRes.response.usage.outputTokens).toBe(12);
+    }
+
+    // 3. Bare QwenPaw server (0 available_models) that exits right after writing session/new stdout
+    const bareScript = path.join(dir, "mock-qwenpaw-bare.cjs");
+    fs.writeFileSync(
+      bareScript,
+      `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: {
+        protocol_version: 1,
+        agent_info: { name: "qwenpaw", version: "2.2.1rc0+htrunk14" },
+      },
+    });
+  } else if (m.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      result: {
+        session_id: "bare-sess-1",
+        models: { available_models: [], current_model_id: null },
+      },
+    });
+    setImmediate(() => process.exit(0));
+  }
+});
+`,
+      "utf8",
+    );
+
+    const bareProbe = await probeAcpAgentModels({
+      command: process.execPath,
+      args: [bareScript],
+      cwd: dir,
+      timeoutMs: 5_000,
+    });
+    expect(bareProbe.ok).toBe(true);
+    expect(bareProbe.agentInfo).toEqual({
+      name: "qwenpaw",
+      version: "2.2.1rc0+htrunk14",
+    });
+    expect(bareProbe.models).toEqual([]);
   });
 });

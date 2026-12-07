@@ -1,6 +1,12 @@
 #!/usr/bin/env node
+import os from "node:os";
+import path from "node:path";
 import { loadConfig } from "./config/loader.js";
 import { parseOpenAIRequest } from "./protocols/openai.js";
+import {
+  probeAcpAgentModels,
+  resolveAcpSpawnSpec,
+} from "./providers/acp-adapter.js";
 import { AutoCalibrator } from "./router/auto-calibrator.js";
 import {
   formatActiveCalibrationReport,
@@ -18,7 +24,24 @@ import {
 import { startRouterServer } from "./index.js";
 import { DecisionStore } from "./storage/db.js";
 import { runControlCenterTui } from "./tui/app.js";
+import {
+  buildAcpAgentFromExtraPreset,
+  EXTRA_ACP_AGENT_PRESETS,
+} from "./tui/setup-wizard.js";
 import { runSetupTui, type SetupPreset } from "./tui/setup.js";
+
+const BOOLEAN_CLI_FLAGS = new Set([
+  "daemon",
+  "follow",
+  "help",
+  "json",
+  "non-interactive",
+  "no-probe",
+  "no-classifier",
+  "dry-run",
+  "reset",
+  "all",
+]);
 
 function parseArgs(argv: string[]) {
   const positional: string[] = [];
@@ -43,12 +66,13 @@ function parseArgs(argv: string[]) {
       if (eqIdx !== -1) {
         flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
       } else {
+        const key = arg.slice(2);
         const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith("-")) {
-          flags[arg.slice(2)] = next;
+        if (!BOOLEAN_CLI_FLAGS.has(key) && next !== undefined && !next.startsWith("-")) {
+          flags[key] = next;
           i += 1;
         } else {
-          flags[arg.slice(2)] = "true";
+          flags[key] = "true";
         }
       }
     } else {
@@ -71,6 +95,7 @@ Usage:
   decision-router logs [--config path] [--lines 50] [--follow|-f]
   decision-router setup [--config config.yaml] [--non-interactive] [--preset hybrid-3tier|local-cloud|multi-api|acp-3tier|gemini-free|custom]
   decision-router calibrate [--config path] [--profile auto|all] [--concurrency 2] [--no-classifier] [--dry-run] [--reset] [--json]
+  decision-router probe-acp [preset|command|--all] [--args "..."] [--working-dir path] [--secret-dir path] [--cwd path] [--runtime-provider openai-env] [--timeout ms] [--json]
   decision-router stats [--hours 24] [--db path] [--config path]
   decision-router test-route "<prompt>" [--profile auto] [--config path]`);
 }
@@ -276,6 +301,158 @@ async function main() {
       }
     } finally {
       store.close();
+    }
+    return;
+  }
+
+  if (command === "probe-acp") {
+    const rawTarget = positional[1]?.trim();
+    const probeAll = flags.all === "true";
+    const parsedTimeout = flags.timeout ? Number(flags.timeout) : undefined;
+    const timeoutMs =
+      parsedTimeout !== undefined && Number.isFinite(parsedTimeout) && parsedTimeout > 0
+        ? parsedTimeout
+        : undefined;
+    const cwd = flags.cwd ? path.resolve(flags.cwd) : os.tmpdir();
+    const runtimeProvider =
+      flags["runtime-provider"] === "true"
+        ? "openai-env"
+        : flags["runtime-provider"]?.trim() || undefined;
+
+    interface ProbeTarget {
+      target: string;
+      label: string;
+      command: string;
+      args: string[];
+      extraEnv: Record<string, string>;
+      foundOnDisk?: boolean;
+    }
+
+    const targets: ProbeTarget[] = [];
+    const presetIds = new Set(EXTRA_ACP_AGENT_PRESETS.map((p) => p.id));
+    const qwenPawFamily = new Set(["noc-cowork", "gdeclaw", "csio-codev"]);
+
+    const makeArgsAndEnv = (baseArgs: string[], baseEnv: Record<string, string>) => {
+      const args = flags.args
+        ? flags.args.trim().split(/\s+/).filter(Boolean)
+        : [...baseArgs];
+      if (runtimeProvider && !args.includes("--runtime-provider")) {
+        args.push("--runtime-provider", runtimeProvider);
+      }
+      const extraEnv: Record<string, string> = { ...baseEnv };
+      if (flags["working-dir"]) extraEnv.QWENPAW_WORKING_DIR = flags["working-dir"];
+      if (flags["secret-dir"]) extraEnv.QWENPAW_SECRET_DIR = flags["secret-dir"];
+      return { args, extraEnv };
+    };
+
+    const pushPresetTarget = (presetId: string, onlyIfInstalledOrFamily: boolean): boolean => {
+      const built = buildAcpAgentFromExtraPreset(presetId);
+      if (!built) return false;
+      const isInstalled = built.availability === "bin";
+      if (onlyIfInstalledOrFamily && !qwenPawFamily.has(presetId) && !isInstalled) {
+        return false;
+      }
+      const { args, extraEnv } = makeArgsAndEnv(built.args, built.env);
+      targets.push({
+        target: presetId,
+        label: built.label,
+        command: built.command,
+        args,
+        extraEnv,
+        foundOnDisk: isInstalled,
+      });
+      return true;
+    };
+
+    if (probeAll) {
+      for (const preset of EXTRA_ACP_AGENT_PRESETS) {
+        pushPresetTarget(preset.id, true);
+      }
+    } else if (rawTarget && presetIds.has(rawTarget)) {
+      pushPresetTarget(rawTarget, false);
+    } else if (rawTarget) {
+      const { args, extraEnv } = makeArgsAndEnv([], {});
+      targets.push({
+        target: rawTarget,
+        label: rawTarget,
+        command: rawTarget,
+        args,
+        extraEnv,
+      });
+    } else {
+      console.error(
+        `Error: specify an ACP preset (${EXTRA_ACP_AGENT_PRESETS.map((p) => p.id).join(", ")}), a command path, or --all.`,
+      );
+      printUsage();
+      process.exit(1);
+    }
+
+    const outputs: Array<Record<string, unknown>> = [];
+    let anySucceeded = false;
+
+    for (const t of targets) {
+      const spec = resolveAcpSpawnSpec(t.command, t.args);
+      const res = await probeAcpAgentModels({
+        command: t.command,
+        args: t.args,
+        cwd,
+        extraEnv: t.extraEnv,
+        timeoutMs,
+      });
+      if (res.ok) anySucceeded = true;
+      const entry = {
+        target: t.target,
+        label: t.label,
+        command: t.command,
+        args: t.args,
+        effectiveCommand: spec.command,
+        effectiveArgs: spec.args,
+        ...(t.foundOnDisk !== undefined ? { foundOnDisk: t.foundOnDisk } : {}),
+        extraEnv: t.extraEnv,
+        ...res,
+      };
+      outputs.push(entry);
+
+      if (flags.json !== "true") {
+        const agentStr = res.agentInfo?.name
+          ? `${res.agentInfo.name}${res.agentInfo.version ? ` ${res.agentInfo.version}` : ""}`
+          : t.target;
+        console.log(`=== ACP Probe: ${t.label} (${t.target}) ===`);
+        console.log(`  Command:  ${t.command} ${t.args.join(" ")}`.trim());
+        if (spec.bypassedPipLauncher || res.bypassedPipLauncher) {
+          console.log(`  Spawn:    ${spec.command} ${spec.args.join(" ")} (pip launcher bypassed)`);
+        }
+        if (Object.keys(t.extraEnv).length > 0) {
+          console.log(`  Env:      ${JSON.stringify(t.extraEnv)}`);
+        }
+        if (res.ok) {
+          console.log(`  Status:   OK (${agentStr}) in ${res.latencyMs}ms`);
+          console.log(`  Current:  ${res.currentModelId ?? "(none)"}`);
+          if (res.models.length > 0) {
+            console.log(`  Models (${res.models.length}):`);
+            for (const m of res.models) {
+              console.log(`    - ${m.modelId}${m.name ? ` (${m.name})` : ""}`);
+            }
+          } else {
+            console.log(
+              "  Models (0): bare agent reports no configured active model; configure providers/active_model in the agent config or pass --runtime-provider openai-env.",
+            );
+          }
+        } else {
+          console.log(`  Status:   FAILED in ${res.latencyMs}ms -> ${res.error ?? "unknown error"}`);
+        }
+      }
+    }
+
+    if (flags.json === "true") {
+      console.log(JSON.stringify(targets.length === 1 ? outputs[0] : { results: outputs }, null, 2));
+    }
+
+    if (!probeAll && !anySucceeded) {
+      process.exit(1);
+    }
+    if (probeAll && !anySucceeded && targets.some((t) => t.foundOnDisk)) {
+      process.exit(1);
     }
     return;
   }

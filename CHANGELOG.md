@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Windows QwenPaw Launcher Bypass, `acp` v0.12.2 Snake-Case Support & `probe-acp` CLI (`src/providers/acp-adapter.ts`, `src/cli.ts`, `src/tui/{setup,app}.ts`)**:
+  - Exported `resolveAcpSpawnSpec` to automatically bypass Windows pip console-script launchers (`...\Scripts\qwenpaw.exe` / `...\Scripts\copaw.exe`) by spawning the sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` with `PYTHONUNBUFFERED=1` and `PYTHONNOUSERSITE=1` across both probing and live `AcpAdapter` / `runAcpPrompt` sessions.
+  - Exported `extractAcpModelsFromSessionResult` and updated `probeAcpAgentModels`, `probeAcpAvailableModels`, `WarmAcpWorker`, and `runAcpPrompt` to accept both camelCase and Python `acp` v0.12.2 snake_case fields (`available_models`, `model_id`, `current_model_id`, `config_options`, `agent_info`, `session_id`, `session_update`, `stop_reason`, `input_tokens`/`output_tokens`/`thought_tokens`), use `close` instead of `exit` to flush buffered stdout before settling, and raise Python ACP probe timeouts (`12s` init / `20s` total).
+  - Added `decision-router probe-acp [preset|command|--all]` (`--args`, `--working-dir`, `--secret-dir`, `--cwd`, `--runtime-provider openai-env`, `--timeout`, `--json`) and surfaced QwenPaw `active_model` / `--runtime-provider openai-env` guidance in the TUI `[p]` probe note when handshake succeeds with `0` models.
+
+### Added (Earlier)
 - **Cancellable, Faster ACP & Custom API Probing (`src/providers/acp-adapter.ts`, `src/tui/setup-wizard.ts`, `src/tui/app.ts`)**:
   - Upgraded `probeAcpAgentModels` with staged `initialize` + total timeouts (`5s/10s` direct, `8s/14s` `qwenpaw`/`copaw`, `12s/18s` `npx`), live stage progress messages, `configOptions` model extraction, non-blocking handling of server->client handshake requests (`session/request_permission`), and immediate `AbortSignal` process-tree teardown.
   - Wired `Esc` / `Ctrl+C` directly into `ScreenSession`'s raw key listener so users can cancel any live ACP or OpenAI-compatible `/models` probe (`probeOpenAICompatModels`) instantaneously mid-flight.

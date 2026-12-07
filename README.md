@@ -128,6 +128,10 @@ pnpm logs -- --lines 50 --follow
 pnpm setup
 pnpm calibrate
 
+# Probe ACP agent models directly (including Windows NOC Cowork / GDEClaw / CSIO CoDev Studio)
+pnpm cli probe-acp noc-cowork
+pnpm cli probe-acp --all --json
+
 # Preview routing decision without sending an upstream LLM call
 pnpm cli test-route "Fix the race condition in our distributed lock manager" --profile auto
 

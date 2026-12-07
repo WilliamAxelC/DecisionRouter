@@ -6,6 +6,7 @@ import YAML from "yaml";
 import { loadConfig } from "../config/loader.js";
 import { RouterConfigSchema, type RouterConfig } from "../config/schema.js";
 import {
+  extractAcpModelsFromSessionResult,
   killProcessTree,
   resolveAcpBinary,
   spawnAcpProcess,
@@ -447,7 +448,7 @@ async function probeAcpAvailableModels(
         try {
           const msg = JSON.parse(line) as {
             id?: number;
-            result?: { models?: { availableModels?: Array<{ modelId?: unknown; name?: unknown }> } };
+            result?: Record<string, unknown>;
           };
           if (msg.id === 1) {
             child.stdin.write(
@@ -459,14 +460,7 @@ async function probeAcpAvailableModels(
               }) + "\n",
             );
           } else if (msg.id === 2) {
-            const raw = msg.result?.models?.availableModels ?? [];
-            const models = raw
-              .map((m) => ({
-                modelId: String(m.modelId ?? "").trim(),
-                ...(m.name ? { name: String(m.name) } : {}),
-              }))
-              .filter((m) => m.modelId.length > 0);
-            finish(models);
+            finish(extractAcpModelsFromSessionResult(msg.result).models);
           }
         } catch {
           // ignore partial JSON lines

@@ -80,6 +80,11 @@ export function mergeAcpEnv(
 
   const autoPrepends: string[] = [];
   const trimmedCmd = command.trim();
+  const cmdBase = pathApi.basename(trimmedCmd);
+  const hasQwenPawEnv = Boolean(
+    extraEnv &&
+      ("QWENPAW_WORKING_DIR" in extraEnv || "QWENPAW_SECRET_DIR" in extraEnv),
+  );
   const hasDirSep =
     trimmedCmd.includes("/") ||
     trimmedCmd.includes("\\") ||
@@ -92,15 +97,26 @@ export function mergeAcpEnv(
       if (installRoot && installRoot !== cmdDir) {
         autoPrepends.push(installRoot);
       }
+    } else if (
+      cmdDir &&
+      /^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$/i.test(cmdBase) &&
+      hasQwenPawEnv
+    ) {
+      autoPrepends.push(pathApi.join(cmdDir, "Scripts"));
+      autoPrepends.push(cmdDir);
     }
   }
 
-  const cmdBase = pathApi.basename(trimmedCmd);
   if (
-    /^(?:qwenpaw|copaw)(?:\.(?:exe|cmd|bat))?$/i.test(cmdBase) &&
-    !("PYTHONNOUSERSITE" in merged)
+    /^(?:qwenpaw|copaw)(?:\.(?:exe|cmd|bat))?$/i.test(cmdBase) ||
+    hasQwenPawEnv
   ) {
-    merged.PYTHONNOUSERSITE = "1";
+    if (!("PYTHONNOUSERSITE" in merged)) {
+      merged.PYTHONNOUSERSITE = "1";
+    }
+    if (!("PYTHONUNBUFFERED" in merged)) {
+      merged.PYTHONUNBUFFERED = "1";
+    }
   }
 
   const explicitPrepends: string[] = [];
@@ -702,31 +718,91 @@ export function killProcessTree(
   forceTimer.unref();
 }
 
+export interface ResolvedAcpSpawnSpec {
+  command: string;
+  args: string[];
+  bypassedPipLauncher: boolean;
+}
+
+/**
+ * Resolves the effective OS process spawn command & arguments for ACP servers.
+ * On Windows, pip console-script launchers (`...\Scripts\qwenpaw.exe` / `copaw.exe`)
+ * detach a child process so stdio pipes see EOF immediately; bypass the launcher
+ * by invoking the sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"`.
+ */
+export function resolveAcpSpawnSpec(
+  command: string,
+  args: string[],
+  opts?: {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+    existsSync?: (p: string) => boolean;
+  },
+): ResolvedAcpSpawnSpec {
+  const platform = opts?.platform ?? process.platform;
+  const checkExists = opts?.existsSync ?? fs.existsSync;
+
+  if (platform === "win32") {
+    const trimmed = command.trim();
+    const resolved =
+      trimmed.includes("/") || trimmed.includes("\\")
+        ? trimmed
+        : findCommandOnPath(trimmed, opts?.env ?? process.env, "win32") ?? trimmed;
+    const m = /^(.*)[\\/]Scripts[\\/](qwenpaw|copaw)\.exe$/i.exec(resolved);
+    if (m) {
+      const installDir = m[1];
+      const pkg = m[2].toLowerCase();
+      const candidates = [
+        path.win32.join(installDir, "python.exe"),
+        path.win32.join(installDir, "Scripts", "python.exe"),
+      ];
+      for (const candidate of candidates) {
+        if (checkExists(candidate)) {
+          return {
+            command: candidate,
+            args: ["-u", "-c", `from ${pkg}.cli.main import cli; cli()`, ...args],
+            bypassedPipLauncher: true,
+          };
+        }
+      }
+    }
+  }
+
+  return { command, args, bypassedPipLauncher: false };
+}
+
 export function spawnAcpProcess(
   command: string,
   args: string[],
   opts: { cwd: string; env: NodeJS.ProcessEnv },
 ): ChildProcessWithoutNullStreams {
+  const spec = resolveAcpSpawnSpec(command, args, { env: opts.env });
+  const effCommand = spec.command;
+  const effArgs = spec.args;
+  const spawnEnv = spec.bypassedPipLauncher
+    ? { PYTHONUNBUFFERED: "1", PYTHONNOUSERSITE: "1", ...opts.env }
+    : opts.env;
+
   if (process.platform === "win32") {
-    let needsShell = /\.(?:cmd|bat)$/i.test(command);
-    if (!needsShell && !command.includes("/") && !command.includes("\\")) {
-      const resolvedPathCmd = findCommandOnPath(command, opts.env, "win32");
+    let needsShell = /\.(?:cmd|bat)$/i.test(effCommand);
+    if (!needsShell && !effCommand.includes("/") && !effCommand.includes("\\")) {
+      const resolvedPathCmd = findCommandOnPath(effCommand, spawnEnv, "win32");
       if (resolvedPathCmd && /\.(?:cmd|bat)$/i.test(resolvedPathCmd)) {
         needsShell = true;
       }
     }
-    if (needsShell && /[&|<>^%!\r\n]/.test(command)) {
+    if (needsShell && /[&|<>^%!\r\n]/.test(effCommand)) {
       throw new AcpError(
         400,
-        `Unsafe Windows shell characters in ACP command: ${command}`,
+        `Unsafe Windows shell characters in ACP command: ${effCommand}`,
       );
     }
     const spawnCmd =
-      needsShell && /\s/.test(command) && !command.startsWith('"')
-        ? `"${command}"`
-        : command;
+      needsShell && /\s/.test(effCommand) && !effCommand.startsWith('"')
+        ? `"${effCommand}"`
+        : effCommand;
     const spawnArgs = needsShell
-      ? args.map((arg) => {
+      ? effArgs.map((arg) => {
           if (/[\r\n]/.test(arg)) {
             throw new AcpError(
               400,
@@ -738,10 +814,10 @@ export function spawnAcpProcess(
           }
           return arg;
         })
-      : args;
+      : effArgs;
     return spawn(spawnCmd, spawnArgs, {
       cwd: opts.cwd,
-      env: opts.env,
+      env: spawnEnv,
       detached: false,
       windowsHide: true,
       shell: needsShell,
@@ -749,9 +825,9 @@ export function spawnAcpProcess(
     });
   }
 
-  return spawn(command, args, {
+  return spawn(effCommand, effArgs, {
     cwd: opts.cwd,
-    env: opts.env,
+    env: spawnEnv,
     detached: true,
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
@@ -856,7 +932,7 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
         const params = msg.params as { update?: Record<string, unknown> } | undefined;
         const update = params?.update;
         if (!update) return;
-        const kind = update.sessionUpdate;
+        const kind = update.sessionUpdate ?? update.session_update;
         const content = update.content as { text?: unknown } | undefined;
         const delta = typeof content?.text === "string" ? content.text : "";
         if (!delta) return;
@@ -904,8 +980,13 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
           params: { cwd, mcpServers: [] },
         });
       } else if (msg.id === 2) {
-        const res = (msg.result ?? {}) as { sessionId?: unknown };
-        sessionId = typeof res.sessionId === "string" ? res.sessionId : "";
+        const res = (msg.result ?? {}) as { sessionId?: unknown; session_id?: unknown };
+        sessionId =
+          typeof res.sessionId === "string"
+            ? res.sessionId
+            : typeof res.session_id === "string"
+              ? res.session_id
+              : "";
         if (!sessionId) {
           fail(500, "ACP session/new returned missing sessionId");
           return;
@@ -929,12 +1010,13 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
       } else if (msg.id === 4) {
         const res = (msg.result ?? {}) as {
           stopReason?: unknown;
+          stop_reason?: unknown;
           usage?: Record<string, unknown>;
         };
         const u = res.usage ?? {};
-        const promptTokens = Number(u.inputTokens ?? 0);
-        const thinkingTokens = Number(u.thoughtTokens ?? 0);
-        const totalOut = Number(u.outputTokens ?? 0);
+        const promptTokens = Number(u.inputTokens ?? u.input_tokens ?? 0);
+        const thinkingTokens = Number(u.thoughtTokens ?? u.thought_tokens ?? 0);
+        const totalOut = Number(u.outputTokens ?? u.output_tokens ?? 0);
         // ACP usage.outputTokens includes thoughtTokens; subtract to avoid double counting.
         const outputTokens = Math.max(0, totalOut - thinkingTokens);
         const bannerErr = detectAcpBannerError(text, outputTokens, thinkingTokens);
@@ -951,7 +1033,7 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
         promptDoneResult = {
           text: text.trim(),
           thinkingText: thinkingText.trim(),
-          stopReason: String(res.stopReason ?? "end_turn"),
+          stopReason: String(res.stopReason ?? res.stop_reason ?? "end_turn"),
           latencyMs: Number((performance.now() - t0).toFixed(2)),
           promptTokens,
           outputTokens,
@@ -1048,13 +1130,95 @@ export interface AcpProbeResult {
   ok: boolean;
   cancelled?: boolean;
   models: Array<{ modelId: string; name?: string }>;
+  currentModelId?: string;
+  agentInfo?: { name?: string; version?: string };
+  bypassedPipLauncher?: boolean;
   error?: string;
   latencyMs: number;
 }
 
 /**
+ * Extracts available models and optional currentModelId from an ACP `session/new` result,
+ * handling both camelCase (TypeScript/Go/Node) and snake_case (`acp` Python SDK v0.12.2) schemas.
+ */
+export function extractAcpModelsFromSessionResult(result: unknown): {
+  models: Array<{ modelId: string; name?: string }>;
+  currentModelId?: string;
+} {
+  const res =
+    result && typeof result === "object" && !Array.isArray(result)
+      ? (result as Record<string, unknown>)
+      : {};
+  const modelsObj =
+    res.models && typeof res.models === "object" && !Array.isArray(res.models)
+      ? (res.models as Record<string, unknown>)
+      : undefined;
+  const rawCurrent =
+    modelsObj?.currentModelId ??
+    modelsObj?.current_model_id ??
+    res.currentModelId ??
+    res.current_model_id;
+  const currentModelId =
+    typeof rawCurrent === "string" && rawCurrent.trim()
+      ? rawCurrent.trim()
+      : undefined;
+
+  const collected: Array<{ modelId: string; name?: string }> = [];
+  const seenIds = new Set<string>();
+  const pushModel = (modelId: unknown, name?: unknown) => {
+    const idStr = String(modelId ?? "").trim();
+    if (!idStr || seenIds.has(idStr)) return;
+    seenIds.add(idStr);
+    collected.push({
+      modelId: idStr,
+      ...(typeof name === "string" && name.trim() ? { name: name.trim() } : {}),
+    });
+  };
+
+  for (const arr of [
+    modelsObj?.availableModels,
+    modelsObj?.available_models,
+    res.availableModels,
+    res.available_models,
+  ]) {
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const m = item as Record<string, unknown>;
+      pushModel(m.modelId ?? m.model_id ?? m.id ?? m.value, m.name);
+    }
+  }
+
+  const cfgOpts = res.configOptions ?? res.config_options;
+  if (Array.isArray(cfgOpts)) {
+    for (const rawOpt of cfgOpts) {
+      if (!rawOpt || typeof rawOpt !== "object") continue;
+      const opt = rawOpt as Record<string, unknown>;
+      if (opt.category === "model" || opt.id === "model") {
+        const choices = opt.options;
+        if (!Array.isArray(choices)) continue;
+        for (const rawCh of choices) {
+          if (!rawCh || typeof rawCh !== "object") continue;
+          const ch = rawCh as Record<string, unknown>;
+          pushModel(ch.value ?? ch.modelId ?? ch.model_id ?? ch.id, ch.name);
+        }
+      }
+    }
+  }
+
+  if (collected.length === 0 && currentModelId) {
+    pushModel(currentModelId);
+  }
+
+  return {
+    models: collected,
+    ...(currentModelId ? { currentModelId } : {}),
+  };
+}
+
+/**
  * Probes any ACP-compatible CLI agent over JSON-RPC stdio (`initialize` -> `session/new`)
- * and extracts reported `availableModels` / `configOptions` safely with staged timeouts
+ * and extracts reported `availableModels` / `available_models` / `configOptions` safely with staged timeouts
  * and immediate `AbortSignal` cancellation + process-tree teardown.
  */
 export async function probeAcpAgentModels(opts: {
@@ -1091,23 +1255,34 @@ export async function probeAcpAgentModels(opts: {
   }
 
   const isNpx = /(?:^|[/\\])npx(?:\.cmd)?$/i.test(cmd);
-  const isPythonAgent = /(?:^|[/\\])(?:qwenpaw|copaw)(?:\.(?:exe|cmd|bat))?$/i.test(cmd);
+  const isPythonAgent =
+    /(?:^|[/\\])(?:qwenpaw|copaw)(?:\.(?:exe|cmd|bat))?$/i.test(cmd) ||
+    (/(?:^|[/\\])python(?:\d+(?:\.\d+)*)?(?:\.exe)?$/i.test(cmd) &&
+      opts.args.some((a) => /qwenpaw|copaw/i.test(a))) ||
+    Boolean(
+      opts.extraEnv &&
+        ("QWENPAW_WORKING_DIR" in opts.extraEnv ||
+          "QWENPAW_SECRET_DIR" in opts.extraEnv),
+    );
   const timeoutMs =
-    opts.timeoutMs ?? (isNpx ? 18_000 : isPythonAgent ? 14_000 : 10_000);
+    opts.timeoutMs ?? (isNpx ? 18_000 : isPythonAgent ? 20_000 : 10_000);
   const initTimeoutMs =
-    opts.initTimeoutMs ?? (isNpx ? 12_000 : isPythonAgent ? 8_000 : 5_000);
+    opts.initTimeoutMs ?? (isNpx ? 12_000 : isPythonAgent ? 12_000 : 5_000);
 
   const childEnv = mergeAcpEnv(
     opts.env ?? sanitizeAcpEnv(undefined),
     opts.extraEnv,
     cmd,
   );
+  const spawnSpec = resolveAcpSpawnSpec(cmd, opts.args, { env: childEnv });
+  const bypassedPipLauncher = spawnSpec.bypassedPipLauncher;
 
   opts.onProgress?.("initialize");
 
   return await new Promise<AcpProbeResult>((resolve) => {
     let settled = false;
     let initialized = false;
+    let agentInfo: { name?: string; version?: string } | undefined;
     let stderrTail = "";
     const child = spawnAcpProcess(cmd, opts.args, { cwd, env: childEnv });
     child.stdin.on("error", () => {
@@ -1119,6 +1294,7 @@ export async function probeAcpAgentModels(opts: {
         ok: false,
         cancelled: true,
         models: [],
+        ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
         error: "Cancelled by user",
       });
     };
@@ -1159,6 +1335,7 @@ export async function probeAcpAgentModels(opts: {
       finish({
         ok: false,
         models: [],
+        ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
         error: `Timed out waiting for ACP initialize (${initTimeoutMs}ms)${stderrTail ? ` (${stderrTail.trim().slice(-120)})` : ""}`,
       });
     }, initTimeoutMs);
@@ -1168,6 +1345,8 @@ export async function probeAcpAgentModels(opts: {
       finish({
         ok: false,
         models: [],
+        ...(agentInfo ? { agentInfo } : {}),
+        ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
         error: `Timed out after ${timeoutMs}ms${stderrTail ? ` (${stderrTail.trim().slice(-120)})` : ""}`,
       });
     }, timeoutMs);
@@ -1178,13 +1357,20 @@ export async function probeAcpAgentModels(opts: {
     });
 
     child.on("error", (err) => {
-      finish({ ok: false, models: [], error: err.message });
-    });
-
-    child.on("exit", (code) => {
       finish({
         ok: false,
         models: [],
+        ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
+        error: err.message,
+      });
+    });
+
+    child.on("close", (code) => {
+      finish({
+        ok: false,
+        models: [],
+        ...(agentInfo ? { agentInfo } : {}),
+        ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
         error: stderrTail.trim() || `Exited with code ${code ?? "null"}`,
       });
     });
@@ -1197,20 +1383,7 @@ export async function probeAcpAgentModels(opts: {
           id?: number | string;
           method?: string;
           error?: { message?: unknown };
-          result?: {
-            models?: { availableModels?: Array<{ modelId?: unknown; name?: unknown }> };
-            availableModels?: Array<{ modelId?: unknown; name?: unknown }>;
-            configOptions?: Array<{
-              id?: unknown;
-              category?: unknown;
-              options?: Array<{
-                value?: unknown;
-                modelId?: unknown;
-                id?: unknown;
-                name?: unknown;
-              }>;
-            }>;
-          };
+          result?: Record<string, unknown>;
         };
 
         // Unblock agents that send server->client JSON-RPC requests during handshake/session creation
@@ -1241,6 +1414,8 @@ export async function probeAcpAgentModels(opts: {
           finish({
             ok: false,
             models: [],
+            ...(agentInfo ? { agentInfo } : {}),
+            ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
             error: String(msg.error.message ?? "ACP JSON-RPC error"),
           });
           return;
@@ -1248,6 +1423,19 @@ export async function probeAcpAgentModels(opts: {
         if (msg.id === 1) {
           initialized = true;
           clearTimeout(initTimer);
+          const rawInfo = msg.result?.agentInfo ?? msg.result?.agent_info;
+          if (rawInfo && typeof rawInfo === "object" && !Array.isArray(rawInfo)) {
+            const ai = rawInfo as Record<string, unknown>;
+            const name =
+              typeof ai.name === "string" && ai.name.trim() ? ai.name.trim() : undefined;
+            const version =
+              typeof ai.version === "string" && ai.version.trim()
+                ? ai.version.trim()
+                : undefined;
+            if (name || version) {
+              agentInfo = { ...(name ? { name } : {}), ...(version ? { version } : {}) };
+            }
+          }
           opts.onProgress?.("session/new");
           child.stdin.write(
             JSON.stringify({
@@ -1258,40 +1446,14 @@ export async function probeAcpAgentModels(opts: {
             }) + "\n",
           );
         } else if (msg.id === 2) {
-          const collected: Array<{ modelId: string; name?: string }> = [];
-          const seenIds = new Set<string>();
-          const pushModel = (modelId: unknown, name?: unknown) => {
-            const idStr = String(modelId ?? "").trim();
-            if (!idStr || seenIds.has(idStr)) return;
-            seenIds.add(idStr);
-            collected.push({
-              modelId: idStr,
-              ...(name ? { name: String(name) } : {}),
-            });
-          };
-
-          const rawAvail =
-            msg.result?.models?.availableModels ??
-            msg.result?.availableModels ??
-            [];
-          for (const m of rawAvail) {
-            pushModel(m.modelId, m.name);
-          }
-
-          if (Array.isArray(msg.result?.configOptions)) {
-            for (const opt of msg.result.configOptions) {
-              if (!opt || typeof opt !== "object") continue;
-              if (opt.category === "model" || opt.id === "model") {
-                for (const ch of Array.isArray(opt.options) ? opt.options : []) {
-                  if (ch && typeof ch === "object") {
-                    pushModel(ch.value ?? ch.modelId ?? ch.id, ch.name);
-                  }
-                }
-              }
-            }
-          }
-
-          finish({ ok: true, models: collected });
+          const extracted = extractAcpModelsFromSessionResult(msg.result);
+          finish({
+            ok: true,
+            models: extracted.models,
+            ...(extracted.currentModelId ? { currentModelId: extracted.currentModelId } : {}),
+            ...(agentInfo ? { agentInfo } : {}),
+            ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
+          });
         }
       } catch {
         // ignore partial JSON or non-JSON stdout banner lines
@@ -1315,6 +1477,7 @@ export async function probeAcpAgentModels(opts: {
       finish({
         ok: false,
         models: [],
+        ...(bypassedPipLauncher ? { bypassedPipLauncher } : {}),
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -1547,7 +1710,7 @@ class WarmAcpWorker {
         const params = msg.params as { update?: Record<string, unknown> } | undefined;
         const update = params?.update;
         if (!update) return;
-        const kind = update.sessionUpdate;
+        const kind = update.sessionUpdate ?? update.session_update;
         const content = update.content as { text?: unknown } | undefined;
         const delta = typeof content?.text === "string" ? content.text : "";
         if (!delta) return;
@@ -1622,8 +1785,13 @@ class WarmAcpWorker {
       if (!sess || sess.settled) return;
 
       if (msg.id === sess.sessionNewId) {
-        const res = (msg.result ?? {}) as { sessionId?: unknown };
-        const sessionId = typeof res.sessionId === "string" ? res.sessionId : "";
+        const res = (msg.result ?? {}) as { sessionId?: unknown; session_id?: unknown };
+        const sessionId =
+          typeof res.sessionId === "string"
+            ? res.sessionId
+            : typeof res.session_id === "string"
+              ? res.session_id
+              : "";
         if (!sessionId) {
           this.settleSessionFailure(sess, 500, "ACP session/new returned missing sessionId");
           return;
@@ -1660,12 +1828,13 @@ class WarmAcpWorker {
       } else if (msg.id === sess.promptId) {
         const res = (msg.result ?? {}) as {
           stopReason?: unknown;
+          stop_reason?: unknown;
           usage?: Record<string, unknown>;
         };
         const u = res.usage ?? {};
-        const promptTokens = Number(u.inputTokens ?? 0);
-        const thinkingTokens = Number(u.thoughtTokens ?? 0);
-        const totalOut = Number(u.outputTokens ?? 0);
+        const promptTokens = Number(u.inputTokens ?? u.input_tokens ?? 0);
+        const thinkingTokens = Number(u.thoughtTokens ?? u.thought_tokens ?? 0);
+        const totalOut = Number(u.outputTokens ?? u.output_tokens ?? 0);
         // ACP usage.outputTokens includes thoughtTokens; subtract to avoid double counting.
         const outputTokens = Math.max(0, totalOut - thinkingTokens);
         const bannerErr = detectAcpBannerError(sess.text, outputTokens, thinkingTokens);
@@ -1692,7 +1861,7 @@ class WarmAcpWorker {
         sess.promptDoneResult = {
           text: sess.text.trim(),
           thinkingText: sess.thinkingText.trim(),
-          stopReason: String(res.stopReason ?? "end_turn"),
+          stopReason: String(res.stopReason ?? res.stop_reason ?? "end_turn"),
           latencyMs: Number((performance.now() - sess.t0).toFixed(2)),
           promptTokens,
           outputTokens,

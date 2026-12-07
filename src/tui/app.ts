@@ -3882,8 +3882,24 @@ export async function runControlCenterTui(opts?: {
                 agent.probed = true;
                 agent.enabled = true;
                 agent.availability = "bin";
-                agent.probeNote = `Handshake OK (${res.latencyMs}ms); agent returned 0 models`;
-                setToast("info", `${agent.id}: connected (keeping configured model list)`);
+                const isQwenPaw =
+                  /qwenpaw|copaw/i.test(res.agentInfo?.name ?? "") ||
+                  /qwenpaw|copaw/i.test(agent.command) ||
+                  agent.id === "noc-cowork" ||
+                  agent.id === "gdeclaw" ||
+                  agent.id === "csio-codev";
+                const agentTag = res.agentInfo?.name
+                  ? `${res.agentInfo.name}${res.agentInfo.version ? ` ${res.agentInfo.version}` : ""}`
+                  : agent.id;
+                agent.probeNote = isQwenPaw
+                  ? `Connected (${agentTag}, ${res.latencyMs}ms): 0 models — set agent active_model or --runtime-provider openai-env`
+                  : `Handshake OK (${agentTag}, ${res.latencyMs}ms); agent returned 0 models`;
+                setToast(
+                  "info",
+                  isQwenPaw
+                    ? `${agent.id}: ACP handshake OK (0 models; set active_model or --runtime-provider openai-env)`
+                    : `${agent.id}: connected (keeping configured model list)`,
+                );
               } else {
                 agent.probed = false;
                 agent.probeNote = `Probe failed: ${(res.error ?? "timeout").slice(0, 56)}`;

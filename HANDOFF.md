@@ -3,7 +3,7 @@
 ## Last updated
 - Date: 2026-12-07
 - Agent/model: Antigravity
-- Branch @ commit: `main` (cancellable `Esc` ACP/API probing, QwenPaw/NOC Cowork/GDEClaw/CSIO CoDev & lesser-known ACP presets with hermetic `mergeAcpEnv`, Step 2a `[v]` Env + Step 2b `[h]` Auth/Headers forms, single-form `[4] Models` custom provider editor)
+- Branch @ commit: `main @ ee4ac01` (Windows `Scripts\qwenpaw.exe` pip launcher bypass via sibling `python.exe -u -c`, snake_case `acp` v0.12.2 `available_models` / `current_model_id` / `agent_info` / `session_id` / `session_update` / `stop_reason` support, `close`-event stdout drain, `probe-acp` CLI command, and QwenPaw 0-model TUI probe guidance)
 
 ## Current state
 - **5-Step Interactive Setup Wizard & Control Center (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/tui/screen.ts`, `src/tui/setup.ts`)**:
@@ -11,9 +11,10 @@
   - Step 2a surfaces core ACP CLIs (`agy`, `claude-code-acp`, `codex-acp`, `opencode`, `gemini-cli`, `goose`) plus installed QwenPaw/lesser-known ACP agents (`noc-cowork`, `gdeclaw`, `csio-codev`, `qwenpaw`, `kimi`, `kiro-cli`, `auggie`, `cline`), `[a]` preset picker, `[v]` env editor (`acpEnv`), and `Esc`-cancellable `[p]` probing.
   - Step 2b & `[4] Models -> Providers` support custom OpenAI/Anthropic/Gemini-compatible gateways with `[e]` URL/key/model form, `[h]` `authHeader`/`authPrefix`/`queryParams`/`headers` form, and `Esc`-cancellable `/models` probing (`probeOpenAICompatModels`).
   - All `80x24` & `120x36` frames approved by `tui-ux-critic` (`9.7–9.9/10`, `0 P0 / 0 P1`).
-- **Hermetic ACP Runner & Cancellable Probe (`src/providers/acp-adapter.ts`)**:
-  - `mergeAcpEnv` preserves single-casing `Path`/`PATH` on Windows, prepends `PATH`/`PATH_PREPEND` overrides + `<installDir>/Scripts` + `<installDir>` onto `PATH`, and defaults `PYTHONNOUSERSITE=1` for `qwenpaw`/`copaw` executables.
-  - `probeAcpAgentModels` uses staged `initialize` (`5s/8s/12s`) + total (`10s/14s/18s`) timeouts, `configOptions` + `availableModels` parsing, non-blocking handshake request responses, and immediate `AbortSignal` tree kill.
+- **Hermetic ACP Runner & Cancellable Probe (`src/providers/acp-adapter.ts`, `src/cli.ts`)**:
+  - `resolveAcpSpawnSpec` automatically bypasses Windows QwenPaw/CoPaw pip console launchers (`...\Scripts\qwenpaw.exe` / `copaw.exe`, which detach and drop stdio pipes) by running the sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` across probe and runtime sessions (`PYTHONUNBUFFERED=1`, `PYTHONNOUSERSITE=1`), while `mergeAcpEnv` preserves single-casing `Path`/`PATH` and prepends `Scripts` + install root.
+  - `extractAcpModelsFromSessionResult`, `probeAcpAgentModels`, `WarmAcpWorker`, and `runAcpPrompt` handle both camelCase and snake_case (`acp` Python SDK v0.12.2: `available_models`, `model_id`, `current_model_id`, `agent_info`, `session_id`, `session_update`, `stop_reason`, `input_tokens`/`output_tokens`/`thought_tokens`), use `close` rather than `exit` to avoid truncated stdout lines, and enforce staged `initialize` (`5s/12s`) + total (`10s/18s/20s`) timeouts with `AbortSignal` tree kill.
+  - Added `decision-router probe-acp [preset|command|--all]` CLI helper (`--runtime-provider openai-env`, `--working-dir`, `--secret-dir`, `--cwd`, `--timeout`, `--json`) and actionable TUI `[p]` feedback when QwenPaw connects with 0 configured models.
 - **Multi-Provider Classifier & Cross-Platform Daemon (`src/router/gemini-classifier.ts`, `src/runtime/daemon.ts`)**:
   - Supports `gemini`, `openai` (keyless localhost or authenticated gateway), `anthropic`, and `heuristic` (`<1ms`), plus Windows & POSIX detached daemon management.
 
@@ -33,10 +34,12 @@
 - Daemon lifecycle: `pnpm cli start --daemon`, `pnpm status`, `pnpm logs`, `pnpm restart`, `pnpm stop`
 - Active calibration: `pnpm calibrate` (or `pnpm cli calibrate --profile all --dry-run`)
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
-- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test`
+- Standalone ACP model probe: `decision-router probe-acp noc-cowork` (or `gdeclaw`, `csio-codev`, `--all`, `--runtime-provider openai-env`, `--json`)
+- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `13/13` files / `72/72` tests passing)
 
 ## Gotchas
-- Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` share `Scripts\qwenpaw.exe acp --agent default` and require per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` under `%USERPROFILE%` (plus `PYTHONNOUSERSITE=1` and `Scripts` + install root on `Path`), all handled automatically by `EXTRA_ACP_AGENT_PRESETS` and `mergeAcpEnv`.
+- Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` `Scripts\qwenpaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from qwenpaw.cli.main import cli; cli()"` and requires per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` + `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
+- Cold-headless QwenPaw `default` agents without configured `providers`/`active_model` return `0` `available_models` (and `qwenpaw 2.2.1rc0+htrunk14` `--runtime-provider openai-env` may still need verification against the target Windows build if not surfaced in `session/new`).
 - Do NOT mix `PATH` and `Path` keys in Windows `spawn` `env` objects; `mergeAcpEnv` consolidates into one case-preserving key.
 - `resolveAcpBinary` isolates temp `binDir` test runs (`hasExplicitBinDir`) while discovering `PATH` binaries normally at runtime.
 - Uses Node 22 built-in `node:sqlite` (`DatabaseSync`), emitting a harmless experimental warning on startup.
