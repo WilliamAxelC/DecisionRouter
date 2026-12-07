@@ -86,6 +86,14 @@ export function loadConfig(explicitPath?: string): LoadedConfigResult {
     );
   }
 
+  const siblingEnvPath = path.join(path.dirname(resolvedPath), ".env");
+  if (fs.existsSync(siblingEnvPath)) {
+    loadDotenv({
+      path: siblingEnvPath,
+      quiet: true,
+    } as Parameters<typeof loadDotenv>[0]);
+  }
+
   const rawText = fs.readFileSync(resolvedPath, "utf8");
   const parsedYaml = YAML.parse(rawText) ?? {};
   const interpolated = interpolateEnv(parsedYaml);

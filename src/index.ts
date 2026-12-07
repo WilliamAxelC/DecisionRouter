@@ -40,6 +40,11 @@ export {
   type CalibrationProgressEvent,
   type RunActiveCalibrationOptions,
 } from "./router/calibration-suite.js";
+export {
+  runCandidatePreflight,
+  type PreflightProbeResult,
+  type PreflightSummary,
+} from "./router/preflight.js";
 export { DecisionEngine } from "./router/engine.js";
 export { DecisionStore, type CalibrationRecord } from "./storage/db.js";
 export { createApp } from "./server.js";

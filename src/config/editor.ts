@@ -105,8 +105,9 @@ export function validateRawConfig(
 export function saveRawConfig(
   configPath: string,
   raw: Record<string, unknown>,
+  env: Record<string, string | undefined> = process.env,
 ): { writtenPath: string; backupPath?: string; config: RouterConfig } {
-  const config = validateRawConfig(raw);
+  const config = validateRawConfig(raw, env);
   const yamlText = YAML.stringify(raw);
   const { writtenPath, backupPath } = writeSetupConfig(configPath, yamlText);
   return {

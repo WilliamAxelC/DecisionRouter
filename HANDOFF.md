@@ -3,7 +3,7 @@
 ## Last updated
 - Date: 2026-12-07
 - Agent/model: Antigravity
-- Branch @ commit: `huawei` (Huawei ACP presets: NOC Cowork, GDEClaw, CSIO CoDev Studio + Huawei Ascend API `models.ascend.huawei.com`, plus TUI/Web/CLI debug & report exporting, non-blocking calibration/benchmark suite, custom APIs, and client model hints)
+- Branch @ commit: `huawei` (Huawei ACP presets: NOC Cowork, GDEClaw, CSIO CoDev Studio + Huawei Ascend API `models.ascend.huawei.com`, plus preflight health checks, infra vs task failure separation, ACP diagnostics, TUI `.env` fix, report exporting, and non-blocking calibration/benchmark suite)
 
 ## Current state
 - **Report & Diagnostic Exporting (`src/utils/report-export.ts`, `src/tui/app.ts`, `src/server.ts`, `src/dashboard/ui.ts`, `src/cli.ts`)**:
@@ -13,6 +13,8 @@
 - **Non-Blocking Calibration & Benchmark Suite (`src/tui/app.ts`, `src/router/calibration-suite.ts`, `src/router/benchmark-suite.ts`, `src/cli.ts`)**:
   - 20-probe active calibration (`[c]` on Dashboard and after Setup Step 5) runs asynchronously in the background without freezing the TUI (`modalLock` unused), showing live phase, progress bar, pass/fail/error counts, current item, and recent events on Dashboard (`80x24` & `120x36`), in the status bar across all `[1-6]` tabs, and inside `[v]` live modal; supports `[K]` `AbortSignal` cancellation without writing partial thresholds to SQLite and `[X]` dismiss after completion.
   - Built-in 32-task stratified Benchmark Suite supports `fast` (8 tasks), `balanced` (16 tasks), and `complete` (32 tasks) presets across `router-only`, `ab-compare`, and `routing-only` modes with configurable profile, classifier toggle, concurrency, and `data/benchmarks/` JSON/Markdown artifact saving (`[b]` in TUI Dashboard or `decision-router benchmark` / `pnpm benchmark`).
+  - Shared preflight health check (`src/router/preflight.ts`) probes each configured rung candidate once before calibration (`[c]`) or benchmark (`[b]`) runs; when all candidates fail preflight, calibration preserves prior SQLite thresholds (`abortedReason`) and benchmarks abort early with `infraAbort: true` instead of running doomed tasks.
+  - Benchmark & calibration reports (`src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`) separate `infraErrors` from `taskFailures`, return `accuracyPct: null` (`n/a (no valid runs)`) when `validTasks === 0`, guard degenerate comparisons with `null`, and capture `DecisionEngine.executePlan` routing audit (`sourceCounts`, `decisionMs`) even when upstream execution fails.
 - **5-Step Interactive Setup Wizard & Custom API Options (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/config/editor.ts`, `src/tui/setup.ts`)**:
   - First run or `pnpm setup` opens the standalone 5-step wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`); `pnpm ui` / `decision-router` opens the full 6-tab Control Center (`Dashboard`, `Setup`, `Settings`, `Models`, `Keys`, `Logs`).
   - `PROVIDER_CATALOG` (`src/tui/setup.ts`) and `MANAGED_ENV_KEYS` (`src/tui/app.ts`) include `huawei-ascend` (`https://models.ascend.huawei.com/v1`, `HUAWEI_ASCEND_API_KEY`), and Setup/API forms point users to `https://models.ascend.huawei.com` if they need an API.
@@ -21,7 +23,9 @@
   - `[3] Settings -> Classifier Mode` supports `custom-api` (`openai`/`anthropic`/`gemini` custom base URL, model ID, optional `.env` key) and accurately displays `custom-api (<provider>: <model>)` instead of mislabeling keyless/custom classifiers.
   - Dashboard (`Client Mdl` / `Model`), Setup Step 5 Review (`Client Model`), and `[p]` Client Integration Snippets (`buildClientSnippets` with `ANTHROPIC_MODEL` / `OPENAI_MODEL`, all routed profile names, and `direct/<provider>/<model>` format) surface the exact model string clients should configure.
   - All `80x24` & `120x36` frames render cleanly within terminal bounds.
-- **Hermetic ACP Runner & Cancellable Probe (`src/providers/acp-adapter.ts`, `src/cli.ts`)**:
+- **Hermetic ACP Runner, `.env` Propagation & Diagnostics (`src/providers/acp-adapter.ts`, `src/tui/app.ts`, `src/config/loader.ts`, `src/cli.ts`)**:
+  - `buildEffectiveEnv` in TUI and sibling `.env` loading in `loadConfig` ensure `.env` credentials work immediately in calibration/benchmark/`test-route`; `.env`/config saves call `resetAcpAdapterState` to clear stale cooldowns.
+  - `WarmAcpWorker` waits for `close`, `describeUnavailableProfiles` exposes exact per-profile cooldown/quarantine/`lastError` causes, and `DecisionEngine.dispatchCandidates` avoids redundant retries on the same failed ACP provider.
   - `resolveAcpSpawnSpec` automatically bypasses Windows QwenPaw/CoPaw pip console launchers (`...\Scripts\qwenpaw.exe` / `copaw.exe`) by running the sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` across probe and runtime sessions (`PYTHONUNBUFFERED=1`, `PYTHONNOUSERSITE=1`), while `mergeAcpEnv` preserves single-casing `Path`/`PATH` and prepends `Scripts` + install root.
   - `extractAcpModelsFromSessionResult`, `probeAcpAgentModels`, `WarmAcpWorker`, and `runAcpPrompt` handle both camelCase and snake_case (`acp` v0.12.2), use `close` rather than `exit`, and enforce staged `initialize` + total timeouts with `AbortSignal` tree kill.
 - **Multi-Provider Classifier & Cross-Platform Daemon (`src/router/gemini-classifier.ts`, `src/runtime/daemon.ts`)**:
@@ -46,7 +50,7 @@
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
 - Export debug bundle: `pnpm cli export` (or `--format json|md|csv --out path`)
 - Standalone ACP model probe: `decision-router probe-acp noc-cowork` (or `gdeclaw`, `csio-codev`, `qwenpaw`, `--all`, `--runtime-provider openai-env`, `--json`)
-- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `15/15` files / `79/79` tests passing)
+- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `15/15` files / `83/83` tests passing)
 
 ## Gotchas
 - Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` `Scripts\qwenpaw.exe` (and `Scripts\copaw.exe`) pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` and requires per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` + `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.

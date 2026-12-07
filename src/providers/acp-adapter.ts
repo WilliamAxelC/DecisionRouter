@@ -909,7 +909,7 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
       fail(500, `Failed to spawn ACP process (${command}): ${err.message}`);
     });
 
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       if (settled) return;
       if (promptDoneResult) {
         finishSuccess(promptDoneResult);
@@ -1669,7 +1669,7 @@ class WarmAcpWorker {
       }
     });
 
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       this.dead = true;
       this.initialized = false;
       const detail =
@@ -2090,6 +2090,47 @@ export class AcpAdapter implements UpstreamAdapter {
     st.cooldownUntilMs = Date.now() + expMs;
   }
 
+  resetProviderState(providerName?: string): void {
+    for (const st of this.profileStates.values()) {
+      if (providerName && st.provider !== providerName) continue;
+      if (st.busy) continue;
+      st.cooldownUntilMs = null;
+      st.consecutiveErrors = 0;
+      st.quarantined = false;
+      st.lastError = undefined;
+      if (st.worker) {
+        st.worker.shutdown();
+        st.worker = undefined;
+      }
+    }
+  }
+
+  private describeUnavailableProfiles(
+    providerName: string,
+    profiles: string[],
+    attempted: Set<string>,
+  ): string {
+    const nowMs = Date.now();
+    const details = profiles.map((p) => {
+      const st = this.getProfileState(providerName, p);
+      if (st.quarantined) {
+        return `${p}: quarantined (auth error${st.lastError ? `: ${st.lastError}` : ""})`;
+      }
+      if (st.cooldownUntilMs !== null && st.cooldownUntilMs > nowMs) {
+        const waitSec = Math.ceil((st.cooldownUntilMs - nowMs) / 1000);
+        return `${p}: cooldown ${waitSec}s${st.lastError ? ` (lastError: ${st.lastError})` : ""}`;
+      }
+      if (st.busy) {
+        return `${p}: busy`;
+      }
+      if (attempted.has(p)) {
+        return `${p}: failed${st.lastError ? ` (${st.lastError})` : ""}`;
+      }
+      return `${p}: unavailable${st.lastError ? ` (${st.lastError})` : ""}`;
+    });
+    return `All ACP profiles unavailable for "${providerName}" (${details.join("; ")})`;
+  }
+
   private async acquireProfile(
     providerName: string,
     providerConfig: ProviderConfig,
@@ -2097,7 +2138,14 @@ export class AcpAdapter implements UpstreamAdapter {
     timeoutMs: number,
   ): Promise<{ state: ProfilePoolState | null; allQuarantined: boolean }> {
     const profiles = this.getProfilesForProvider(providerConfig);
-    const deadline = Date.now() + Math.min(timeoutMs, this.maxBusyWaitMs);
+    const anyRecentError = profiles.some((p) => {
+      const st = this.profileStates.get(`${providerName}::${p}`);
+      return Boolean(st && st.consecutiveErrors > 0);
+    });
+    const waitCapMs = anyRecentError
+      ? Math.min(timeoutMs, this.maxBusyWaitMs, 10_000)
+      : Math.min(timeoutMs, this.maxBusyWaitMs);
+    const deadline = Date.now() + waitCapMs;
 
     while (true) {
       const nowMs = Date.now();
@@ -2244,6 +2292,7 @@ export class AcpAdapter implements UpstreamAdapter {
 
     if (!req.stream) {
       const attempted = new Set<string>();
+      const attemptErrors: string[] = [];
       let lastStatus = 503;
       let lastMessage = "All ACP profiles unavailable";
 
@@ -2256,6 +2305,9 @@ export class AcpAdapter implements UpstreamAdapter {
         );
         if (!acq.state) {
           if (acq.allQuarantined && lastStatus === 503) lastStatus = 401;
+          if (attemptErrors.length === 0) {
+            lastMessage = this.describeUnavailableProfiles(providerName, profiles, attempted);
+          }
           break;
         }
 
@@ -2279,6 +2331,7 @@ export class AcpAdapter implements UpstreamAdapter {
           this.markProfileFailure(st, status, message, retryAfterMs);
           lastStatus = status;
           lastMessage = message;
+          attemptErrors.push(`[${st.profile}] (${status}) ${message}`);
           const canFailover =
             isRetryableStatus(status) || status === 401 || status === 403;
           if (!canFailover) {
@@ -2287,7 +2340,10 @@ export class AcpAdapter implements UpstreamAdapter {
               retryable: false,
               provider: providerName,
               model,
-              message,
+              message:
+                attemptErrors.length > 1
+                  ? `All ACP profiles failed for "${providerName}": ${attemptErrors.join(" | ")}`
+                  : attemptErrors[0],
             });
           }
         } finally {
@@ -2295,12 +2351,19 @@ export class AcpAdapter implements UpstreamAdapter {
         }
       }
 
+      const finalMessage =
+        attemptErrors.length > 1
+          ? `All ACP profiles failed for "${providerName}": ${attemptErrors.join(" | ")}`
+          : attemptErrors.length === 1
+            ? attemptErrors[0]
+            : lastMessage;
+
       throw new UpstreamError({
         status: lastStatus,
         retryable: isRetryableStatus(lastStatus),
         provider: providerName,
         model,
-        message: lastMessage,
+        message: finalMessage,
       });
     }
 
@@ -2313,14 +2376,15 @@ export class AcpAdapter implements UpstreamAdapter {
     );
     if (!firstAcq.state) {
       const status = firstAcq.allQuarantined ? 401 : 503;
+      const detail = this.describeUnavailableProfiles(providerName, profiles, attempted);
       throw new UpstreamError({
         status,
         retryable: isRetryableStatus(status),
         provider: providerName,
         model,
         message: firstAcq.allQuarantined
-          ? "All ACP profiles quarantined"
-          : "All ACP profiles busy or in cooldown",
+          ? `All ACP profiles quarantined — ${detail}`
+          : `All ACP profiles busy or in cooldown — ${detail}`,
       });
     }
 
@@ -2368,7 +2432,7 @@ export class AcpAdapter implements UpstreamAdapter {
 
     const runLoop = async () => {
       let currentState: ProfilePoolState | null = initialState;
-      let lastErrorMessage = "All ACP profiles failed";
+      const attemptErrors: string[] = [];
 
       for (let attempt = 0; attempt < profiles.length; attempt++) {
         if (!currentState) {
@@ -2483,7 +2547,7 @@ export class AcpAdapter implements UpstreamAdapter {
           const status = err instanceof AcpError ? err.status : 500;
           const retryAfterMs = err instanceof AcpError ? err.retryAfterMs : undefined;
           const message = err instanceof Error ? err.message : String(err);
-          lastErrorMessage = message;
+          attemptErrors.push(`[${st.profile}] (${status}) ${message}`);
           this.markProfileFailure(st, status, message, retryAfterMs);
 
           const canFailover =
@@ -2498,7 +2562,13 @@ export class AcpAdapter implements UpstreamAdapter {
         }
       }
 
-      push({ type: "error", message: lastErrorMessage });
+      const finalMsg =
+        attemptErrors.length > 1
+          ? `All ACP profiles failed for "${providerName}": ${attemptErrors.join(" | ")}`
+          : attemptErrors.length === 1
+            ? attemptErrors[0]
+            : this.describeUnavailableProfiles(providerName, profiles, attempted);
+      push({ type: "error", message: finalMsg });
     };
 
     void runLoop().finally(() => {
