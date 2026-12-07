@@ -21,6 +21,7 @@ import {
   runAcpPrompt,
 } from "../src/providers/acp-adapter.js";
 import { getUpstreamAdapter } from "../src/providers/registry.js";
+import { runCandidatePreflight } from "../src/router/preflight.js";
 import type { CanonicalRequest, CanonicalStreamEvent } from "../src/types/ir.js";
 
 const tempDirs: string[] = [];
@@ -1255,5 +1256,223 @@ rl.on("line", (line) => {
         recovered.response.content.find((b) => b.type === "text")?.text,
       ).toBe("recovered-ok");
     }
+  });
+
+  it("serializes single-profile ACP preflight, isolates session errors without 365-day quarantine, and handles QwenPaw error/usage/close RPC semantics", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-qwenpaw-proto-"));
+    tempDirs.push(dir);
+    const traceFile = path.join(dir, "trace.jsonl");
+    const script = path.join(dir, "mock-qwenpaw-proto.cjs");
+    fs.writeFileSync(
+      script,
+      `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const traceFile = process.argv[2];
+const record = (obj) => fs.appendFileSync(traceFile, JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let currentModel = "good-a";
+let clientRpcAck = false;
+let pendingPromptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.id === 901 && m.error) {
+    clientRpcAck = true;
+    record({ clientRpcErrCode: m.error.code });
+    if (pendingPromptId !== null) {
+      const pid = pendingPromptId;
+      pendingPromptId = null;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sess-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            _meta: { usage: { inputTokens: 11, outputTokens: 7 } },
+            content: { type: "text", text: "" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sess-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "OK" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });
+    }
+    return;
+  }
+
+  if (m.method === "initialize") {
+    record({ pid: process.pid, method: "initialize" });
+    setTimeout(() => send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }), 60);
+  } else if (m.method === "session/new") {
+    record({ method: "session/new", meta: m.params && m.params._meta });
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "sess-1" } });
+  } else if (m.method === "session/set_model") {
+    currentModel = m.params.modelId;
+    if (currentModel === "bad-params") {
+      send({
+        jsonrpc: "2.0",
+        id: m.id,
+        error: { code: -32602, message: "Invalid params", data: { model_id: "bad-params" } },
+      });
+    } else {
+      send({ jsonrpc: "2.0", id: m.id, result: {} });
+    }
+  } else if (m.method === "session/prompt") {
+    if (currentModel === "bad-401") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sess-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            _meta: { "qwenpaw.error": true },
+            content: { type: "text", text: "Error: Unauthorized upstream channel" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: m.id,
+        error: {
+          code: -32603,
+          message: "Internal error",
+          data: { details: "HTTP 401 channel unauthorized", model_id: "bad-401" },
+        },
+      });
+      return;
+    }
+    pendingPromptId = m.id;
+    clientRpcAck = false;
+    send({
+      jsonrpc: "2.0",
+      id: 901,
+      method: "fs/read_text_file",
+      params: { path: "README.md" },
+    });
+  } else if (m.method === "session/close") {
+    send({
+      jsonrpc: "2.0",
+      id: m.id,
+      error: { code: -32601, message: "Method not found: session/close" },
+    });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const routerCfg = RouterConfigSchema.parse({
+      providers: {
+        qwenpaw: {
+          type: "acp",
+          acpCommand: process.execPath,
+          acpArgs: [script, traceFile],
+          acpThinkingSuffix: false,
+          acpCwd: dir,
+          acpEnv: { QWENPAW_WORKING_DIR: dir },
+          timeoutMs: 5_000,
+          models: {
+            "good-a": {},
+            "good-b": {},
+            "bad-401": {},
+            "bad-params": {},
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "qwenpaw", model: "good-a" }],
+        standard: [{ provider: "qwenpaw", model: "good-b" }],
+        complex: [{ provider: "qwenpaw", model: "good-b" }],
+        frontier: [{ provider: "qwenpaw", model: "good-b" }],
+      },
+    });
+
+    // 1. Concurrent preflight with concurrency: 2 serializes single-profile ACP probes (2/2 OK, no "busy")
+    const preflight = await runCandidatePreflight({
+      config: routerCfg,
+      candidates: [
+        { provider: "qwenpaw", model: "good-a" },
+        { provider: "qwenpaw", model: "good-b" },
+      ],
+      concurrency: 2,
+    });
+    expect(preflight.checked).toBe(2);
+    expect(preflight.reachable).toBe(2);
+    expect(preflight.allUnreachable).toBe(false);
+
+    // 2. Session-level 401 & -32602 errors include error.data + qwenpaw.error text,
+    //    do NOT quarantine good-a, and capture _meta.usage + tolerate session/close -32601
+    const adapter = new AcpAdapter();
+    adaptersToShutdown.push(adapter);
+    const baseReq = {
+      protocol: "openai" as const,
+      requestedModel: "auto",
+      messages: [{ role: "user" as const, content: [{ type: "text" as const, text: "hi" }] }],
+      stream: false,
+      headers: {},
+    };
+    const provCfg = routerCfg.providers.qwenpaw;
+
+    await expect(adapter.send(baseReq, "qwenpaw", provCfg, "bad-401")).rejects.toThrow(
+      /HTTP 401 channel unauthorized.*Unauthorized upstream channel/,
+    );
+    await expect(
+      adapter.send(baseReq, "qwenpaw", provCfg, "bad-params"),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const okAfterErr = await adapter.send(baseReq, "qwenpaw", provCfg, "good-a");
+    expect(okAfterErr.kind).toBe("response");
+    if (okAfterErr.kind === "response") {
+      expect(okAfterErr.response.content.find((b) => b.type === "text")?.text).toBe("OK");
+      expect(okAfterErr.response.usage.inputTokens).toBe(11);
+      expect(okAfterErr.response.usage.outputTokens).toBe(7);
+    }
+
+    // 3. Streaming qwenpaw.error must NOT leak as text_delta (only error event emitted)
+    const streamRes = await adapter.send(
+      { ...baseReq, stream: true },
+      "qwenpaw",
+      provCfg,
+      "bad-401",
+    );
+    expect(streamRes.kind).toBe("stream");
+    if (streamRes.kind === "stream") {
+      const events: CanonicalStreamEvent[] = [];
+      for await (const ev of streamRes.stream) {
+        events.push(ev);
+      }
+      expect(events.filter((e) => e.type === "text_delta")).toHaveLength(0);
+      expect(events.some((e) => e.type === "error")).toBe(true);
+    }
+
+    // Verify qwenpaw.ephemeral meta and -32601 reply on server->client request + tight detectAcpBannerError
+    const traceLines = fs
+      .readFileSync(traceFile, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(
+      traceLines.some(
+        (t) =>
+          t.method === "session/new" &&
+          (t.meta as Record<string, unknown> | undefined)?.["qwenpaw.ephemeral"] === true,
+      ),
+    ).toBe(true);
+    expect(traceLines.some((t) => t.clientRpcErrCode === -32601)).toBe(true);
+    expect(detectAcpBannerError("HTTP 401 means Authentication required.", 0, 0)).toBeNull();
   });
 });

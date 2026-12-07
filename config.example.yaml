@@ -219,7 +219,7 @@ providers:
   # noc-cowork:
   #   type: "acp"
   #   acpCommand: "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe"
-  #   acpArgs: ["acp", "--agent", "default"]
+  #   acpArgs: ["acp", "--agent", "default", "--local-diagnostics"]
   #   acpEnv:
   #     QWENPAW_WORKING_DIR: "${USERPROFILE}/.noccowork"
   #     QWENPAW_SECRET_DIR: "${USERPROFILE}/.noccowork.secret"
@@ -230,19 +230,23 @@ providers:
   #       contextWindow: 128000
   #       supportsTools: true
 
-  # Huawei Ascend Model Studio API (Need an API? Create keys and browse models at https://models.ascend.huawei.com):
+  # Huawei Ascend Model Studio API (Need an API? Create keys and browse models at http://models.ascend.huawei.com):
   # huawei-ascend:
   #   type: "openai"
-  #   baseUrl: "https://models.ascend.huawei.com/v1"
+  #   baseUrl: "http://models.ascend.huawei.com/v1"
   #   apiKey: "${HUAWEI_ASCEND_API_KEY:-}"
+  #   rateLimitPerMin: 25
   #   models:
-  #     DeepSeek-R1:
+  #     qwen4-35b-a3b:
   #       contextWindow: 131072
   #       supportsTools: true
-  #     DeepSeek-V3:
+  #     qwen3.8-flash-next:
   #       contextWindow: 131072
   #       supportsTools: true
-  #     Qwen3-32B:
+  #     deepseek-v4.1-flash:
+  #       contextWindow: 131072
+  #       supportsTools: true
+  #     glm-5.3-flash:
   #       contextWindow: 131072
   #       supportsTools: true
 

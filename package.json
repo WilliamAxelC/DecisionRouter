@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "tsx src/cli.ts start",
     "build": "tsc",
+    "prestart": "tsc",
     "start": "node dist/cli.js start",
     "ui": "tsx src/cli.ts ui",
     "tui": "tsx src/cli.ts ui",

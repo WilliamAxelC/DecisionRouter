@@ -10,6 +10,7 @@ import type {
 import {
   fetchWithProviderKeys,
   joinUrl,
+  parseJsonUpstreamResponse,
   UpstreamError,
   type UpstreamAdapter,
   type UpstreamResult,
@@ -382,14 +383,38 @@ export class OpenAIAdapter implements UpstreamAdapter {
     );
     const body = toOpenAIRequestBody(req, model, providerConfig);
 
-    const res = await fetchWithProviderKeys({
-      url,
-      body,
-      providerName,
-      providerConfig,
-      model,
-      defaultAuthHeader: "authorization",
-    });
+    let res: Response;
+    try {
+      res = await fetchWithProviderKeys({
+        url,
+        body,
+        providerName,
+        providerConfig,
+        model,
+        defaultAuthHeader: "authorization",
+      });
+    } catch (err) {
+      if (
+        req.stream &&
+        body.stream_options &&
+        err instanceof UpstreamError &&
+        err.status === 400 &&
+        /stream_options|include_usage/i.test(err.message)
+      ) {
+        const retryBody = { ...body };
+        delete retryBody.stream_options;
+        res = await fetchWithProviderKeys({
+          url,
+          body: retryBody,
+          providerName,
+          providerConfig,
+          model,
+          defaultAuthHeader: "authorization",
+        });
+      } else {
+        throw err;
+      }
+    }
 
     if (req.stream) {
       if (!res.body) {
@@ -407,7 +432,12 @@ export class OpenAIAdapter implements UpstreamAdapter {
       };
     }
 
-    const json = (await res.json()) as Record<string, unknown>;
+    const json = await parseJsonUpstreamResponse(res, {
+      provider: providerName,
+      model,
+      url,
+      expectKeys: ["choices"],
+    });
     return {
       kind: "response",
       response: fromOpenAIResponse(json, model),

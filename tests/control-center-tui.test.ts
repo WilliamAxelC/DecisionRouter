@@ -35,6 +35,7 @@ import {
   buildConfigFromWizardDraft,
   createSetupWizardState,
   discoverAcpAgentTemplates,
+  filterDiscoveredAcpModels,
   getWizardEnabledPool,
   getWizardStepsForSource,
   probeOpenAICompatModels,
@@ -572,7 +573,7 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     const csio = discovered.find((a) => a.id === "csio-codev")!;
     expect(noc.availability).toBe("bin");
     expect(noc.command).toBe(path.join(progRoot, "NOC Cowork", "Scripts", "qwenpaw.exe"));
-    expect(noc.args).toEqual(["acp", "--agent", "default"]);
+    expect(noc.args).toEqual(["acp", "--agent", "default", "--local-diagnostics"]);
     expect(noc.env).toEqual({
       QWENPAW_WORKING_DIR: path.win32.join(fakeHome, ".noccowork"),
       QWENPAW_SECRET_DIR: path.win32.join(fakeHome, ".noccowork.secret"),
@@ -593,7 +594,7 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
       homeDir: fakeHome,
     });
     const huaweiAscend = wiz.apiProviders.find((p) => p.id === "huawei-ascend")!;
-    expect(huaweiAscend.baseUrl).toBe("https://models.ascend.huawei.com/v1");
+    expect(huaweiAscend.baseUrl).toBe("http://models.ascend.huawei.com/v1");
     expect(huaweiAscend.envKeyName).toBe("HUAWEI_ASCEND_API_KEY");
 
     const apiStepState = createInitialTuiState({
@@ -926,5 +927,24 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
     } finally {
       delete process.env[envVarName];
     }
+  });
+
+  it("filters large QwenPaw ACP catalogs to active and custom configured models cleanly", () => {
+    const bigCatalog = [
+      ...Array.from({ length: 24 }, (_, i) => ({ modelId: `github-models:m-${i}` })),
+      { modelId: "openai:o3" },
+      { modelId: "volcengine:doubao-pro" },
+      { modelId: "ascend:qwen4-35b-a3b" },
+      { modelId: "isdp:DeepSeek-V4-Flash" },
+    ];
+    const filtered = filterDiscoveredAcpModels(bigCatalog, {
+      isQwenPaw: true,
+      currentModelId: "ascend:qwen4-35b-a3b",
+    });
+    expect(filtered).toEqual([
+      "ascend:qwen4-35b-a3b",
+      "isdp:DeepSeek-V4-Flash",
+    ]);
+    expect(filtered).not.toContain("openai:o3");
   });
 });

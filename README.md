@@ -4,7 +4,7 @@ A local-first, cross-protocol LLM model router HTTP proxy (`OpenAI` + `Anthropic
 
 > **Technical Whitepaper:** Read [WHITEPAPER.md](WHITEPAPER.md) for architecture details, `AutoCalibrator` threshold math, and full 84-task + 80-task live benchmarks.
 >
-> **Huawei Edition (`huawei` branch):** Includes built-in ACP discovery & launcher presets for **NOC Cowork**, **GDEClaw**, and **CSIO CoDev Studio** plus preconfigured **Huawei Ascend API** (`huawei-ascend` at [`https://models.ascend.huawei.com`](https://models.ascend.huawei.com) via `HUAWEI_ASCEND_API_KEY`). If you need an API key/endpoint for routing or an agent, get one at **[models.ascend.huawei.com](https://models.ascend.huawei.com)**.
+> **Huawei Edition (`huawei` branch):** Includes built-in ACP discovery & launcher presets for **NOC Cowork**, **GDEClaw**, and **CSIO CoDev Studio** (`--local-diagnostics`) plus preconfigured **Huawei Ascend API** (`huawei-ascend` at [`http://models.ascend.huawei.com/v1`](http://models.ascend.huawei.com/v1) via `HUAWEI_ASCEND_API_KEY`). If you need an API key/endpoint for routing or an agent, get one at **[models.ascend.huawei.com](http://models.ascend.huawei.com)**.
 
 ## Features
 

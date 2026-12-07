@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
 import YAML from "yaml";
 import { RouterConfigSchema, type RouterConfig } from "./schema.js";
+import { readEnvFile } from "./env-file.js";
 import type { ModelPricing, TokenUsage } from "../types/ir.js";
 
 const ENV_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}/g;
@@ -94,9 +95,24 @@ export function loadConfig(explicitPath?: string): LoadedConfigResult {
     } as Parameters<typeof loadDotenv>[0]);
   }
 
+  // Backfill any empty-string exported shell vars (`FOO=""`) from cwd or sibling `.env`
+  const effectiveEnv: Record<string, string | undefined> = { ...process.env };
+  const mergeDotenvIfEmpty = (envFilePath: string) => {
+    if (!fs.existsSync(envFilePath)) return;
+    const parsed = readEnvFile(envFilePath).values;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!v || !v.trim()) continue;
+      if (effectiveEnv[k] === undefined || effectiveEnv[k]?.trim() === "") {
+        effectiveEnv[k] = v.trim();
+      }
+    }
+  };
+  mergeDotenvIfEmpty(path.join(cwd, ".env"));
+  mergeDotenvIfEmpty(siblingEnvPath);
+
   const rawText = fs.readFileSync(resolvedPath, "utf8");
   const parsedYaml = YAML.parse(rawText) ?? {};
-  const interpolated = interpolateEnv(parsedYaml);
+  const interpolated = interpolateEnv(parsedYaml, effectiveEnv);
   const config = RouterConfigSchema.parse(interpolated);
 
   // Filter empty API keys produced by unset env vars

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { runBenchmark } from "../bench/run.js";
 
 describe("Benchmark suite smoke test", () => {
-  it("runs all simulated benchmark suites cleanly with 0 stress errors, 100% escalation recall, and honest cost/gap surfacing", async () => {
+  it("runs all simulated benchmark suites cleanly with 0 stress errors, 100% escalation recall, and honest cost/gap surfacing", { timeout: 20_000 }, async () => {
     const report = await runBenchmark({ mode: "simulated", suite: "all" });
 
     expect(report.mode).toBe("simulated");

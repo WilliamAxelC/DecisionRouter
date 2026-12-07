@@ -3,7 +3,7 @@ import path from "node:path";
 import { estimateCostUsd } from "../config/loader.js";
 import type { RouterConfig } from "../config/schema.js";
 import { parseOpenAIRequest } from "../protocols/openai.js";
-import type { UpstreamResult } from "../providers/base.js";
+import { UpstreamError, sleepAbortable, type UpstreamResult } from "../providers/base.js";
 import { getUpstreamAdapter } from "../providers/registry.js";
 import type {
   BaseTier,
@@ -660,24 +660,41 @@ export async function runBenchmarkSuite(
         let passed = false;
         let error: string | undefined;
         let costUsd = 0;
-        try {
-          const res = await raceWithAbort(
-            adapter.send(req, cand.provider, providerCfg, cand.model),
-            options.signal,
-          );
-          const { text, usage } = await raceWithAbort(
-            readResultTextAndUsage(res, options.signal),
-            options.signal,
-          );
-          passed = task.grade(text);
-          costUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
-            inputTokens: usage.inputTokens || Math.ceil(task.prompt.length / 4),
-            outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
-            cachedInputTokens: usage.cachedInputTokens ?? 0,
-          });
-        } catch (err) {
-          if (isAbortError(err)) return;
-          error = err instanceof Error ? err.message : String(err);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const res = await raceWithAbort(
+              adapter.send(req, cand.provider, providerCfg, cand.model),
+              options.signal,
+            );
+            const { text, usage } = await raceWithAbort(
+              readResultTextAndUsage(res, options.signal),
+              options.signal,
+            );
+            passed = task.grade(text);
+            costUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
+              inputTokens: usage.inputTokens || Math.ceil(task.prompt.length / 4),
+              outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
+              cachedInputTokens: usage.cachedInputTokens ?? 0,
+            });
+            error = undefined;
+            break;
+          } catch (err) {
+            if (isAbortError(err)) return;
+            error = err instanceof Error ? err.message : String(err);
+            if (
+              attempt === 0 &&
+              err instanceof UpstreamError &&
+              err.status === 429
+            ) {
+              await sleepAbortable(
+                Math.min(err.retryAfterMs ?? 3_000, 10_000),
+                options.signal,
+              );
+              if (options.signal?.aborted) return;
+              continue;
+            }
+            break;
+          }
         }
         if (options.signal?.aborted) return;
         const latencyMs = Number((performance.now() - t0).toFixed(1));
@@ -870,43 +887,60 @@ export async function runBenchmarkSuite(
         let escalated = false;
         let decisionMs = 0;
 
-        try {
-          const plan = await raceWithAbort(engine.decide(req), options.signal);
-          tier = plan.decision.tier;
-          model = `${plan.decision.selectedProvider}/${plan.decision.selectedModel}${plan.decision.thinkingLevel ? `@${plan.decision.thinkingLevel}` : ""}`;
-          source = plan.decision.source;
-          selfHandled = plan.decision.selfHandled;
-          escalated = plan.decision.escalated;
-          decisionMs = plan.decision.decisionMs;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const plan = await raceWithAbort(engine.decide(req), options.signal);
+            tier = plan.decision.tier;
+            model = `${plan.decision.selectedProvider}/${plan.decision.selectedModel}${plan.decision.thinkingLevel ? `@${plan.decision.thinkingLevel}` : ""}`;
+            source = plan.decision.source;
+            selfHandled = plan.decision.selfHandled;
+            escalated = plan.decision.escalated;
+            decisionMs = plan.decision.decisionMs;
 
-          const exec = await raceWithAbort(
-            engine.executePlan(req, plan),
-            options.signal,
-          );
-          const { text, usage } = await raceWithAbort(
-            readResultTextAndUsage(exec.result, options.signal),
-            options.signal,
-          );
-          passed = task.grade(text);
-          tier = exec.decision.tier;
-          model = `${exec.decision.selectedProvider}/${exec.decision.selectedModel}${exec.decision.thinkingLevel ? `@${exec.decision.thinkingLevel}` : ""}`;
-          source = exec.decision.source;
-          selfHandled = exec.decision.selfHandled;
-          escalated = exec.decision.escalated;
-          decisionMs = exec.decision.decisionMs;
-          costUsd = estimateCostUsd(
-            effConfig,
-            exec.decision.selectedProvider,
-            exec.decision.selectedModel,
-            {
-              inputTokens: usage.inputTokens || exec.decision.estimatedInputTokens,
-              outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
-              cachedInputTokens: usage.cachedInputTokens ?? 0,
-            },
-          );
-        } catch (err) {
-          if (isAbortError(err)) return;
-          error = err instanceof Error ? err.message : String(err);
+            const exec = await raceWithAbort(
+              engine.executePlan(req, plan),
+              options.signal,
+            );
+            const { text, usage } = await raceWithAbort(
+              readResultTextAndUsage(exec.result, options.signal),
+              options.signal,
+            );
+            passed = task.grade(text);
+            tier = exec.decision.tier;
+            model = `${exec.decision.selectedProvider}/${exec.decision.selectedModel}${exec.decision.thinkingLevel ? `@${exec.decision.thinkingLevel}` : ""}`;
+            source = exec.decision.source;
+            selfHandled = exec.decision.selfHandled;
+            escalated = exec.decision.escalated;
+            decisionMs = exec.decision.decisionMs;
+            costUsd = estimateCostUsd(
+              effConfig,
+              exec.decision.selectedProvider,
+              exec.decision.selectedModel,
+              {
+                inputTokens: usage.inputTokens || exec.decision.estimatedInputTokens,
+                outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
+                cachedInputTokens: usage.cachedInputTokens ?? 0,
+              },
+            );
+            error = undefined;
+            break;
+          } catch (err) {
+            if (isAbortError(err)) return;
+            error = err instanceof Error ? err.message : String(err);
+            if (
+              attempt === 0 &&
+              err instanceof UpstreamError &&
+              err.status === 429
+            ) {
+              await sleepAbortable(
+                Math.min(err.retryAfterMs ?? 3_000, 10_000),
+                options.signal,
+              );
+              if (options.signal?.aborted) return;
+              continue;
+            }
+            break;
+          }
         }
 
         if (options.signal?.aborted) return;

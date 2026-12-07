@@ -99,6 +99,7 @@ import {
   discoverAcpAgentTemplates,
   doesCandidateSupportThinking,
   EXTRA_ACP_AGENT_PRESETS,
+  filterDiscoveredAcpModels,
   getEnabledBackendsCount,
   getWizardEnabledPool,
   getWizardStepsForSource,
@@ -3905,7 +3906,11 @@ export async function runControlCenterTui(opts?: {
         | "openai"
         | "anthropic"
         | "gemini";
-      const baseUrl = (vals.baseUrl ?? "").trim();
+      const rawBaseUrl = (vals.baseUrl ?? "").trim();
+      const baseUrl = rawBaseUrl
+        .replace(/\/+$/, "")
+        .replace(/\/(?:chat\/completions|messages)$/i, "");
+      const strippedEndpoint = baseUrl !== rawBaseUrl.replace(/\/+$/, "");
       const envKeyName = (vals.envKeyName ?? "").trim();
       const secret = (vals.secretValue ?? "").trim();
       const models = (vals.models ?? "")
@@ -3963,7 +3968,10 @@ export async function runControlCenterTui(opts?: {
         return;
       }
       if (!fromDashboard) {
-        setToast("success", `Saved custom provider '${id}' (press [S] to save)`);
+        setToast(
+          "success",
+          `Saved '${id}'${strippedEndpoint ? " (trimmed endpoint path from baseUrl)" : ""} (press [S] to save)`,
+        );
       }
       draw();
       return;
@@ -3975,7 +3983,11 @@ export async function runControlCenterTui(opts?: {
         | "openai"
         | "anthropic"
         | "gemini";
-      const baseUrl = (vals.baseUrl ?? "").trim();
+      const rawBaseUrl = (vals.baseUrl ?? "").trim();
+      const baseUrl = rawBaseUrl
+        .replace(/\/+$/, "")
+        .replace(/\/(?:chat\/completions|messages)$/i, "");
+      const strippedEndpoint = baseUrl !== rawBaseUrl.replace(/\/+$/, "");
       const envKeyName = (vals.envKeyName ?? "").trim();
       const secret = (vals.secretValue ?? "").trim();
       const rawModels = (vals.models ?? "")
@@ -4011,7 +4023,10 @@ export async function runControlCenterTui(opts?: {
         prov.enabled = true;
         state.wizard.dirty = true;
         state.modal = null;
-        setToast("success", `Updated provider '${prov.id}'`);
+        setToast(
+          "success",
+          `Updated provider '${prov.id}'${strippedEndpoint ? " (trimmed endpoint path from baseUrl)" : ""}`,
+        );
         draw();
         return;
       }
@@ -5239,13 +5254,32 @@ export async function runControlCenterTui(opts?: {
                 agent.probeNote = "Probe cancelled ([m] / [Enter] set models manually)";
                 setToast("info", `Cancelled probe for '${agent.id}'`);
               } else if (res.ok && res.models.length > 0) {
-                agent.models = res.models.map((m) => m.modelId);
+                const isQwenPaw =
+                  /qwenpaw|copaw/i.test(res.agentInfo?.name ?? "") ||
+                  /qwenpaw|copaw/i.test(agent.command) ||
+                  agent.id === "noc-cowork" ||
+                  agent.id === "gdeclaw" ||
+                  agent.id === "csio-codev" ||
+                  agent.id === "qwenpaw";
+                const filtered = filterDiscoveredAcpModels(res.models, {
+                  currentModelId: res.currentModelId,
+                  isQwenPaw,
+                });
+                agent.models = filtered;
                 agent.probed = true;
                 agent.enabled = true;
                 agent.availability = "bin";
-                agent.probeNote = `Probed ${res.models.length} model(s) in ${res.latencyMs}ms`;
+                agent.probeNote =
+                  filtered.length < res.models.length
+                    ? `Probed ${res.models.length} model(s), kept ${filtered.length} configured in ${res.latencyMs}ms`
+                    : `Probed ${res.models.length} model(s) in ${res.latencyMs}ms`;
                 w.dirty = true;
-                setToast("success", `${agent.id}: discovered ${res.models.length} model(s)`);
+                setToast(
+                  "success",
+                  filtered.length < res.models.length
+                    ? `${agent.id}: ${filtered.length} configured model(s) (${res.models.length} total)`
+                    : `${agent.id}: discovered ${res.models.length} model(s)`,
+                );
               } else if (res.ok) {
                 agent.probed = true;
                 agent.enabled = true;
@@ -5362,17 +5396,25 @@ export async function runControlCenterTui(opts?: {
             `Probing ${prov.id} & local servers...`,
             async (signal, setBusy) => {
               let customResultLine = "";
-              if (prov.type === "openai") {
+              if (prov.type === "openai" || prov.type === "anthropic") {
                 setBusy(`Probing ${prov.id}/models...`);
                 const keyVal = prov.envKeyName
                   ? state.envValues[prov.envKeyName] || process.env[prov.envKeyName] || ""
                   : "";
+                const probeHeaders =
+                  prov.type === "anthropic"
+                    ? { "anthropic-version": "2023-06-01", ...(prov.headers ?? {}) }
+                    : prov.headers;
                 const customRes = await probeOpenAICompatModels({
                   baseUrl: prov.baseUrl,
                   apiKey: keyVal,
-                  authHeader: prov.authHeader,
-                  authPrefix: prov.authPrefix,
-                  headers: prov.headers,
+                  authHeader:
+                    prov.authHeader ??
+                    (prov.type === "anthropic" ? "x-api-key" : undefined),
+                  authPrefix:
+                    prov.authPrefix ??
+                    (prov.type === "anthropic" ? "" : undefined),
+                  headers: probeHeaders,
                   queryParams: prov.queryParams,
                   timeoutMs: 4_000,
                   signal,
@@ -6078,14 +6120,21 @@ export async function runControlCenterTui(opts?: {
             `Probing ${prov.id}...`,
             async (signal, setBusy) => {
               const lines: string[] = [];
-              if (provType === "openai" && baseUrl) {
+              if ((provType === "openai" || provType === "anthropic") && baseUrl) {
                 setBusy(`Probing ${prov.id} /models...`);
+                const probeHeaders =
+                  provType === "anthropic"
+                    ? { "anthropic-version": "2023-06-01", ...(headers ?? {}) }
+                    : headers;
                 const res = await probeOpenAICompatModels({
                   baseUrl,
                   apiKey: keyVal,
-                  authHeader,
-                  authPrefix,
-                  headers,
+                  authHeader:
+                    authHeader ??
+                    (provType === "anthropic" ? "x-api-key" : undefined),
+                  authPrefix:
+                    authPrefix ?? (provType === "anthropic" ? "" : undefined),
+                  headers: probeHeaders,
                   queryParams,
                   timeoutMs: 4_000,
                   signal,

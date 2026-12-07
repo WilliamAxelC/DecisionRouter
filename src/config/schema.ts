@@ -33,6 +33,8 @@ export const ProviderConfigSchema = z.object({
   includeStreamUsage: z.boolean().default(true),
   supportsReasoningEffort: z.boolean().optional(),
   timeoutMs: z.number().int().positive().default(60000),
+  rateLimitPerMin: z.number().int().positive().optional(),
+  rpm: z.number().int().positive().optional(),
   headers: z.record(z.string()).default({}),
   models: z.record(ModelConfigSchema).default({}),
   acpProfiles: z.array(z.string()).default([]),

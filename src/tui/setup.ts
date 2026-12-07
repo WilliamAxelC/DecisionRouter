@@ -112,13 +112,14 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     id: "huawei-ascend",
     label: "Huawei Ascend API (models.ascend.huawei.com)",
     type: "openai",
-    baseUrl: "https://models.ascend.huawei.com/v1",
+    baseUrl: "http://models.ascend.huawei.com/v1",
     envKeyName: "HUAWEI_ASCEND_API_KEY",
     needsApiKey: true,
     defaultModels: [
-      { id: "DeepSeek-R1", tierHint: "high", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
-      { id: "DeepSeek-V3", tierHint: "medium", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
-      { id: "Qwen3-32B", tierHint: "low", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
+      { id: "qwen4-35b-a3b", tierHint: "low", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
+      { id: "qwen3.8-flash-next", tierHint: "medium", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
+      { id: "deepseek-v4.1-flash", tierHint: "high", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
+      { id: "glm-5.3-flash", tierHint: "medium", contextWindow: 131_072, inputPer1M: 0, cachedInputPer1M: 0, outputPer1M: 0 },
     ],
   },
   {

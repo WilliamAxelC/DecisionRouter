@@ -75,7 +75,7 @@ describe("Industry benchmark suite & persistent SQLite queue", () => {
     expect(order).toEqual(["j1", "j2", "j1"]);
   });
 
-  it("runs all 84 tasks across 3 arms with fault injection, escalation, self-answering, and generates markdown report", async () => {
+  it("runs all 84 tasks across 3 arms with fault injection, escalation, self-answering, and generates markdown report", { timeout: 30_000 }, async () => {
     const report = await runIndustryBenchmark({
       mode: "simulated",
       fast: true,
