@@ -176,7 +176,7 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     expect(routerOnly.arms.decisionRouter!.completed).toBe(8);
     expect(routerOnly.routingAudit).toBeDefined();
 
-    // 3. ab-compare (balanced = 16 tasks * 3 arms = 48 units)
+    // 3. ab-compare (balanced = 16 tasks * 4 arms [Router + Light + Medium + Smart] = 64 units)
     const abEvents: BenchmarkProgressEvent[] = [];
     const abReport = await runBenchmarkSuite({
       config: cfg,
@@ -189,24 +189,43 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     expect(abReport.cancelled).toBe(false);
     expect(abReport.taskCount).toBe(16);
     expect(abReport.arms.decisionRouter?.completed).toBe(16);
+    expect(abReport.arms.decisionRouter?.p50LatencyMs).toBeGreaterThanOrEqual(0);
+    expect(abReport.arms.decisionRouter?.p50CostPerTaskUsd).toBeGreaterThan(0);
+    expect(abReport.arms.decisionRouter?.byBand.trivial.p50LatencyMs).toBeGreaterThanOrEqual(0);
+    expect(abReport.arms.decisionRouter?.byBand.frontier.p50CostUsd).toBeGreaterThan(0);
     expect(abReport.arms.lightOnly?.accuracyPct).toBe(50);
+    expect(abReport.arms.mediumOnly?.accuracyPct).toBe(75);
     expect(abReport.arms.smartOnly?.accuracyPct).toBe(100);
     expect(abReport.comparisons).toBeDefined();
+    expect(abReport.comparisons!.vsLight).toBeDefined();
+    expect(abReport.comparisons!.vsMedium).toBeDefined();
+    expect(abReport.comparisons!.vsSmart).toBeDefined();
     expect(abReport.comparisons!.accuracyRetentionVsSmartPct).toBeGreaterThan(0);
+    expect(abReport.theoreticalRouter?.oracle).toBeDefined();
+    expect(abReport.theoreticalRouter?.oracle?.accuracyPct).toBe(100);
+    expect(abReport.theoreticalRouter?.oracle?.totalCostUsd).toBeLessThan(
+      abReport.arms.smartOnly!.estimatedCostUsd,
+    );
+    expect(abReport.theoreticalRouter?.idealTier).toBeDefined();
+    expect(abReport.theoreticalRouter?.decisionOverhead.classifierProvider).toBe("heuristic");
     expect(abEvents.at(-1)).toMatchObject({
       phase: "summarize",
-      completed: 48,
-      total: 48,
+      completed: 64,
+      total: 64,
     });
 
     const txt = formatBenchmarkReport(abReport);
     expect(txt).toContain("DecisionRouter Benchmark (balanced | ab-compare | 16 tasks)");
     expect(txt).toContain("Execution Arms:");
-    expect(txt).toContain("Comparisons:");
+    expect(txt).toContain("vs Medium");
+    expect(txt).toContain("Theoretical Router & Overhead:");
 
     const md = formatBenchmarkMarkdown(abReport);
     expect(md).toContain("# DecisionRouter Benchmark Report");
     expect(md).toContain("## Execution Arms");
+    expect(md).toContain("## Per-Band Breakdown");
+    expect(md).toContain("## Theoretical Router & Decision Overhead");
+    expect(md).toContain("Tier Confusion Matrix");
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-bench-suite-"));
     tempDirs.push(dir);
@@ -214,6 +233,92 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     expect(fs.existsSync(saved.markdownPath)).toBe(true);
     expect(fs.existsSync(saved.jsonPath)).toBe(true);
     expect(JSON.parse(fs.readFileSync(saved.jsonPath, "utf8")).runId).toBe(abReport.runId);
+  });
+
+  it("runs model-compare head-to-head across multiple models with leaderboard, pairwise matrix, medians, and oracle", async () => {
+    const baseUrl = await startMockOpenAIServer();
+    const cfg = RouterConfigSchema.parse({
+      providers: {
+        mock: {
+          type: "openai",
+          baseUrl,
+          apiKey: "test-key",
+          models: {
+            "light-model": { inputPer1M: 0.1, outputPer1M: 0.4 },
+            "mid-model": { inputPer1M: 1.0, outputPer1M: 3.0 },
+            "smart-model": { inputPer1M: 10.0, outputPer1M: 30.0 },
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "mock", model: "light-model" }],
+        standard: [{ provider: "mock", model: "mid-model" }],
+        complex: [{ provider: "mock", model: "mid-model" }],
+        frontier: [{ provider: "mock", model: "smart-model" }],
+      },
+    });
+
+    const h2hEvents: BenchmarkProgressEvent[] = [];
+    const h2h = await runBenchmarkSuite({
+      config: cfg,
+      preset: "balanced",
+      mode: "model-compare",
+      compareModels: [
+        { provider: "mock", model: "light-model" },
+        { provider: "mock", model: "mid-model" },
+        { provider: "mock", model: "smart-model" },
+      ],
+      concurrency: 3,
+      skipPreflight: true,
+      onProgress: (ev) => h2hEvents.push(ev),
+    });
+
+    expect(h2h.cancelled).toBe(false);
+    expect(h2h.arms.models).toHaveLength(3);
+    for (const m of h2h.arms.models!) {
+      expect(m.p50LatencyMs).toBeGreaterThanOrEqual(0);
+      expect(m.p50CostPerTaskUsd).toBeGreaterThan(0);
+      expect(m.byBand.trivial.p50LatencyMs).toBeGreaterThanOrEqual(0);
+      expect(m.byBand.frontier.p50CostUsd).toBeGreaterThan(0);
+      expect(m.effectiveAccuracyPct).toBe(m.accuracyPct);
+    }
+
+    expect(h2h.headToHead).toBeDefined();
+    expect(h2h.headToHead!.modelsCompared).toBe(3);
+    expect(h2h.headToHead!.leaderboard).toHaveLength(3);
+    expect(h2h.headToHead!.leaderboard[0].modelKey).toBe("mock/smart-model");
+    expect(h2h.headToHead!.leaderboard[0].accuracyPct).toBe(100);
+    expect(h2h.headToHead!.leaderboard[0].badges).toContain("Best Accuracy");
+    const lightRow = h2h.headToHead!.leaderboard.find((r) => r.modelKey === "mock/light-model")!;
+    expect(lightRow.accuracyPct).toBe(50);
+    expect(lightRow.badges).toContain("Cheapest");
+
+    expect(h2h.headToHead!.pairwise).toHaveLength(3);
+    const smartVsLight = h2h.headToHead!.pairwise.find(
+      (p) => p.modelA === "mock/smart-model" && p.modelB === "mock/light-model",
+    )!;
+    expect(smartVsLight.sharedValid).toBe(16);
+    expect(smartVsLight.aWins).toBe(8);
+    expect(smartVsLight.bWins).toBe(0);
+    expect(smartVsLight.bothPass).toBe(8);
+
+    expect(h2h.theoreticalRouter?.oracle?.accuracyPct).toBe(100);
+    const smartArm = h2h.arms.models!.find((m) => m.modelKey === "mock/smart-model")!;
+    expect(h2h.theoreticalRouter!.oracle!.totalCostUsd).toBeLessThan(smartArm.estimatedCostUsd);
+
+    expect(h2hEvents.at(-1)).toMatchObject({
+      phase: "summarize",
+      completed: 48,
+      total: 48,
+    });
+
+    const txt = formatBenchmarkReport(h2h);
+    expect(txt).toContain("Head-to-Head Leaderboard (3 models):");
+    expect(txt).toContain("Pairwise Head-to-Head:");
+
+    const md = formatBenchmarkMarkdown(h2h);
+    expect(md).toContain("## Head-to-Head Leaderboard");
+    expect(md).toContain("### Pairwise Model Comparison");
   });
 
   it("supports AbortSignal cancellation mid-run without hanging", async () => {

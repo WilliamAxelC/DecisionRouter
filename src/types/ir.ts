@@ -123,6 +123,7 @@ export interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens?: number;
+  thinkingTokens?: number;
 }
 
 export type CanonicalStopReason =

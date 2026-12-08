@@ -777,7 +777,7 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
       submitLabel: "Run",
       fields: [
         { key: "preset", label: "Preset", kind: "enum", options: ["fast", "balanced", "complete"], value: "fast" },
-        { key: "mode", label: "Eval Mode", kind: "enum", options: ["router-only", "ab-compare", "routing-only"], value: "ab-compare" },
+        { key: "mode", label: "Eval Mode", kind: "enum", options: ["router-only", "ab-compare", "model-compare", "routing-only"], value: "ab-compare" },
         { key: "profile", label: "Profile", kind: "enum", options: ["auto", "auto:quality"], value: "auto:quality" },
         { key: "classifier", label: "Classifier", kind: "enum", options: ["configured", "heuristic-only"], value: "configured" },
         { key: "concurrency", label: "Parallel", kind: "enum", options: ["1", "2", "4"], value: "2" },
@@ -998,5 +998,30 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
     expect(narrowPlain).toContain("frn-08");
     expect(narrowPlain).toContain("req_tail_marker_9981");
     expect(narrowPlain).toContain("e: export .md/.json");
+
+    // Head-to-head model checklist modal fits strictly within 80x24 and 120x36
+    state.modal = {
+      kind: "checklist",
+      id: "benchmark-model-compare-select",
+      title: "Head-to-Head Model Selection",
+      subtitle: "Toggle models to compare (Space), [a] add provider/model, Enter to run:",
+      items: [
+        { label: "gemini/gemini-2.5-flash", hint: "gemini", value: "gemini/gemini-2.5-flash", checked: true },
+        { label: "openai/gpt-4.1-mini", hint: "openai", value: "openai/gpt-4.1-mini", checked: true },
+      ],
+      selectedIndex: 0,
+      allowAddCustom: true,
+    };
+    for (const { cols, rows } of [
+      { cols: 80, rows: 24 },
+      { cols: 120, rows: 36 },
+    ]) {
+      const f = renderTuiFrame(state, cols, rows);
+      expect(f.length).toBeLessThanOrEqual(rows);
+      for (const line of f) expect(visibleLength(line)).toBeLessThanOrEqual(cols);
+      const t = f.map(stripAnsi).join("\n");
+      expect(t).toContain("Head-to-Head Model Selection");
+      expect(t).toContain("gemini/gemini-2.5-flash");
+    }
   });
 });

@@ -11,6 +11,7 @@ import {
 import { AutoCalibrator } from "./router/auto-calibrator.js";
 import {
   formatBenchmarkReport,
+  parseCandidateKey,
   runBenchmarkSuite,
   saveBenchmarkReportFiles,
   type BenchmarkEvalMode,
@@ -112,7 +113,7 @@ Usage:
   decision-router logs [--config path] [--lines 50] [--follow|-f]
   decision-router setup [--config config.yaml] [--non-interactive] [--preset hybrid-3tier|local-cloud|multi-api|acp-3tier|gemini-free|custom]
   decision-router calibrate [--config path] [--profile auto|all] [--concurrency 2] [--no-classifier] [--skip-preflight] [--dry-run] [--reset] [--json]
-  decision-router benchmark [--config path] [--preset fast|balanced|complete] [--mode router-only|ab-compare|routing-only] [--profile auto] [--concurrency 2] [--no-classifier] [--skip-preflight] [--save|--no-save] [--json]
+  decision-router benchmark [--config path] [--preset fast|balanced|complete] [--mode router-only|ab-compare|model-compare|routing-only] [--models p/m1,p/m2] [--profile auto] [--concurrency 2] [--no-classifier] [--skip-preflight] [--save|--no-save] [--json]
   decision-router probe-acp [preset|command|--all] [--args "..."] [--working-dir path] [--secret-dir path] [--cwd path] [--runtime-provider openai-env] [--timeout ms] [--json]
   decision-router export [--config path] [--format bundle|json|md|csv] [--hours 24] [--limit 200] [--out path] [--json]
   decision-router stats [--hours 24] [--db path] [--config path]
@@ -365,13 +366,26 @@ async function main() {
       process.exit(1);
     }
     const rawMode = (flags.mode ?? "router-only").trim();
-    if (rawMode !== "router-only" && rawMode !== "ab-compare" && rawMode !== "routing-only") {
-      console.error(`Error: invalid --mode '${rawMode}'. Expected router-only, ab-compare, or routing-only.`);
+    if (
+      rawMode !== "router-only" &&
+      rawMode !== "ab-compare" &&
+      rawMode !== "routing-only" &&
+      rawMode !== "model-compare"
+    ) {
+      console.error(
+        `Error: invalid --mode '${rawMode}'. Expected router-only, ab-compare, model-compare, or routing-only.`,
+      );
       process.exit(1);
     }
     const preset: BenchmarkPreset = rawPreset;
     const mode: BenchmarkEvalMode = rawMode;
     const loaded = loadConfig(flags.config);
+    const compareModels = flags.models
+      ? flags.models
+          .split(",")
+          .map((s) => parseCandidateKey(s))
+          .filter((c): c is NonNullable<typeof c> => Boolean(c))
+      : undefined;
     const parsedConc = flags.concurrency ? Number(flags.concurrency) : 2;
     const shouldSave =
       flags["no-save"] !== "true" && (flags.save === "true" || flags.json !== "true");
@@ -394,6 +408,7 @@ async function main() {
         useClassifier: flags["no-classifier"] !== "true",
         concurrency: Number.isFinite(parsedConc) && parsedConc > 0 ? parsedConc : 2,
         skipPreflight: flags["skip-preflight"] === "true",
+        ...(compareModels && compareModels.length > 0 ? { compareModels } : {}),
         signal: ac.signal,
         onProgress:
           flags.json === "true"
@@ -418,7 +433,10 @@ async function main() {
 
       const saved =
         shouldSave &&
-        (report.arms.decisionRouter || report.routingAudit || report.preflight)
+        (report.arms.decisionRouter ||
+          (report.arms.models && report.arms.models.length > 0) ||
+          report.routingAudit ||
+          report.preflight)
           ? saveBenchmarkReportFiles(report, path.dirname(loaded.configPath))
           : undefined;
 

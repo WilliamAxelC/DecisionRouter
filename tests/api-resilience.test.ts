@@ -3,7 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config/loader.js";
+import { loadConfig, resolveModelPricing } from "../src/config/loader.js";
 import { ProviderConfigSchema, RouterConfigSchema } from "../src/config/schema.js";
 import { AnthropicAdapter } from "../src/providers/anthropic-adapter.js";
 import {
@@ -623,5 +623,106 @@ rl.on("line", (line) => {
     expect(preflight.allUnreachable).toBe(false);
     expect(preflight.results.find((r) => r.provider === "api-flaky")?.attempts).toBe(3);
     expect(preflight.results.find((r) => r.provider === "acp-flaky")?.attempts).toBe(2);
+  });
+
+  it("cools down classifier buckets after timeout/network errors and resolves case-insensitive/namespaced pricing", async () => {
+    // 1. Slow/hanging OpenAI-compat classifier times out once and enters transient cooldown
+    let hits = 0;
+    const slowUrl = await new Promise<string>((resolve) => {
+      const s = http.createServer((_req, res) => {
+        hits += 1;
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end("{}");
+          }
+        }, 600);
+      });
+      serversToClose.push(s);
+      s.listen(0, "127.0.0.1", () =>
+        resolve(`http://127.0.0.1:${(s.address() as { port: number }).port}/v1`),
+      );
+    });
+
+    const classifier = new GeminiDecisionClassifier();
+    const dmCfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "openai",
+        baseUrl: slowUrl,
+        apiKeys: ["clf-timeout-key"],
+        models: [{ id: "clf-timeout-m", rpm: 600, rpd: 10000 }],
+        timeoutMs: 120,
+      },
+    }).decisionModel;
+    const features = extractFeatures(SAMPLE_REQ, 1800);
+
+    const t0 = performance.now();
+    const r1 = await classifier.classify(features, "auto", dmCfg);
+    const firstMs = performance.now() - t0;
+    expect(r1).toBeNull();
+    expect(hits).toBe(1);
+    expect(firstMs).toBeGreaterThanOrEqual(90);
+
+    // Second immediate call must skip via cooldown without hitting server or burning timeoutMs again
+    const t1 = performance.now();
+    const r2 = await classifier.classify(features, "auto", dmCfg);
+    const secondMs = performance.now() - t1;
+    expect(r2).toBeNull();
+    expect(hits).toBe(1);
+    expect(secondMs).toBeLessThan(80);
+    expect(classifier.getLastError()?.message).toContain("clf-timeout-m");
+
+    // 2. Pricing provenance + case-insensitive / namespace-prefix stripping
+    const priceCfg = RouterConfigSchema.parse({
+      providers: {
+        gw: {
+          type: "openai",
+          baseUrl: "https://example.com/v1",
+          apiKey: "k",
+          models: {
+            "gw:DeepSeek-V4-Flash-vip": {},
+            "gw:Qwen3.8": {},
+            "custom-priced": { inputPer1M: 0.5, outputPer1M: 2.0 },
+            "mystery-model": {},
+          },
+        },
+        "free-tier": {
+          type: "openai",
+          baseUrl: "https://example.com/v1",
+          apiKey: "k",
+          models: { "qwen4-35b-a3b": {} },
+        },
+        ollama: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          models: { "llama3.3:70b": {} },
+        },
+      },
+    });
+
+    expect(resolveModelPricing(priceCfg, "gw", "gw:DeepSeek-V4-Flash-vip")).toMatchObject({
+      source: "builtin",
+      pricing: { inputPer1M: 0.14, outputPer1M: 0.5 },
+    });
+    expect(resolveModelPricing(priceCfg, "gw", "gw:Qwen3.8")).toMatchObject({
+      source: "builtin",
+      pricing: { inputPer1M: 0.4, outputPer1M: 1.2 },
+    });
+    expect(resolveModelPricing(priceCfg, "free-tier", "qwen4-35b-a3b")).toMatchObject({
+      source: "builtin",
+      pricing: { inputPer1M: 0.2, outputPer1M: 0.6 },
+    });
+    expect(resolveModelPricing(priceCfg, "gw", "custom-priced")).toMatchObject({
+      source: "configured",
+      pricing: { inputPer1M: 0.5, outputPer1M: 2.0 },
+    });
+    expect(resolveModelPricing(priceCfg, "ollama", "llama3.3:70b")).toMatchObject({
+      source: "local_free",
+      pricing: { inputPer1M: 0, outputPer1M: 0 },
+    });
+    expect(resolveModelPricing(priceCfg, "gw", "mystery-model")).toMatchObject({
+      source: "fallback_default",
+      pricing: { inputPer1M: 1.0, outputPer1M: 4.0 },
+    });
   });
 });

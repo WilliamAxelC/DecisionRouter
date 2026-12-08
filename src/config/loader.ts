@@ -160,6 +160,8 @@ const DEFAULT_PRICING: Record<string, ModelPricing> = {
   "deepseek-reasoner": { inputPer1M: 0.55, cachedInputPer1M: 0.14, outputPer1M: 2.19 },
   "deepseek-v4-flash": { inputPer1M: 0.14, cachedInputPer1M: 0.035, outputPer1M: 0.5 },
   "qwen-3.8": { inputPer1M: 0.4, cachedInputPer1M: 0.1, outputPer1M: 1.2 },
+  "qwen3.8": { inputPer1M: 0.4, cachedInputPer1M: 0.1, outputPer1M: 1.2 },
+  "qwen4-35b": { inputPer1M: 0.2, cachedInputPer1M: 0.05, outputPer1M: 0.6 },
   "qwen-plus": { inputPer1M: 0.4, cachedInputPer1M: 0.1, outputPer1M: 1.2 },
   "qwen-max": { inputPer1M: 1.6, cachedInputPer1M: 0.4, outputPer1M: 6.4 },
 };
@@ -170,13 +172,19 @@ const ZERO_PRICING: ModelPricing = {
   outputPer1M: 0,
 };
 
-export function getModelPricing(
+export type PricingSource =
+  | "configured"
+  | "builtin"
+  | "local_free"
+  | "fallback_default";
+
+export function resolveModelPricing(
   config: RouterConfig,
   provider: string,
   model: string,
-): ModelPricing {
+): { pricing: ModelPricing; source: PricingSource } {
   if (provider === "decision-model") {
-    return ZERO_PRICING;
+    return { pricing: ZERO_PRICING, source: "builtin" };
   }
   const modelCfg = config.providers[provider]?.models[model];
   if (
@@ -185,25 +193,48 @@ export function getModelPricing(
   ) {
     const inputPer1M = modelCfg.inputPer1M ?? 0;
     return {
-      inputPer1M,
-      cachedInputPer1M: modelCfg.cachedInputPer1M ?? inputPer1M * 0.25,
-      outputPer1M: modelCfg.outputPer1M ?? 0,
+      pricing: {
+        inputPer1M,
+        cachedInputPer1M: modelCfg.cachedInputPer1M ?? inputPer1M * 0.25,
+        outputPer1M: modelCfg.outputPer1M ?? 0,
+      },
+      source: "configured",
     };
   }
 
-  // Exact or prefix match in built-in pricing table
-  if (DEFAULT_PRICING[model]) {
-    return DEFAULT_PRICING[model];
+  // Case-insensitive + namespace-prefix-stripped match against built-in pricing table
+  const lower = model.trim().toLowerCase();
+  const colonIdx = lower.indexOf(":");
+  const stripped = colonIdx >= 0 ? lower.slice(colonIdx + 1) : lower;
+  const candidates = stripped !== lower ? [lower, stripped] : [lower];
+
+  for (const cand of candidates) {
+    if (DEFAULT_PRICING[cand]) {
+      return { pricing: DEFAULT_PRICING[cand], source: "builtin" };
+    }
   }
-  for (const [key, pricing] of Object.entries(DEFAULT_PRICING)) {
-    if (model.startsWith(key)) {
-      return pricing;
+  for (const cand of candidates) {
+    for (const [key, pricing] of Object.entries(DEFAULT_PRICING)) {
+      if (cand.startsWith(key)) {
+        return { pricing, source: "builtin" };
+      }
     }
   }
   if (/^(?:ollama|lmstudio|local|vllm|llamacpp)$/i.test(provider)) {
-    return ZERO_PRICING;
+    return { pricing: ZERO_PRICING, source: "local_free" };
   }
-  return { inputPer1M: 1.0, cachedInputPer1M: 0.25, outputPer1M: 4.0 };
+  return {
+    pricing: { inputPer1M: 1.0, cachedInputPer1M: 0.25, outputPer1M: 4.0 },
+    source: "fallback_default",
+  };
+}
+
+export function getModelPricing(
+  config: RouterConfig,
+  provider: string,
+  model: string,
+): ModelPricing {
+  return resolveModelPricing(config, provider, model).pricing;
 }
 
 export function estimateCostUsd(

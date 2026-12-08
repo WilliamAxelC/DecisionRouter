@@ -3,7 +3,7 @@
 ## Last updated
 - Date: 2026-12-08
 - Agent/model: Antigravity
-- Branch @ commit: `main` (full-width wrapping TUI details/report modals, `wrapAnsi` line wrapping, widened dashboard modal, deferred benchmark/calibration infra recovery passes, `401`/`403`/`404` candidate failover, matched-task comparisons, and unified bounded retries)
+- Branch @ commit: `main` (multi-model head-to-head `model-compare` mode, Light/Medium/Smart `ab-compare`, per-band median latency & cost, theoretical/oracle router cost, classifier timeout cooldowns, pricing provenance, full-width wrapping TUI details/report modals, and unified bounded retries)
 
 ## Current state
 - **Report & Diagnostic Exporting (`src/utils/report-export.ts`, `src/tui/app.ts`, `src/server.ts`, `src/dashboard/ui.ts`, `src/cli.ts`)**:
@@ -12,9 +12,9 @@
   - CLI `decision-router export [--format bundle|json|md|csv] [--hours 24] [--limit 200] [--out path]` generates redacted debug bundles or streams JSON/Markdown/CSV.
 - **Non-Blocking Calibration & Benchmark Suite (`src/tui/app.ts`, `src/router/calibration-suite.ts`, `src/router/benchmark-suite.ts`, `src/cli.ts`)**:
   - 20-probe active calibration (`[c]` on Dashboard and after Setup Step 5) runs asynchronously in the background without freezing the TUI (`modalLock` unused), showing live phase, progress bar, pass/fail/error counts, current item, and recent events on Dashboard (`80x24` & `120x36`), in the status bar across all `[1-6]` tabs, and inside `[v]` full-width wrapping details modal (`wrapAnsi`, `cols - 4` width, `Up`/`Down`/`PgUp`/`PgDn`/`Home`/`End` scroll, up to `40` retained events & `200`-char error excerpts); supports `[K]` `AbortSignal` cancellation without writing partial thresholds to SQLite and `[X]` dismiss after completion.
-  - Built-in 32-task stratified Benchmark Suite supports `fast` (8 tasks), `balanced` (16 tasks), and `complete` (32 tasks) presets across `router-only`, `ab-compare`, and `routing-only` modes with configurable profile, classifier toggle, concurrency, and `data/benchmarks/` JSON/Markdown artifact saving (`[b]` in TUI Dashboard or `decision-router benchmark` / `pnpm benchmark`).
+  - Built-in 32-task stratified Benchmark Suite supports `fast` (8 tasks), `balanced` (16 tasks), and `complete` (32 tasks) presets round-robin interleaved across difficulty bands, across `router-only`, `ab-compare` (Light + Medium + Smart baselines), `model-compare` (multi-model head-to-head leaderboard & pairwise matrix via `--models` CLI or TUI checklist), and `routing-only` modes with configurable profile, classifier toggle, concurrency, and `data/benchmarks/` JSON/Markdown artifact saving (`[b]` in TUI Dashboard or `decision-router benchmark` / `pnpm benchmark`).
   - Shared preflight health check (`src/router/preflight.ts`) serializes single-profile ACP probes (`60s` timeout), retries transient failures (`408`/`429`/`5xx`/network/stream/empty-response) with exponential backoff across both HTTP APIs and ACP models, and verifies non-empty responses before calibration (`[c]`) or benchmark (`[b]`) (`--skip-preflight` flag supported on CLI).
-  - Benchmark & calibration suites (`src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`, `src/tui/app.ts`) retry transient & unexpected `401`/`403` hiccups in-place, run up to `2` sequential deferred end-of-arm/probe recovery passes (`maxRecoveryPasses`, `recoveryDelayMs`, anti-stall `isPermanentQuotaOrAuthError` guard, live `[retry]` TUI updates), compute matched-task comparisons (`matchedTasksVsLight`, `matchedTasksVsSmart`) so partial infra failures never skew deltas, separate `infraErrors` from `taskFailures`, return `accuracyPct: null` (`n/a (no valid runs)`) when `validTasks === 0`, and capture `DecisionEngine.executePlan` routing audit (`sourceCounts`, `decisionMs`) even when upstream execution fails.
+  - Benchmark reports surface overall & per-band median (`p50`) latency and per-task cost, `latencyBreakdownMs` (`decision`/`upstream`/`retryOverhead`), `byModel` routing breakdown, matched-task pair comparisons (`vsLight`/`vsMedium`/`vsSmart`), zero-extra-call `theoreticalRouter` (**Empirical Oracle**, **Ideal-Tier Router**, and **Classifier Overhead**), `routingAudit` initial-tier accuracy + 4×4 confusion matrix + `classifierLastError`, `runMeta.warnings` (classifier fallback, default `$1/$4` pricing via `resolveModelPricing`, single-profile ACP queueing), failure `actualSnippet`s, and JSON `taskRecords`; both benchmark and calibration accumulate recovery-pass latency/cost rather than overwriting and surface live `[retry]` updates cleanly.
 - **5-Step Interactive Setup Wizard & Custom API Options (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/config/editor.ts`, `src/tui/setup.ts`)**:
   - First run or `pnpm setup` opens the standalone 5-step wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`); `pnpm ui` / `decision-router` opens the full 6-tab Control Center (`Dashboard`, `Setup`, `Settings`, `Models`, `Keys`, `Logs`).
   - Explicit `[+]` Add Custom actions exist at top of Step 2a ACP, Step 2b APIs, `[4] Models -> Providers`, `[5] Keys`, and `[a]` on `[1] Dashboard`.
@@ -46,11 +46,11 @@
 - Non-interactive Setup: `pnpm setup -- --non-interactive --preset gemini-free`
 - Daemon lifecycle: `pnpm cli start --daemon`, `pnpm status`, `pnpm logs`, `pnpm restart`, `pnpm stop`
 - Active calibration: `pnpm calibrate` (or `pnpm cli calibrate --profile all --dry-run`)
-- Benchmark suite: `pnpm benchmark -- --preset fast --mode router-only` (or `--preset complete --mode ab-compare`, `--mode routing-only`)
+- Benchmark suite: `pnpm benchmark -- --preset fast --mode router-only` (or `--mode ab-compare`, `--mode model-compare --models provider/m1,provider/m2`, `--mode routing-only`)
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
 - Export debug bundle: `pnpm cli export` (or `--format json|md|csv --out path`)
 - Standalone ACP model probe: `decision-router probe-acp qwenpaw` (or `kimi`, `kiro-cli`, `--all`, `--runtime-provider openai-env`, `--json`)
-- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-08)
+- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-08: `tsc --noEmit -p tsconfig.bench.json`, `tsc` -> `dist/`, `16/16` files / `96/96` tests passing in `14.31s`)
 
 ## Gotchas
 - Windows `Scripts\qwenpaw.exe` / `Scripts\copaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` (with optional `acpPythonBootstrap`) and requires `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
