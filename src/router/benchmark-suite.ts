@@ -37,6 +37,13 @@ import {
 } from "./calibration-suite.js";
 import { DecisionEngine } from "./engine.js";
 import {
+  classifyDecisionEndpointKind,
+  computeGeminiApiProjection,
+  isLiveClassifierSource,
+  type ClassifierEndpointKind,
+  type GeminiApiLatencyProjection,
+} from "./classifier-metrics.js";
+import {
   buildModelExecutionLanes,
   isSingleProfileAcpProvider,
 } from "./lane-scheduler.js";
@@ -114,6 +121,8 @@ export interface RunBenchmarkSuiteOptions {
   recoveryDelayMs?: number;
   /** Optional explicit candidate list for `model-compare` head-to-head mode. */
   compareModels?: CandidateRef[];
+  /** Optional override for Gemini API reference decision latency (ms) in projections. */
+  geminiReferenceDecisionMs?: number;
   signal?: AbortSignal;
   onProgress?: (ev: BenchmarkProgressEvent) => void;
 }
@@ -251,11 +260,21 @@ export interface TheoreticalRouterSummary {
   decisionOverhead: {
     classifierProvider: string;
     classifierModel: string;
+    endpointKind?: ClassifierEndpointKind;
     classifiedCalls: number;
     heuristicFallbacks: number;
     estimatedCostUsd: number;
     avgDecisionMs: number;
     p50DecisionMs: number;
+    p95DecisionMs?: number;
+    totalDecisionMs?: number;
+    classifiedAvgMs?: number;
+    classifiedP50Ms?: number;
+    classifiedP95Ms?: number;
+    classifiedMinMs?: number;
+    classifiedMaxMs?: number;
+    decisionLatencySharePct?: number;
+    geminiApiProjection?: GeminiApiLatencyProjection;
   };
 }
 
@@ -1203,26 +1222,105 @@ function buildTheoreticalRouterSummary(opts: {
   lightRecords?: ArmTaskRecord[];
   mediumRecords?: ArmTaskRecord[];
   smartRecords?: ArmTaskRecord[];
+  geminiReferenceDecisionMs?: number;
+  isRoutingOnly?: boolean;
 }): TheoreticalRouterSummary {
-  const { effConfig, tasks, routerRecords, candidateArms, lightRecords, mediumRecords, smartRecords } =
-    opts;
+  const {
+    effConfig,
+    tasks,
+    routerRecords,
+    candidateArms,
+    lightRecords,
+    mediumRecords,
+    smartRecords,
+    geminiReferenceDecisionMs,
+    isRoutingOnly,
+  } = opts;
 
-  // 1. Classifier decision overhead
+  // 1. Classifier decision overhead & Gemini API latency projection
   const clfProv = effConfig.decisionModel.provider;
   const clfModel = effConfig.decisionModel.models[0]?.id ?? clfProv;
+  const endpointKind = classifyDecisionEndpointKind(
+    clfProv,
+    effConfig.decisionModel.baseUrl,
+  );
   let classifiedCalls = 0;
   let heuristicFallbacks = 0;
   const decLatencies: number[] = [];
+  const classifiedLatencies: number[] = [];
   for (const r of routerRecords) {
     decLatencies.push(r.decisionMs);
     const src = r.initialSource ?? r.decisionSource;
-    if (src === "heuristic") heuristicFallbacks += 1;
-    else if (src !== "cache" && src !== "direct") classifiedCalls += 1;
+    if (src === "heuristic") {
+      heuristicFallbacks += 1;
+    } else if (isLiveClassifierSource(src)) {
+      classifiedCalls += 1;
+      classifiedLatencies.push(r.decisionMs);
+    }
   }
+  const totalDecisionMs = Number(
+    decLatencies.reduce((a, b) => a + b, 0).toFixed(1),
+  );
   const avgDec =
     decLatencies.length > 0
-      ? Number((decLatencies.reduce((a, b) => a + b, 0) / decLatencies.length).toFixed(2))
+      ? Number((totalDecisionMs / decLatencies.length).toFixed(2))
       : 0;
+  const p95Dec = percentile(decLatencies, 95, 2);
+  const classifiedAvgMs =
+    classifiedLatencies.length > 0
+      ? Number(
+          (
+            classifiedLatencies.reduce((a, b) => a + b, 0) /
+            classifiedLatencies.length
+          ).toFixed(2),
+        )
+      : undefined;
+  const classifiedP50Ms =
+    classifiedLatencies.length > 0
+      ? percentile(classifiedLatencies, 50, 2)
+      : undefined;
+  const classifiedP95Ms =
+    classifiedLatencies.length > 0
+      ? percentile(classifiedLatencies, 95, 2)
+      : undefined;
+  const classifiedMinMs =
+    classifiedLatencies.length > 0
+      ? Number(Math.min(...classifiedLatencies).toFixed(2))
+      : undefined;
+  const classifiedMaxMs =
+    classifiedLatencies.length > 0
+      ? Number(Math.max(...classifiedLatencies).toFixed(2))
+      : undefined;
+
+  const validRouter = !isRoutingOnly
+    ? routerRecords.filter((r) => !r.error)
+    : [];
+  const decisionLatencySharePct = (() => {
+    if (validRouter.length === 0) return undefined;
+    const totalValidLat = validRouter.reduce((s, r) => s + r.latencyMs, 0);
+    const sumValidDec = validRouter.reduce((s, r) => s + r.decisionMs, 0);
+    return totalValidLat > 0
+      ? Number(((sumValidDec / totalValidLat) * 100).toFixed(1))
+      : 0;
+  })();
+
+  const geminiApiProjection = computeGeminiApiProjection({
+    endpointKind,
+    classifiedLatenciesMs: classifiedLatencies,
+    ...(validRouter.length > 0
+      ? {
+          routerValidRecords: validRouter.map((r) => ({
+            latencyMs: r.latencyMs,
+            decisionMs: r.decisionMs,
+            isLiveClassifier: isLiveClassifierSource(
+              r.initialSource ?? r.decisionSource,
+            ),
+          })),
+        }
+      : {}),
+    referenceLatencyMs: geminiReferenceDecisionMs,
+  });
+
   const clfPricing =
     clfProv === "heuristic"
       ? { inputPer1M: 0, outputPer1M: 0 }
@@ -1397,11 +1495,21 @@ function buildTheoreticalRouterSummary(opts: {
     decisionOverhead: {
       classifierProvider: clfProv,
       classifierModel: clfModel,
+      endpointKind,
       classifiedCalls,
       heuristicFallbacks,
       estimatedCostUsd: decisionCostUsd,
       avgDecisionMs: avgDec,
       p50DecisionMs: percentile(decLatencies, 50, 2),
+      p95DecisionMs: p95Dec,
+      totalDecisionMs,
+      ...(classifiedAvgMs !== undefined ? { classifiedAvgMs } : {}),
+      ...(classifiedP50Ms !== undefined ? { classifiedP50Ms } : {}),
+      ...(classifiedP95Ms !== undefined ? { classifiedP95Ms } : {}),
+      ...(classifiedMinMs !== undefined ? { classifiedMinMs } : {}),
+      ...(classifiedMaxMs !== undefined ? { classifiedMaxMs } : {}),
+      ...(decisionLatencySharePct !== undefined ? { decisionLatencySharePct } : {}),
+      ...(geminiApiProjection ? { geminiApiProjection } : {}),
     },
   };
 }
@@ -2613,7 +2721,14 @@ export async function runBenchmarkSuite(
 
   const theoreticalRouter =
     options.mode === "routing-only"
-      ? undefined
+      ? buildTheoreticalRouterSummary({
+          effConfig,
+          tasks,
+          routerRecords: routingRecords,
+          candidateArms: [],
+          geminiReferenceDecisionMs: options.geminiReferenceDecisionMs,
+          isRoutingOnly: true,
+        })
       : buildTheoreticalRouterSummary({
           effConfig,
           tasks,
@@ -2622,6 +2737,7 @@ export async function runBenchmarkSuite(
           lightRecords: lightRecords.length > 0 ? lightRecords : undefined,
           mediumRecords: mediumRecords.length > 0 ? mediumRecords : undefined,
           smartRecords: smartRecords.length > 0 ? smartRecords : undefined,
+          geminiReferenceDecisionMs: options.geminiReferenceDecisionMs,
         });
 
   const headToHead =
@@ -2912,9 +3028,35 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
       );
     }
     const d = tr.decisionOverhead;
+    const kindTag =
+      d.endpointKind && d.endpointKind !== "gemini" && d.endpointKind !== "heuristic"
+        ? ` [${d.endpointKind}]`
+        : "";
+    const latRangeStr =
+      d.classifiedCalls > 0 && d.classifiedP50Ms !== undefined
+        ? `clfMed=${d.classifiedP50Ms}ms clfAvg=${d.classifiedAvgMs}ms p95=${d.classifiedP95Ms}ms (min=${d.classifiedMinMs}ms, max=${d.classifiedMaxMs}ms)`
+        : `med=${d.p50DecisionMs}ms avg=${d.avgDecisionMs}ms${d.p95DecisionMs !== undefined ? ` p95=${d.p95DecisionMs}ms` : ""}`;
+    const shareStr =
+      d.decisionLatencySharePct !== undefined
+        ? ` | shareOfE2E=${d.decisionLatencySharePct}%`
+        : "";
     lines.push(
-      `  - Classifier Overhead (${d.classifierProvider}/${d.classifierModel}): classified=${d.classifiedCalls} heuristicFallback=${d.heuristicFallbacks} | med=${d.p50DecisionMs}ms avg=${d.avgDecisionMs}ms | estCost=$${d.estimatedCostUsd.toFixed(5)}`,
+      `  - Classifier Overhead (${d.classifierProvider}/${d.classifierModel}${kindTag}): classified=${d.classifiedCalls} heuristicFallback=${d.heuristicFallbacks} | ${latRangeStr}${shareStr} | estCost=$${d.estimatedCostUsd.toFixed(5)}`,
     );
+    if (d.geminiApiProjection) {
+      const g = d.geminiApiProjection;
+      const e2eTxt =
+        g.projectedRouterP50Ms !== undefined && g.currentRouterP50Ms !== undefined
+          ? ` | E2E med=${g.currentRouterP50Ms}ms -> ${g.projectedRouterP50Ms}ms (${(g.endToEndP50ImprovementPct ?? 0) >= 0 ? "+" : ""}${g.endToEndP50ImprovementPct}%)`
+          : "";
+      const totalSavedTxt =
+        g.projectedTotalTimeSavedMs !== 0
+          ? ` | totalSaved=${(g.projectedTotalTimeSavedMs / 1000).toFixed(2)}s`
+          : "";
+      lines.push(
+        `      Theoretical Gemini API Comparison (vs ${g.referenceModel} ~${g.referenceLatencyMs}ms): decDelta=${g.decisionDeltaP50Ms >= 0 ? "-" : "+"}${Math.abs(g.decisionDeltaP50Ms)}ms/task med (${g.decisionSpeedupP50}x)${e2eTxt}${totalSavedTxt} — ${g.note}`,
+      );
+    }
   }
 
   const infraList = report.failures.filter((f) => f.kind === "infra");
@@ -3107,10 +3249,33 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
       );
     }
     const d = tr.decisionOverhead;
+    const kindTag =
+      d.endpointKind && d.endpointKind !== "gemini" && d.endpointKind !== "heuristic"
+        ? ` [${d.endpointKind}]`
+        : "";
+    const latDetails =
+      d.classifiedCalls > 0 && d.classifiedP50Ms !== undefined
+        ? `Clf Med **${d.classifiedP50Ms} ms** (Avg ${d.classifiedAvgMs} ms, p95 ${d.classifiedP95Ms} ms, range ${d.classifiedMinMs}–${d.classifiedMaxMs} ms)`
+        : `Med **${d.p50DecisionMs} ms** (Avg ${d.avgDecisionMs} ms${d.p95DecisionMs !== undefined ? `, p95 ${d.p95DecisionMs} ms` : ""})`;
+    const shareTxt =
+      d.decisionLatencySharePct !== undefined
+        ? ` | Share of E2E **${d.decisionLatencySharePct}%**`
+        : "";
     md.push(
-      `- **Classifier Overhead (\`${d.classifierProvider}/${d.classifierModel}\`):** Classified=${d.classifiedCalls}, HeuristicFallbacks=${d.heuristicFallbacks} | Med **${d.p50DecisionMs} ms** (Avg ${d.avgDecisionMs} ms) | Est Classifier Cost **$${d.estimatedCostUsd.toFixed(5)}**`,
-      "",
+      `- **Classifier Overhead (\`${d.classifierProvider}/${d.classifierModel}\`${kindTag}):** Classified=${d.classifiedCalls}, HeuristicFallbacks=${d.heuristicFallbacks} | ${latDetails}${shareTxt} | Est Classifier Cost **$${d.estimatedCostUsd.toFixed(5)}**`,
     );
+    if (d.geminiApiProjection) {
+      const g = d.geminiApiProjection;
+      const e2eMd =
+        g.projectedRouterP50Ms !== undefined && g.currentRouterP50Ms !== undefined
+          ? ` | Router E2E Med **${g.currentRouterP50Ms} ms -> ${g.projectedRouterP50Ms} ms** (${(g.endToEndP50ImprovementPct ?? 0) >= 0 ? "+" : ""}${g.endToEndP50ImprovementPct}%, Avg ${g.currentRouterAvgMs} ms -> ${g.projectedRouterAvgMs} ms)`
+          : "";
+      const totalSavedMd = ` | Total Saved **${(g.projectedTotalTimeSavedMs / 1000).toFixed(2)}s**`;
+      md.push(
+        `- **Theoretical Gemini API Comparison (\`${g.referenceModel}\` @ ~${g.referenceLatencyMs} ms ref):** Decision **${g.currentClassifierP50Ms} ms -> ${g.referenceLatencyMs} ms** med (${g.decisionDeltaP50Ms >= 0 ? `-${g.decisionDeltaP50Ms}` : `+${Math.abs(g.decisionDeltaP50Ms)}`} ms/task, **${g.decisionSpeedupP50}x**)${e2eMd}${totalSavedMd} — ${g.note}`,
+      );
+    }
+    md.push("");
   }
 
   if (report.routingAudit) {

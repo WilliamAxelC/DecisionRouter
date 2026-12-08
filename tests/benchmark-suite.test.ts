@@ -1133,4 +1133,122 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     ]);
     expect(formatBenchmarkMarkdown(h2hReport)).toContain("3 parallel model lanes");
   });
+
+  it("reports local decision-model latency and theoretical Gemini API latency projection in benchmark reports", async () => {
+    const upstreamUrl = await startMockOpenAIServer({ delayMs: 25 });
+    let clfDelayMs = 180;
+    const clfServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "mock-clf",
+              model: "local-qwen-clf",
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      tier: "standard",
+                      confidence: 0.9,
+                      reason: "mock local classifier",
+                    }),
+                  },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+            }),
+          );
+        }, clfDelayMs);
+      });
+    });
+    serversToClose.push(clfServer);
+    await new Promise<void>((resolve) => clfServer.listen(0, "127.0.0.1", () => resolve()));
+    const clfUrl = `http://127.0.0.1:${(clfServer.address() as { port: number }).port}/v1`;
+
+    const cfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "openai",
+        baseUrl: clfUrl,
+        timeoutMs: 2_000,
+        cacheTtlSec: 0,
+        models: [{ id: "local-qwen-clf", rpm: 1000, rpd: 10000 }],
+      },
+      providers: {
+        mock: {
+          type: "openai",
+          baseUrl: upstreamUrl,
+          apiKey: "k",
+          models: {
+            "light-model": { inputPer1M: 0.1, outputPer1M: 0.4 },
+            "mid-model": { inputPer1M: 1.0, outputPer1M: 3.0 },
+            "smart-model": { inputPer1M: 10.0, outputPer1M: 30.0 },
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "mock", model: "light-model" }],
+        standard: [{ provider: "mock", model: "mid-model" }],
+        complex: [{ provider: "mock", model: "mid-model" }],
+        frontier: [{ provider: "mock", model: "smart-model" }],
+      },
+    });
+
+    // Case 1: Slower local classifier (180ms vs 60ms Gemini ref) in router-only mode
+    const slowReport = await runBenchmarkSuite({
+      config: cfg,
+      preset: "fast",
+      mode: "router-only",
+      useClassifier: true,
+      skipPreflight: true,
+      concurrency: 4,
+      geminiReferenceDecisionMs: 60,
+    });
+
+    const slowOverhead = slowReport.theoreticalRouter?.decisionOverhead;
+    expect(slowOverhead).toBeDefined();
+    expect(slowOverhead?.endpointKind).toBe("local");
+    expect(slowOverhead?.classifiedCalls).toBe(8);
+    expect(slowOverhead?.classifiedP50Ms).toBeGreaterThanOrEqual(150);
+    expect(slowOverhead?.decisionLatencySharePct).toBeGreaterThan(0);
+
+    const slowProj = slowOverhead?.geminiApiProjection;
+    expect(slowProj).toBeDefined();
+    expect(slowProj?.referenceLatencyMs).toBe(60);
+    expect(slowProj?.decisionDeltaP50Ms).toBeGreaterThan(0);
+    expect(slowProj?.decisionSpeedupP50).toBeGreaterThan(2);
+    expect(slowProj?.endToEndP50SavedMs).toBeGreaterThan(0);
+    expect(slowProj?.endToEndP50ImprovementPct).toBeGreaterThan(0);
+    expect(slowProj?.projectedTotalTimeSavedMs).toBeGreaterThan(0);
+
+    const txt = formatBenchmarkReport(slowReport);
+    const md = formatBenchmarkMarkdown(slowReport);
+    expect(txt).toContain("[local]");
+    expect(txt).toContain("Theoretical Gemini API Comparison");
+    expect(md).toContain("[local]");
+    expect(md).toContain("Theoretical Gemini API Comparison");
+
+    // Case 2: Faster local classifier (15ms vs 420ms Gemini ref) in routing-only mode
+    clfDelayMs = 15;
+    const fastRoutingReport = await runBenchmarkSuite({
+      config: cfg,
+      preset: "fast",
+      mode: "routing-only",
+      useClassifier: true,
+      concurrency: 4,
+      geminiReferenceDecisionMs: 420,
+    });
+
+    const fastOverhead = fastRoutingReport.theoreticalRouter?.decisionOverhead;
+    expect(fastOverhead?.endpointKind).toBe("local");
+    expect(fastOverhead?.classifiedCalls).toBe(8);
+    expect(fastOverhead?.geminiApiProjection).toBeDefined();
+    expect(fastOverhead?.geminiApiProjection?.decisionDeltaP50Ms).toBeLessThan(0);
+    expect(fastOverhead?.geminiApiProjection?.note).toContain("already");
+  });
 });

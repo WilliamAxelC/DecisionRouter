@@ -60,6 +60,16 @@ export {
   isSingleProfileAcpProvider,
   type ModelExecutionLane,
 } from "./router/lane-scheduler.js";
+export {
+  GEMINI_API_CLASSIFIER_REF_MODEL,
+  GEMINI_API_CLASSIFIER_REF_MS,
+  classifyDecisionEndpointKind,
+  computeGeminiApiProjection,
+  summarizeClassifierLatency,
+  type ClassifierEndpointKind,
+  type ClassifierLatencySummary,
+  type GeminiApiLatencyProjection,
+} from "./router/classifier-metrics.js";
 export { DecisionEngine, formatFailoverSummary } from "./router/engine.js";
 export { DecisionStore, type CalibrationRecord } from "./storage/db.js";
 export { createApp } from "./server.js";

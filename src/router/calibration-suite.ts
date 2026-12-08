@@ -21,6 +21,10 @@ import {
 } from "./auto-calibrator.js";
 import { extractFeatures } from "./features.js";
 import { GeminiDecisionClassifier } from "./gemini-classifier.js";
+import {
+  summarizeClassifierLatency,
+  type ClassifierLatencySummary,
+} from "./classifier-metrics.js";
 import { buildModelExecutionLanes } from "./lane-scheduler.js";
 import {
   runCandidatePreflight,
@@ -83,6 +87,7 @@ export interface ActiveCalibrationReport {
   probesEvaluated: number;
   usedClassifier: boolean;
   classifierProvider?: string;
+  classifierLatency?: ClassifierLatencySummary;
   dryRun: boolean;
   parallelLanes?: number;
   cancelled?: boolean;
@@ -118,6 +123,7 @@ export interface RunActiveCalibrationOptions {
   maxRecoveryPasses?: number;
   recoveryDelayMs?: number;
   probes?: CalibrationProbe[];
+  geminiReferenceDecisionMs?: number;
   signal?: AbortSignal;
   onProgress?: (ev: CalibrationProgressEvent) => void;
 }
@@ -618,6 +624,7 @@ export async function runActiveCalibration(
     useClassifier && !allPreflightUnreachable ? new GeminiDecisionClassifier() : null;
   const primaryProfile = activeProfiles[0] ?? "auto";
   const riskScores = new Map<string, number>();
+  const classifierLatenciesMs: number[] = [];
   let usedClassifierCount = 0;
 
   if (!allPreflightUnreachable && !options.signal?.aborted) {
@@ -633,6 +640,7 @@ export async function runActiveCalibration(
           const req = buildProbeRequest(probe);
           const features = extractFeatures(req, config.decisionModel.maxContextChars);
           try {
+            const c0 = performance.now();
             const res = await raceWithAbort(
               classifier.classify(
                 features,
@@ -642,8 +650,13 @@ export async function runActiveCalibration(
               ),
               options.signal,
             );
-            if (res?.riskScore !== undefined) {
-              score = res.riskScore;
+            if (res) {
+              classifierLatenciesMs.push(
+                Number((performance.now() - c0).toFixed(1)),
+              );
+              if (res.riskScore !== undefined) {
+                score = res.riskScore;
+              }
               usedClassifierCount++;
             }
           } catch (err) {
@@ -973,12 +986,21 @@ export async function runActiveCalibration(
     });
   }
 
+  const classifierLatency = summarizeClassifierLatency({
+    provider: dm.provider,
+    model: dm.models[0]?.id ?? dm.provider,
+    baseUrl: dm.baseUrl,
+    latenciesMs: classifierLatenciesMs,
+    referenceLatencyMs: options.geminiReferenceDecisionMs,
+  });
+
   // Do NOT solve or persist partial thresholds to SQLite when cancelled mid-run
   if (options.signal?.aborted) {
     return {
       probesEvaluated: probes.length,
       usedClassifier: usedClassifierCount > 0,
       ...(useClassifier ? { classifierProvider: dm.provider } : {}),
+      ...(classifierLatency ? { classifierLatency } : {}),
       dryRun,
       ...(executedParallelLanes > 0 ? { parallelLanes: executedParallelLanes } : {}),
       cancelled: true,
@@ -1112,6 +1134,7 @@ export async function runActiveCalibration(
     probesEvaluated: probes.length,
     usedClassifier: usedClassifierCount > 0,
     ...(useClassifier ? { classifierProvider: dm.provider } : {}),
+    ...(classifierLatency ? { classifierLatency } : {}),
     dryRun,
     ...(executedParallelLanes > 0 ? { parallelLanes: executedParallelLanes } : {}),
     cancelled: false,
@@ -1180,6 +1203,24 @@ export function formatActiveCalibrationReport(
     lines.push(`  - ${p.profile}: ${fmtThresh(p.before)}  ->  ${fmtThresh(p.after)}`);
     for (const s of p.skippedBoundaries) {
       lines.push(`      [skipped ${s.boundary}] ${s.reason}`);
+    }
+  }
+
+  if (report.classifierLatency) {
+    const cl = report.classifierLatency;
+    const kindTag =
+      cl.endpointKind !== "gemini" && cl.endpointKind !== "heuristic"
+        ? ` [${cl.endpointKind}]`
+        : "";
+    lines.push(
+      "",
+      `Decision Model Latency (${cl.provider}/${cl.model}${kindTag}, calls=${cl.calls}): med=${cl.p50Ms}ms avg=${cl.avgMs}ms p95=${cl.p95Ms}ms (min=${cl.minMs}ms, max=${cl.maxMs}ms)`,
+    );
+    if (cl.geminiApiProjection) {
+      const g = cl.geminiApiProjection;
+      lines.push(
+        `  Theoretical Gemini API Comparison (vs ${g.referenceModel} ~${g.referenceLatencyMs}ms): decDelta=${g.decisionDeltaP50Ms >= 0 ? "-" : "+"}${Math.abs(g.decisionDeltaP50Ms)}ms/task med (${g.decisionSpeedupP50}x) | totalSaved=${(g.projectedTotalTimeSavedMs / 1000).toFixed(2)}s — ${g.note}`,
+      );
     }
   }
 

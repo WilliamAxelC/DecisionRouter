@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Decision Model Latency & Theoretical Gemini API Projection (`src/router/classifier-metrics.ts`, `src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`, `src/index.ts`)**:
+  - Added dedicated decision-model latency telemetry (`endpointKind`: `local`/`custom-api`/`gemini`/`heuristic`, `classifiedAvgMs`/`classifiedP50Ms`/`classifiedP95Ms`/`classifiedMinMs`/`classifiedMaxMs`, `decisionLatencySharePct`, and `classifierLatency` on active calibration reports, including `routing-only` benchmarks).
+  - Added theoretical Gemini API comparison (`gemini/gemini-decision-1` @ `420ms` reference, configurable via `geminiReferenceDecisionMs`) projecting decision-step speedup, total saved classifier time, and projected end-to-end router median/average latency change whenever a local or custom-API decision model is evaluated.
+
 ### Changed
 - **Parallel Cross-Tier Execution for Calibration, Benchmark & Preflight (`src/router/lane-scheduler.ts`, `src/router/calibration-suite.ts`, `src/router/benchmark-suite.ts`, `src/router/preflight.ts`, `src/cli.ts`, `src/index.ts`)**:
   - Added shared provider/ACP-safe lane scheduler (`buildModelExecutionLanes`, `getAcpProfileCapacity`, `isSingleProfileAcpProvider`) that runs distinct HTTP providers and multi-profile ACP pools in parallel across all 3 tiers while serializing single-profile ACP providers into dedicated sequential lanes and splitting concurrency across models sharing the same HTTP provider.
