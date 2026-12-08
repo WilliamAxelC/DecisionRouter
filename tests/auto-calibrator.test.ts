@@ -1191,4 +1191,108 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     expect(seqReport.parallelLanes).toBe(1);
     expect(maxConcurrentModels).toBe(1);
   });
+
+  it("reports local decision-model latency and theoretical Gemini API projection during active calibration", async () => {
+    const clfUrl = await startHttpServer((_req, _bodyStr, res) => {
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "cal-clf",
+            model: "local-clf",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    tier: "standard",
+                    confidence: 0.9,
+                    reason: "mock local classifier",
+                  }),
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 50, completion_tokens: 15 },
+          }),
+        );
+      }, 120);
+    });
+
+    const upstreamUrl = await startHttpServer((_req, bodyStr, res) => {
+      const body = JSON.parse(bodyStr) as {
+        model?: string;
+        messages?: Array<{ content?: string }>;
+      };
+      const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+      const probe = CALIBRATION_PROBES.find((p) => p.prompt === prompt);
+      const model = body.model ?? "light";
+      const shouldPass =
+        model === "smart" || (probe ? probe.fallbackRiskScore <= 0.35 : true);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "cal-up",
+          model,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: shouldPass && probe ? probe.expectedHint : "wrong 999999",
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 20, completion_tokens: 5 },
+        }),
+      );
+    });
+
+    const cfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "openai",
+        baseUrl: clfUrl,
+        timeoutMs: 2_000,
+        cacheTtlSec: 0,
+        models: [{ id: "local-clf", rpm: 1000, rpd: 10000 }],
+      },
+      providers: {
+        p: { type: "openai", baseUrl: upstreamUrl, apiKey: "k", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "p", model: "light" }],
+        standard: [{ provider: "p", model: "light" }],
+        complex: [{ provider: "p", model: "smart" }],
+        frontier: [{ provider: "p", model: "smart" }],
+      },
+    });
+
+    const store = new DecisionStore(":memory:");
+    storesToClose.push(store);
+    const report = await runActiveCalibration({
+      config: cfg,
+      store,
+      concurrency: 4,
+      useClassifier: true,
+      skipPreflight: true,
+      geminiReferenceDecisionMs: 40,
+    });
+
+    expect(report.usedClassifier).toBe(true);
+    expect(report.classifierLatency).toBeDefined();
+    expect(report.classifierLatency?.endpointKind).toBe("local");
+    expect(report.classifierLatency?.calls).toBe(CALIBRATION_PROBES.length);
+    expect(report.classifierLatency?.p50Ms).toBeGreaterThanOrEqual(100);
+    expect(report.classifierLatency?.geminiApiProjection).toBeDefined();
+    expect(report.classifierLatency?.geminiApiProjection?.decisionDeltaP50Ms).toBeGreaterThan(0);
+
+    const txt = formatActiveCalibrationReport(report);
+    const md = formatCalibrationMarkdown(report);
+    expect(txt).toContain("Decision Model Latency");
+    expect(txt).toContain("Theoretical Gemini API Comparison");
+    expect(md).toContain("## Decision Model Latency");
+    expect(md).toContain("Theoretical Gemini API Comparison");
+  });
 });

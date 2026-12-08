@@ -150,6 +150,25 @@ export function formatCalibrationMarkdown(
     md.push("");
   }
 
+  if (report.classifierLatency) {
+    const cl = report.classifierLatency;
+    const kindTag =
+      cl.endpointKind !== "gemini" && cl.endpointKind !== "heuristic"
+        ? ` [${cl.endpointKind}]`
+        : "";
+    md.push("## Decision Model Latency", "");
+    md.push(
+      `- **Classifier (\`${cl.provider}/${cl.model}\`${kindTag}):** Calls=${cl.calls} | Med **${cl.p50Ms} ms** (Avg ${cl.avgMs} ms, p95 ${cl.p95Ms} ms, range ${cl.minMs}–${cl.maxMs} ms)`,
+    );
+    if (cl.geminiApiProjection) {
+      const g = cl.geminiApiProjection;
+      md.push(
+        `- **Theoretical Gemini API Comparison (\`${g.referenceModel}\` @ ~${g.referenceLatencyMs} ms ref):** Decision **${g.currentClassifierP50Ms} ms -> ${g.referenceLatencyMs} ms** med (${g.decisionDeltaP50Ms >= 0 ? `-${g.decisionDeltaP50Ms}` : `+${Math.abs(g.decisionDeltaP50Ms)}`} ms/task, **${g.decisionSpeedupP50}x**) | Total Saved **${(g.projectedTotalTimeSavedMs / 1000).toFixed(2)}s** — ${g.note}`,
+      );
+    }
+    md.push("");
+  }
+
   if (report.profiles.length > 0) {
     md.push("## Profile Thresholds", "");
     md.push("| Profile | Before | After | Updated Boundaries |");
