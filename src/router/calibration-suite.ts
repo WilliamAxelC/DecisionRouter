@@ -21,6 +21,7 @@ import {
 } from "./auto-calibrator.js";
 import { extractFeatures } from "./features.js";
 import { GeminiDecisionClassifier } from "./gemini-classifier.js";
+import { buildModelExecutionLanes } from "./lane-scheduler.js";
 import {
   runCandidatePreflight,
   type PreflightProbeResult,
@@ -83,6 +84,7 @@ export interface ActiveCalibrationReport {
   usedClassifier: boolean;
   classifierProvider?: string;
   dryRun: boolean;
+  parallelLanes?: number;
   cancelled?: boolean;
   abortedReason?: string;
   preflight?: PreflightSummary;
@@ -112,6 +114,7 @@ export interface RunActiveCalibrationOptions {
   useClassifier?: boolean;
   dryRun?: boolean;
   skipPreflight?: boolean;
+  parallelModels?: boolean;
   maxRecoveryPasses?: number;
   recoveryDelayMs?: number;
   probes?: CalibrationProbe[];
@@ -617,54 +620,66 @@ export async function runActiveCalibration(
   const riskScores = new Map<string, number>();
   let usedClassifierCount = 0;
 
-  if (!allPreflightUnreachable) {
-    for (let i = 0; i < probes.length; i++) {
-      if (options.signal?.aborted) break;
-      const probe = probes[i];
-      let score = probe.fallbackRiskScore;
-      if (classifier) {
-        const req = buildProbeRequest(probe);
-        const features = extractFeatures(req, config.decisionModel.maxContextChars);
-        try {
-          const res = await raceWithAbort(
-            classifier.classify(
-              features,
-              primaryProfile,
-              config.decisionModel,
-              { allowSelfAnswer: false },
-            ),
-            options.signal,
-          );
-          if (res?.riskScore !== undefined) {
-            score = res.riskScore;
-            usedClassifierCount++;
+  if (!allPreflightUnreachable && !options.signal?.aborted) {
+    let classifiedCompleted = 0;
+    const classifyConcurrency = classifier ? Math.min(4, concurrency) : probes.length;
+    await runWithConcurrency(
+      probes,
+      classifyConcurrency,
+      async (probe) => {
+        if (options.signal?.aborted) return;
+        let score = probe.fallbackRiskScore;
+        if (classifier) {
+          const req = buildProbeRequest(probe);
+          const features = extractFeatures(req, config.decisionModel.maxContextChars);
+          try {
+            const res = await raceWithAbort(
+              classifier.classify(
+                features,
+                primaryProfile,
+                config.decisionModel,
+                { allowSelfAnswer: false },
+              ),
+              options.signal,
+            );
+            if (res?.riskScore !== undefined) {
+              score = res.riskScore;
+              usedClassifierCount++;
+            }
+          } catch (err) {
+            if (isAbortError(err)) return;
+            // fallback cleanly to deterministic prior score
           }
-        } catch (err) {
-          if (isAbortError(err)) break;
-          // fallback cleanly to deterministic prior score
         }
-      }
-      riskScores.set(probe.id, score);
-      options.onProgress?.({
-        phase: "classify",
-        probeId: probe.id,
-        band: probe.band,
-        completed: i + 1,
-        total: probes.length,
-      });
-    }
+        if (options.signal?.aborted) return;
+        riskScores.set(probe.id, score);
+        classifiedCompleted += 1;
+        options.onProgress?.({
+          phase: "classify",
+          probeId: probe.id,
+          band: probe.band,
+          completed: classifiedCompleted,
+          total: probes.length,
+        });
+      },
+      options.signal,
+    );
   }
 
-  // 2. Execute probes across reachable configured rung models
+  // 2. Execute probes across reachable configured rung models in parallel provider lanes
   const outcomesByModel = new Map<string, Map<string, ProbeOutcome>>();
   const jobs: Array<{ key: string; cand: CandidateRef; probe: CalibrationProbe }> = [];
+  const reachableEntries: Array<[string, { cand: CandidateRef; roles: Set<string> }]> = [];
   for (const [key, entry] of candidateMap.entries()) {
     outcomesByModel.set(key, new Map());
     if (unreachableByKey.has(key)) continue;
+    reachableEntries.push([key, entry]);
     for (const probe of probes) {
       jobs.push({ key, cand: entry.cand, probe });
     }
   }
+  const totalProbeJobs = reachableEntries.length * probes.length;
+  let executedParallelLanes = 0;
 
   let completedProbes = 0;
   const isPermanentCalError = (message: string | undefined): boolean =>
@@ -749,25 +764,47 @@ export async function runActiveCalibration(
     return outcome;
   };
 
-  if (!options.signal?.aborted && jobs.length > 0) {
+  if (!options.signal?.aborted && reachableEntries.length > 0 && probes.length > 0) {
+    const lanes = buildModelExecutionLanes(
+      config,
+      reachableEntries,
+      ([, entry]) => entry.cand.provider,
+      { concurrency, parallelModels: options.parallelModels ?? true },
+    );
+    executedParallelLanes = lanes.length;
+    const maxParallelLanes = Math.min(Math.max(1, lanes.length), 6);
+
     await runWithConcurrency(
-      jobs,
-      concurrency,
-      async (job) => {
-        const outcome = await runProbeJob(job, false);
-        if (!outcome || options.signal?.aborted) return;
-        completedProbes += 1;
-        options.onProgress?.({
-          phase: "probe",
-          candidateKey: job.key,
-          probeId: job.probe.id,
-          band: job.probe.band,
-          completed: completedProbes,
-          total: jobs.length,
-          passed: outcome.passed,
-          ...(outcome.error ? { error: outcome.error } : {}),
-          latencyMs: outcome.latencyMs,
-        });
+      lanes,
+      maxParallelLanes,
+      async (lane) => {
+        for (const { item: [key, entry], perItemConcurrency } of lane.items) {
+          if (options.signal?.aborted) break;
+          await runWithConcurrency(
+            probes,
+            perItemConcurrency,
+            async (probe) => {
+              const outcome = await runProbeJob(
+                { key, cand: entry.cand, probe },
+                false,
+              );
+              if (!outcome || options.signal?.aborted) return;
+              completedProbes += 1;
+              options.onProgress?.({
+                phase: "probe",
+                candidateKey: key,
+                probeId: probe.id,
+                band: probe.band,
+                completed: completedProbes,
+                total: totalProbeJobs,
+                passed: outcome.passed,
+                ...(outcome.error ? { error: outcome.error } : {}),
+                latencyMs: outcome.latencyMs,
+              });
+            },
+            options.signal,
+          );
+        }
       },
       options.signal,
     );
@@ -802,40 +839,71 @@ export async function runActiveCalibration(
       });
       if (options.signal?.aborted) break;
 
+      const failedByModel = new Map<
+        string,
+        { key: string; cand: CandidateRef; probes: CalibrationProbe[] }
+      >();
       for (const job of failedJobs) {
         if (config.providers[job.cand.provider]?.type === "acp") {
           clearAcpTransientCooldowns(job.cand.provider);
         }
+        let group = failedByModel.get(job.key);
+        if (!group) {
+          group = { key: job.key, cand: job.cand, probes: [] };
+          failedByModel.set(job.key, group);
+        }
+        group.probes.push(job.probe);
       }
 
-      const consecutivePermByModel = new Map<string, number>();
-      for (const job of failedJobs) {
-        if (options.signal?.aborted) break;
-        if (permanentStoppedKeys.has(job.key)) continue;
-        const outcome = await runProbeJob(job, true);
-        if (!outcome || options.signal?.aborted) break;
-        options.onProgress?.({
-          phase: "probe",
-          candidateKey: job.key,
-          probeId: job.probe.id,
-          band: job.probe.band,
-          completed: completedProbes,
-          total: jobs.length,
-          passed: outcome.passed,
-          retrying: true,
-          ...(outcome.error ? { error: outcome.error } : {}),
-          latencyMs: outcome.latencyMs,
-        });
-        if (outcome.error && isPermanentCalError(outcome.error)) {
-          const count = (consecutivePermByModel.get(job.key) ?? 0) + 1;
-          consecutivePermByModel.set(job.key, count);
-          if (count >= 2) {
-            permanentStoppedKeys.add(job.key);
+      const recoveryLanes = buildModelExecutionLanes(
+        config,
+        [...failedByModel.values()],
+        (m) => m.cand.provider,
+        { concurrency: 1, parallelModels: options.parallelModels ?? true },
+      );
+      const maxRecoveryLaneConc = Math.min(Math.max(1, recoveryLanes.length), 6);
+
+      await runWithConcurrency(
+        recoveryLanes,
+        maxRecoveryLaneConc,
+        async (lane) => {
+          for (const { item: group } of lane.items) {
+            if (options.signal?.aborted) break;
+            if (permanentStoppedKeys.has(group.key)) continue;
+            let consecutivePerm = 0;
+            for (const probe of group.probes) {
+              if (options.signal?.aborted) break;
+              if (permanentStoppedKeys.has(group.key)) break;
+              const outcome = await runProbeJob(
+                { key: group.key, cand: group.cand, probe },
+                true,
+              );
+              if (!outcome || options.signal?.aborted) break;
+              options.onProgress?.({
+                phase: "probe",
+                candidateKey: group.key,
+                probeId: probe.id,
+                band: probe.band,
+                completed: completedProbes,
+                total: totalProbeJobs,
+                passed: outcome.passed,
+                retrying: true,
+                ...(outcome.error ? { error: outcome.error } : {}),
+                latencyMs: outcome.latencyMs,
+              });
+              if (outcome.error && isPermanentCalError(outcome.error)) {
+                consecutivePerm += 1;
+                if (consecutivePerm >= 2) {
+                  permanentStoppedKeys.add(group.key);
+                }
+              } else {
+                consecutivePerm = 0;
+              }
+            }
           }
-        } else {
-          consecutivePermByModel.set(job.key, 0);
-        }
-      }
+        },
+        options.signal,
+      );
     }
   }
 
@@ -912,6 +980,7 @@ export async function runActiveCalibration(
       usedClassifier: usedClassifierCount > 0,
       ...(useClassifier ? { classifierProvider: dm.provider } : {}),
       dryRun,
+      ...(executedParallelLanes > 0 ? { parallelLanes: executedParallelLanes } : {}),
       cancelled: true,
       ...(preflight ? { preflight } : {}),
       models: modelSummaries,
@@ -1044,6 +1113,7 @@ export async function runActiveCalibration(
     usedClassifier: usedClassifierCount > 0,
     ...(useClassifier ? { classifierProvider: dm.provider } : {}),
     dryRun,
+    ...(executedParallelLanes > 0 ? { parallelLanes: executedParallelLanes } : {}),
     cancelled: false,
     ...(abortedReason ? { abortedReason } : {}),
     ...(preflight ? { preflight } : {}),

@@ -1,5 +1,5 @@
 import http from "node:http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { RouterConfigSchema } from "../src/config/schema.js";
 import { DecisionEngine } from "../src/router/engine.js";
 import { createApp } from "../src/server.js";
@@ -9,6 +9,7 @@ const serversToClose: http.Server[] = [];
 const storesToClose: DecisionStore[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     serversToClose.splice(0).map(
       (s) => new Promise<void>((resolve) => s.close(() => resolve())),
@@ -306,6 +307,9 @@ describe("DecisionRouter end-to-end proxy integration", () => {
     expect(r1.headers.get("x-router-model")).toBe("openai/gpt-4.1-mini");
     expect(r1.headers.get("x-router-source")).toBe("gemini");
     expect(r1.headers.get("x-router-failovers")).toBe("1");
+    expect(r1.headers.get("x-router-failover-from")).toContain("openai/gpt-failover");
+    expect(r1.headers.get("x-router-failover-details")).toContain("503");
+    expect(r1.headers.get("x-router-failover-details")).toContain("openai/gpt-4.1-mini");
     expect(failoverProbe).toBe(1);
     const r1Body = await r1.text();
     expect(r1Body).toContain("event: message_start");
@@ -422,8 +426,13 @@ describe("DecisionRouter end-to-end proxy integration", () => {
     expect(statsJson.failoverCount).toBe(1);
 
     const recentRes = await app.request("/_router/api/recent?limit=10");
-    const recentJson = (await recentRes.json()) as { items: unknown[] };
+    const recentJson = (await recentRes.json()) as {
+      items: Array<{ failovers?: number; failoverSummary?: string }>;
+    };
     expect(recentJson.items).toHaveLength(5);
+    const failoverRec = recentJson.items.find((it) => (it.failovers ?? 0) > 0);
+    expect(failoverRec?.failoverSummary).toContain("openai/gpt-failover");
+    expect(failoverRec?.failoverSummary).toContain("openai/gpt-4.1-mini");
 
     const dashRes = await app.request("/_router");
     expect(dashRes.status).toBe(200);
@@ -473,5 +482,119 @@ describe("DecisionRouter end-to-end proxy integration", () => {
       headers: { "x-api-key": "super-secret-router-token-123" },
     });
     expect(apiKeyRes.status).toBe(200);
+  });
+
+  it("falls back cross-tier across remaining models with console/DB failover logging and records total upstream failures", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    let frontierHits = 0;
+    const mockUrl = await startMockServer((_req, body, res) => {
+      const model = String(body.model ?? "");
+      if (model === "frontier-broken") {
+        frontierHits += 1;
+        // Even HTTP 400 on frontier model fails over downward to complex/standard/trivial
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "unsupported param on frontier" } }));
+        return;
+      }
+      if (model === "complex-broken") {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "complex temporarily unavailable" } }));
+        return;
+      }
+      if (model === "light-healthy") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "chat_fb",
+            model,
+            choices: [{ index: 0, message: { role: "assistant", content: "Fallback OK" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+          }),
+        );
+        return;
+      }
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "all down" } }));
+    });
+
+    const cfg = RouterConfigSchema.parse({
+      decisionModel: { provider: "heuristic", apiKeys: [] },
+      providers: {
+        oa: {
+          type: "openai",
+          baseUrl: `${mockUrl}/v1`,
+          apiKey: "test-key",
+          timeoutMs: 3_000,
+          maxRetries: 0,
+          models: {
+            "frontier-broken": {},
+            "complex-broken": {},
+            "light-healthy": {},
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "oa", model: "light-healthy" }],
+        standard: [{ provider: "oa", model: "light-healthy" }],
+        complex: [{ provider: "oa", model: "complex-broken" }],
+        frontier: [{ provider: "oa", model: "frontier-broken" }],
+      },
+    });
+    const store = new DecisionStore(":memory:");
+    storesToClose.push(store);
+    const engine = new DecisionEngine(cfg, store);
+    const app = createApp({ config: cfg, engine, store });
+
+    // Force frontier tier while frontier-broken (400) -> complex-broken (503) -> light-healthy (200)
+    const fbRes = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-router-tier": "frontier",
+      },
+      body: JSON.stringify({
+        model: "auto",
+        messages: [{ role: "user", content: "cross-tier test" }],
+      }),
+    });
+    expect(fbRes.status).toBe(200);
+    expect(frontierHits).toBe(1);
+    expect(fbRes.headers.get("x-router-model")).toBe("oa/light-healthy");
+    expect(fbRes.headers.get("x-router-failovers")).toBe("2");
+    expect(fbRes.headers.get("x-router-failover-from")).toContain("oa/frontier-broken");
+    expect(fbRes.headers.get("x-router-failover-from")).toContain("oa/complex-broken");
+    expect(fbRes.headers.get("x-router-failover-details")).toContain("oa/light-healthy");
+
+    const warnLogs = warnSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+    expect(warnLogs).toContain("[DecisionRouter] [failover]");
+    expect(warnLogs).toContain("oa/frontier-broken");
+    expect(warnLogs).toContain("recovered on oa/light-healthy");
+
+    // Now test total upstream failure (direct/oa/complex-broken -> 503): logs error AND records in DecisionStore
+    const failRes = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "direct/oa/complex-broken",
+        messages: [{ role: "user", content: "doomed request" }],
+      }),
+    });
+    expect(failRes.status).toBe(503);
+
+    const errLogs = errSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+    expect(errLogs).toContain("[DecisionRouter] [request-failed]");
+
+    const recentRes = await app.request("/_router/api/recent?limit=10");
+    const recentJson = (await recentRes.json()) as {
+      items: Array<{ statusCode: number; failovers: number; failoverSummary?: string; reason: string }>;
+    };
+    expect(recentJson.items).toHaveLength(2);
+    const errRow = recentJson.items.find((r) => r.statusCode === 503);
+    const okFallbackRow = recentJson.items.find((r) => r.statusCode === 200);
+    expect(errRow?.failoverSummary).toContain("complex temporarily unavailable");
+    expect(okFallbackRow?.failovers).toBe(2);
+    expect(okFallbackRow?.failoverSummary).toContain("oa/light-healthy");
   });
 });

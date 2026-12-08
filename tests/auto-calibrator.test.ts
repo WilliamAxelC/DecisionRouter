@@ -1099,4 +1099,96 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     expect(calRetries.length).toBeGreaterThan(0);
     expect(burstCalReport.models.every((m) => m.errors === 0 && m.total === CALIBRATION_PROBES.length)).toBe(true);
   });
+
+  it("calibrates 3 tiers of models in parallel across provider lanes and supports parallelModels=false", async () => {
+    const activeModels = new Set<string>();
+    let maxConcurrentModels = 0;
+
+    const parallelUrl = await startHttpServer((_req, bodyStr, res) => {
+      const body = JSON.parse(bodyStr) as {
+        model?: string;
+        messages?: Array<{ content?: string }>;
+      };
+      const model = body.model ?? "unknown";
+      const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+      const probe = CALIBRATION_PROBES.find((p) => p.prompt === prompt);
+
+      activeModels.add(model);
+      if (activeModels.size > maxConcurrentModels) {
+        maxConcurrentModels = activeModels.size;
+      }
+
+      setTimeout(() => {
+        activeModels.delete(model);
+        let shouldPass = false;
+        if (probe) {
+          if (model === "light") shouldPass = probe.fallbackRiskScore <= 0.18;
+          else if (model === "mid") shouldPass = probe.fallbackRiskScore <= 0.61;
+          else if (model === "smart") shouldPass = true;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "cal-parallel",
+            model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: shouldPass && probe ? probe.expectedHint : "wrong 999999",
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 5 },
+          }),
+        );
+      }, 35);
+    });
+
+    const parallelCfg = RouterConfigSchema.parse({
+      providers: {
+        ollama: { type: "openai", baseUrl: parallelUrl, apiKey: "k1", models: {} },
+        openrouter: { type: "openai", baseUrl: parallelUrl, apiKey: "k2", models: {} },
+        deepseek: { type: "openai", baseUrl: parallelUrl, apiKey: "k3", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "ollama", model: "light" }],
+        standard: [{ provider: "ollama", model: "light" }],
+        complex: [{ provider: "openrouter", model: "mid" }],
+        frontier: [{ provider: "deepseek", model: "smart" }],
+      },
+    });
+
+    const parStore = new DecisionStore(":memory:");
+    storesToClose.push(parStore);
+    const parReport = await runActiveCalibration({
+      config: parallelCfg,
+      store: parStore,
+      concurrency: 2,
+      useClassifier: false,
+      skipPreflight: true,
+    });
+    expect(parReport.parallelLanes).toBe(3);
+    expect(maxConcurrentModels).toBe(3);
+    expect(parReport.profiles[0].after.highRiskThreshold).toBeCloseTo(0.21, 2);
+    expect(parReport.profiles[0].after.frontierRiskThreshold).toBeCloseTo(0.64, 2);
+
+    // Sequential opt-out (parallelModels: false)
+    activeModels.clear();
+    maxConcurrentModels = 0;
+    const seqStore = new DecisionStore(":memory:");
+    storesToClose.push(seqStore);
+    const seqReport = await runActiveCalibration({
+      config: parallelCfg,
+      store: seqStore,
+      concurrency: 1,
+      parallelModels: false,
+      useClassifier: false,
+      skipPreflight: true,
+    });
+    expect(seqReport.parallelLanes).toBe(1);
+    expect(maxConcurrentModels).toBe(1);
+  });
 });

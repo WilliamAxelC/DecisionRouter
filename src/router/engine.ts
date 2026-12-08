@@ -18,6 +18,7 @@ import type {
   CandidateRef,
   CanonicalRequest,
   CanonicalStreamEvent,
+  FailoverEvent,
   RoutingDecision,
   RoutingTier,
   SpecialistKind,
@@ -160,6 +161,31 @@ export interface DecisionPlan {
   session?: SessionState;
 }
 
+export function formatFailoverSummary(
+  events: FailoverEvent[] | undefined,
+  winner?: string,
+  maxLen = 240,
+): string | undefined {
+  if (!events || events.length === 0) return undefined;
+  const target = winner || events.at(-1)?.to;
+  const targetSuffix = target ? ` -> ${target}` : "";
+  const availForParts = Math.max(24, maxLen - targetSuffix.length);
+  const perEventErrBudget = Math.max(
+    16,
+    Math.min(80, Math.floor(availForParts / Math.max(1, events.length)) - 28),
+  );
+  const parts = events.map((e) => {
+    const cleanErr = e.error.replace(/\s+/g, " ").trim().slice(0, perEventErrBudget);
+    return `${e.from} (${e.status ?? "err"}: ${cleanErr})`;
+  });
+  const joined = parts.join(" -> ");
+  if (joined.length <= availForParts) {
+    return `${joined}${targetSuffix}`;
+  }
+  const cut = Math.max(1, availForParts - 3);
+  return `${joined.slice(0, cut)}...${targetSuffix}`;
+}
+
 export class DecisionEngine {
   readonly sessions = new SessionStore();
   readonly classifier = new GeminiDecisionClassifier();
@@ -278,20 +304,20 @@ export class DecisionEngine {
         ...this.config.tiers.specialists[specialist],
         ...this.config.tiers.complex,
         ...this.config.tiers.frontier,
+        ...this.config.tiers.standard,
+        ...this.config.tiers.trivial,
       ];
     } else {
       const safeTier: BaseTier =
         tier === "specialist" ? "complex" : tier === "self" ? "trivial" : tier;
       const idx = TIER_ORDER.indexOf(safeTier);
       baseList = [...this.config.tiers[safeTier]];
-      if (idx + 1 < TIER_ORDER.length) {
-        baseList.push(...this.config.tiers[TIER_ORDER[idx + 1]]);
+      // Full cross-tier fallback chain: try all higher tiers upward first, then lower tiers downward as survival fallback
+      for (let up = idx + 1; up < TIER_ORDER.length; up++) {
+        baseList.push(...this.config.tiers[TIER_ORDER[up]]);
       }
-      // Graceful fallback downward if a higher tier wasn't populated in config
-      if (baseList.length === 0) {
-        for (let down = idx - 1; down >= 0; down--) {
-          baseList.push(...this.config.tiers[TIER_ORDER[down]]);
-        }
+      for (let down = idx - 1; down >= 0; down--) {
+        baseList.push(...this.config.tiers[TIER_ORDER[down]]);
       }
     }
 
@@ -877,10 +903,32 @@ export class DecisionEngine {
     model: string;
     thinkingLevel?: ThinkingLevel;
     failovers: number;
+    failoverEvents: FailoverEvent[];
   }> {
     let lastError: unknown;
     let failovers = 0;
+    const failoverEvents: FailoverEvent[] = [];
     const attemptErrors: string[] = [];
+    const candLabel = (c: CandidateRef) =>
+      `${c.provider}/${c.model}${c.thinkingLevel ? `@${c.thinkingLevel}` : ""}`;
+    const findNextCandidateLabel = (
+      fromIdx: number,
+      failedAcp: Set<string>,
+    ): string | undefined => {
+      for (let j = fromIdx + 1; j < candidates.length; j++) {
+        const next = candidates[j];
+        const cfg = this.config.providers[next.provider];
+        if (cfg?.type === "acp" && failedAcp.has(next.provider)) continue;
+        return candLabel(next);
+      }
+      return undefined;
+    };
+    const recordFailoverEvent = (ev: FailoverEvent) => {
+      const dup = failoverEvents.some(
+        (x) => x.from === ev.from && x.status === ev.status && x.error === ev.error,
+      );
+      if (!dup) failoverEvents.push(ev);
+    };
     const maxRounds =
       candidates.length <= 1
         ? 0
@@ -917,6 +965,7 @@ export class DecisionEngine {
 
       for (let i = 0; i < candidates.length; i++) {
         const candidate = candidates[i];
+        const fromLabel = candLabel(candidate);
         const providerCfg = this.config.providers[candidate.provider];
         if (!providerCfg) {
           const msg = `Provider "${candidate.provider}" is not configured`;
@@ -927,14 +976,28 @@ export class DecisionEngine {
             model: candidate.model,
             message: msg,
           });
-          attemptErrors.push(`${candidate.provider}/${candidate.model}: ${msg}`);
+          attemptErrors.push(`${fromLabel}: ${msg}`);
+          const nextLabel = findNextCandidateLabel(i, failedAcpProviders);
+          recordFailoverEvent({
+            from: fromLabel,
+            status: 500,
+            error: msg,
+            ...(nextLabel ? { to: nextLabel } : {}),
+          });
+          console.warn(
+            `[DecisionRouter] [failover] ${fromLabel} failed (500: ${msg}) -> ${nextLabel ? `falling back to ${nextLabel}` : "no further candidate in round"}`,
+          );
           roundSawRetryable = true;
-          failovers += 1;
+          if (i < candidates.length - 1) {
+            failovers += 1;
+          }
           continue;
         }
 
         if (providerCfg.type === "acp" && failedAcpProviders.has(candidate.provider)) {
-          failovers += 1;
+          if (i < candidates.length - 1) {
+            failovers += 1;
+          }
           continue;
         }
 
@@ -954,21 +1017,31 @@ export class DecisionEngine {
             candidate.model,
           );
           this.breaker.recordSuccess(candidate.provider, candidate.model);
+          if (failovers > 0) {
+            if (failoverEvents.length > 0) {
+              failoverEvents[failoverEvents.length - 1].to = fromLabel;
+            }
+            console.warn(
+              `[DecisionRouter] [failover] recovered on ${fromLabel} after ${failovers} failover(s)`,
+            );
+          }
           return {
             result,
             provider: candidate.provider,
             model: candidate.model,
             thinkingLevel: candidate.thinkingLevel,
             failovers,
+            failoverEvents,
           };
         } catch (err) {
           lastError = err;
           const msg = err instanceof Error ? err.message : String(err);
+          const shortMsg = msg.replace(/\s+/g, " ").trim().slice(0, 140);
           const status = err instanceof UpstreamError ? err.status : 500;
           const retryable =
             err instanceof UpstreamError ? err.retryable : isRetryableError(err);
           const retryAfterMs = getRetryAfterMs(err);
-          const errLine = `${candidate.provider}/${candidate.model}: ${msg}`;
+          const errLine = `${fromLabel}: ${msg}`;
           if (!attemptErrors.includes(errLine)) {
             attemptErrors.push(errLine);
           }
@@ -998,9 +1071,22 @@ export class DecisionEngine {
             failedAcpProviders.add(candidate.provider);
           }
 
-          const canFailover =
-            retryable || status === 401 || status === 403 || status === 404;
-          if (!canFailover) {
+          const nextLabel = findNextCandidateLabel(i, failedAcpProviders);
+          recordFailoverEvent({
+            from: fromLabel,
+            status,
+            error: shortMsg,
+            ...(nextLabel ? { to: nextLabel } : {}),
+          });
+          console.warn(
+            `[DecisionRouter] [failover] ${fromLabel} failed (${status}: ${shortMsg}) -> ${nextLabel ? `falling back to ${nextLabel}` : "no further candidate in round"}`,
+          );
+
+          const hasMoreCandidates = i < candidates.length - 1;
+          if (!retryable && !hasMoreCandidates && !roundSawRetryable) {
+            console.error(
+              `[DecisionRouter] [error] all ${candidates.length} candidate(s) failed: ${attemptErrors.join(" | ")}`,
+            );
             if (attemptErrors.length > 1) {
               throw new UpstreamError({
                 status,
@@ -1012,7 +1098,7 @@ export class DecisionEngine {
             }
             throw err;
           }
-          if (i < candidates.length - 1) {
+          if (hasMoreCandidates) {
             failovers += 1;
           }
         }
@@ -1048,6 +1134,9 @@ export class DecisionEngine {
           : lastError instanceof Error
             ? lastError.message
             : "All upstream candidates failed";
+    console.error(
+      `[DecisionRouter] [error] all ${candidates.length} candidate(s) failed: ${lastMsg}`,
+    );
     if (lastError instanceof UpstreamError) {
       throw new UpstreamError({
         status: lastError.status,
@@ -1159,12 +1248,22 @@ export class DecisionEngine {
     }
 
     const firstPass = await this.dispatchCandidates(req, candidates);
+    const firstPassSummary = formatFailoverSummary(
+      firstPass.failoverEvents,
+      `${firstPass.provider}/${firstPass.model}`,
+    );
     let finalDecision: RoutingDecision = {
       ...decision,
       selectedProvider: firstPass.provider,
       selectedModel: firstPass.model,
       ...(firstPass.thinkingLevel ? { thinkingLevel: firstPass.thinkingLevel } : {}),
       failovers: firstPass.failovers,
+      ...(firstPass.failoverEvents.length > 0
+        ? { failoverEvents: firstPass.failoverEvents }
+        : {}),
+      ...(firstPassSummary
+        ? { reason: `${decision.reason} [fallback: ${firstPassSummary}]` }
+        : {}),
     };
     let finalResult = firstPass.result;
     let lightOutcomeRecorded = false;
@@ -1244,21 +1343,32 @@ export class DecisionEngine {
         if (upgradeCandidates.length > 0) {
           try {
             const secondPass = await this.dispatchCandidates(req, upgradeCandidates);
+            const mergedEvents = [
+              ...(firstPass.failoverEvents ?? []),
+              ...(secondPass.failoverEvents ?? []),
+            ];
+            const secondSummary = formatFailoverSummary(
+              secondPass.failoverEvents,
+              `${secondPass.provider}/${secondPass.model}`,
+            );
             finalDecision = {
               ...finalDecision,
               tier: upgradeTier,
               source: "escalation",
               escalated: true,
               cascadeRetried: true,
-              reason: `Cascade retry (${cascadeReason}) -> ${upgradeTier}`,
+              reason: `Cascade retry (${cascadeReason}) -> ${upgradeTier}${secondSummary ? ` [fallback: ${secondSummary}]` : ""}`,
               selectedProvider: secondPass.provider,
               selectedModel: secondPass.model,
               ...(secondPass.thinkingLevel ? { thinkingLevel: secondPass.thinkingLevel } : {}),
               failovers: firstPass.failovers + secondPass.failovers,
+              ...(mergedEvents.length > 0 ? { failoverEvents: mergedEvents } : {}),
             };
             finalResult = secondPass.result;
-          } catch {
-            // Keep firstPass response if upgrade upstream fails
+          } catch (cascadeErr) {
+            console.warn(
+              `[DecisionRouter] [cascade] upgrade to ${upgradeTier} failed (${cascadeErr instanceof Error ? cascadeErr.message : String(cascadeErr)}), keeping first-pass response`,
+            );
           }
         }
       } else if (decision.riskScore !== undefined) {

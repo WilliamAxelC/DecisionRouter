@@ -54,7 +54,13 @@ export {
   type PreflightProbeResult,
   type PreflightSummary,
 } from "./router/preflight.js";
-export { DecisionEngine } from "./router/engine.js";
+export {
+  buildModelExecutionLanes,
+  getAcpProfileCapacity,
+  isSingleProfileAcpProvider,
+  type ModelExecutionLane,
+} from "./router/lane-scheduler.js";
+export { DecisionEngine, formatFailoverSummary } from "./router/engine.js";
 export { DecisionStore, type CalibrationRecord } from "./storage/db.js";
 export { createApp } from "./server.js";
 export {

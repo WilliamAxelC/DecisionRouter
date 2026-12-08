@@ -1049,5 +1049,69 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
       expect(t).toContain("Head-to-Head Model Selection");
       expect(t).toContain("gemini/gemini-2.5-flash");
     }
+
+    // [6] Logs -> Recent Decisions surfaces failover fallback summary & HTTP error status within bounds
+    state.modal = null;
+    state.tab = "logs";
+    state.logsView = "decisions";
+    state.recentDecisions = [
+      {
+        createdAtMs: Date.now() - 1000,
+        protocol: "openai",
+        requestedModel: "auto",
+        profile: "auto:quality",
+        tier: "standard",
+        source: "heuristic",
+        reason: "ok",
+        selectedProvider: "oa",
+        selectedModel: "light-healthy",
+        decisionMs: 1.2,
+        totalMs: 420,
+        cacheSticky: false,
+        escalated: false,
+        failovers: 1,
+        failoverSummary: "oa/broken (503: timeout) -> oa/light-healthy",
+        inputTokens: 10,
+        outputTokens: 5,
+        cachedInputTokens: 0,
+        estimatedCostUsd: 0.0001,
+        baselineCostUsd: 0.001,
+        statusCode: 200,
+      },
+      {
+        createdAtMs: Date.now(),
+        protocol: "openai",
+        requestedModel: "auto",
+        profile: "auto:quality",
+        tier: "error",
+        source: "error",
+        reason: "Upstream error: all models down",
+        selectedProvider: "oa",
+        selectedModel: "broken",
+        decisionMs: 0,
+        totalMs: 110,
+        cacheSticky: false,
+        escalated: false,
+        failovers: 0,
+        failoverSummary: "all models down",
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+        estimatedCostUsd: 0,
+        baselineCostUsd: 0,
+        statusCode: 503,
+      },
+    ];
+    for (const { cols, rows } of [
+      { cols: 80, rows: 24 },
+      { cols: 140, rows: 36 },
+    ]) {
+      const f = renderTuiFrame(state, cols, rows);
+      expect(f.length).toBeLessThanOrEqual(rows);
+      for (const line of f) expect(visibleLength(line)).toBeLessThanOrEqual(cols);
+      const t = f.map(stripAnsi).join("\n");
+      expect(t).toContain("[FALLBACK x1");
+      expect(t).toContain("ERR 503");
+    }
   });
 });

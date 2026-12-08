@@ -1319,8 +1319,14 @@ function renderLogsBody(
       : state.recentDecisions.length > 0
         ? state.recentDecisions.map((d) => {
             const ts = new Date(d.createdAtMs).toTimeString().slice(0, 8);
+            if (d.statusCode >= 400) {
+              return `${ts} [${d.profile}] ERR ${d.statusCode} ${d.selectedProvider}/${d.selectedModel} — ${d.reason}`;
+            }
             const spec = d.specialist ? `:${d.specialist}` : "";
-            return `${ts} [${d.profile}] ${d.tier}${spec} -> ${d.selectedProvider}/${d.selectedModel} (${d.decisionMs.toFixed(1)}ms/${d.totalMs.toFixed(0)}ms $${d.estimatedCostUsd.toFixed(5)})`;
+            const fbTag = d.failovers > 0 ? ` [FALLBACK x${d.failovers}]` : "";
+            const fbDetail =
+              d.failovers > 0 && d.failoverSummary ? ` ${d.failoverSummary}` : "";
+            return `${ts} [${d.profile}] ${d.tier}${spec} -> ${d.selectedProvider}/${d.selectedModel}${fbTag} (${d.decisionMs.toFixed(1)}ms/${d.totalMs.toFixed(0)}ms $${d.estimatedCostUsd.toFixed(5)})${fbDetail}`;
           })
         : ["(No routing decisions logged yet)"];
 

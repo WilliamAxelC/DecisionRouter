@@ -36,6 +36,10 @@ import {
   runWithConcurrency,
 } from "./calibration-suite.js";
 import { DecisionEngine } from "./engine.js";
+import {
+  buildModelExecutionLanes,
+  isSingleProfileAcpProvider,
+} from "./lane-scheduler.js";
 import { runCandidatePreflight, type PreflightSummary } from "./preflight.js";
 import { tierRank } from "./session-store.js";
 
@@ -75,6 +79,7 @@ export interface BenchmarkProgressEvent {
     | "light-arm"
     | "medium-arm"
     | "smart-arm"
+    | "baselines"
     | "model-arm"
     | "summarize";
   arm?:
@@ -103,6 +108,7 @@ export interface RunBenchmarkSuiteOptions {
   profileName?: string;
   useClassifier?: boolean;
   concurrency?: number;
+  parallelModels?: boolean;
   skipPreflight?: boolean;
   maxRecoveryPasses?: number;
   recoveryDelayMs?: number;
@@ -360,6 +366,8 @@ export interface BenchmarkSuiteReport {
   abortedReason?: string;
   runMeta?: {
     concurrency: number;
+    parallelModels?: boolean;
+    parallelLanes?: number;
     classifierProvider: string;
     classifierTimeoutMs: number;
     tierModels: Record<BaseTier, string>;
@@ -623,16 +631,6 @@ function percentile(values: number[], pct: number, decimals = 1): number {
     Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1),
   );
   return Number(sorted[idx].toFixed(decimals));
-}
-
-function isSingleProfileAcpProvider(
-  config: RouterConfig,
-  providerName: string,
-): boolean {
-  const p = config.providers[providerName];
-  if (!p || p.type !== "acp") return false;
-  if (p.acpCommand) return (p.acpProfiles?.length ?? 0) <= 1;
-  return (p.acpProfiles?.length ?? 0) === 1;
 }
 
 /**
@@ -1654,8 +1652,10 @@ export async function runBenchmarkSuite(
 
   const runDirectBaselineArm = async (
     arm: "light-only" | "medium-only" | "smart-only" | "model",
-    phase: "light-arm" | "medium-arm" | "smart-arm" | "model-arm",
+    phase: "light-arm" | "medium-arm" | "smart-arm" | "baselines" | "model-arm",
     cand: CandidateRef | undefined,
+    armConcurrencyOverride?: number,
+    serializedLane = false,
   ): Promise<ArmTaskRecord[]> => {
     if (!cand || !effConfig.providers[cand.provider]) return [];
     const providerCfg = effConfig.providers[cand.provider];
@@ -1664,8 +1664,11 @@ export async function runBenchmarkSuite(
     const recordsByIndex: Array<ArmTaskRecord | undefined> = new Array(tasks.length);
     const armConcurrency = isSingleProfileAcpProvider(effConfig, cand.provider)
       ? 1
-      : concurrency;
-    if (concurrency > 1 && armConcurrency === 1) {
+      : (armConcurrencyOverride ?? concurrency);
+    if (
+      (concurrency > 1 && armConcurrency === 1) ||
+      (serializedLane && isSingleProfileAcpProvider(effConfig, cand.provider))
+    ) {
       singleProfileAcpSerializedProviders.add(cand.provider);
     }
 
@@ -1898,6 +1901,9 @@ export async function runBenchmarkSuite(
     return recordsByIndex.filter((r): r is ArmTaskRecord => Boolean(r));
   };
 
+  const parallelModels = options.parallelModels ?? true;
+  let executedParallelLanes = 0;
+
   let routingRecords: ArmTaskRecord[] = [];
   let routerRecords: ArmTaskRecord[] = [];
   let lightRecords: ArmTaskRecord[] = [];
@@ -2058,17 +2064,53 @@ export async function runBenchmarkSuite(
       options.signal,
     );
   } else if (options.mode === "model-compare") {
-    for (const cand of compareCandidates) {
-      if (options.signal?.aborted) break;
-      const modelKey = formatCandidateKey(cand);
-      const recs = await runDirectBaselineArm("model", "model-arm", cand);
-      if (recs.length > 0) {
-        modelArmResults.push({
-          cand,
-          summary: summarizeArm("model", modelKey, recs, modelKey),
-          records: recs,
-        });
-      }
+    const indexed = compareCandidates.map((cand, idx) => ({ cand, idx }));
+    const lanes = buildModelExecutionLanes(
+      effConfig,
+      indexed,
+      (x) => x.cand.provider,
+      { concurrency, parallelModels },
+    );
+    executedParallelLanes = lanes.length;
+    const modelArmResultsByIndex: Array<
+      | {
+          cand: CandidateRef;
+          summary: BenchmarkArmSummary;
+          records: ArmTaskRecord[];
+        }
+      | undefined
+    > = new Array(compareCandidates.length);
+    const maxParallelLanes = Math.min(Math.max(1, lanes.length), 6);
+
+    await runWithConcurrency(
+      lanes,
+      maxParallelLanes,
+      async (lane) => {
+        const serializedLane = lane.items.length > 1;
+        for (const { item, perItemConcurrency } of lane.items) {
+          if (options.signal?.aborted) break;
+          const modelKey = formatCandidateKey(item.cand);
+          const recs = await runDirectBaselineArm(
+            "model",
+            "model-arm",
+            item.cand,
+            perItemConcurrency,
+            serializedLane,
+          );
+          if (recs.length > 0) {
+            modelArmResultsByIndex[item.idx] = {
+              cand: item.cand,
+              summary: summarizeArm("model", modelKey, recs, modelKey),
+              records: recs,
+            };
+          }
+        }
+      },
+      options.signal,
+    );
+
+    for (const item of modelArmResultsByIndex) {
+      if (item) modelArmResults.push(item);
     }
   } else {
     // 1. Run DecisionRouter full execution arm
@@ -2352,14 +2394,53 @@ export async function runBenchmarkSuite(
 
     routerRecords = routerRecordsByIndex.filter((r): r is ArmTaskRecord => Boolean(r));
 
-    if (canRunLight && !options.signal?.aborted) {
-      lightRecords = await runDirectBaselineArm("light-only", "light-arm", lightCand);
+    const baselineSpecs: Array<{
+      arm: "light-only" | "medium-only" | "smart-only";
+      defaultPhase: "light-arm" | "medium-arm" | "smart-arm";
+      cand: CandidateRef;
+    }> = [];
+    if (canRunLight && lightCand) {
+      baselineSpecs.push({ arm: "light-only", defaultPhase: "light-arm", cand: lightCand });
     }
-    if (canRunMedium && !options.signal?.aborted) {
-      mediumRecords = await runDirectBaselineArm("medium-only", "medium-arm", mediumCand);
+    if (canRunMedium && mediumCand) {
+      baselineSpecs.push({ arm: "medium-only", defaultPhase: "medium-arm", cand: mediumCand });
     }
-    if (canRunSmart && !options.signal?.aborted) {
-      smartRecords = await runDirectBaselineArm("smart-only", "smart-arm", smartCand);
+    if (canRunSmart && smartCand) {
+      baselineSpecs.push({ arm: "smart-only", defaultPhase: "smart-arm", cand: smartCand });
+    }
+
+    if (baselineSpecs.length > 0 && !options.signal?.aborted) {
+      const baselineLanes = buildModelExecutionLanes(
+        effConfig,
+        baselineSpecs,
+        (s) => s.cand.provider,
+        { concurrency, parallelModels },
+      );
+      executedParallelLanes = baselineLanes.length;
+      const baselinePhase = baselineLanes.length > 1 ? "baselines" : undefined;
+      const maxParallelLanes = Math.min(Math.max(1, baselineLanes.length), 6);
+
+      await runWithConcurrency(
+        baselineLanes,
+        maxParallelLanes,
+        async (lane) => {
+          const serializedLane = lane.items.length > 1;
+          for (const { item, perItemConcurrency } of lane.items) {
+            if (options.signal?.aborted) break;
+            const recs = await runDirectBaselineArm(
+              item.arm,
+              baselinePhase ?? item.defaultPhase,
+              item.cand,
+              perItemConcurrency,
+              serializedLane,
+            );
+            if (item.arm === "light-only") lightRecords = recs;
+            else if (item.arm === "medium-only") mediumRecords = recs;
+            else smartRecords = recs;
+          }
+        },
+        options.signal,
+      );
     }
   }
 
@@ -2646,6 +2727,8 @@ export async function runBenchmarkSuite(
     ...(abortedReason ? { abortedReason } : {}),
     runMeta: {
       concurrency,
+      parallelModels,
+      ...(executedParallelLanes > 0 ? { parallelLanes: executedParallelLanes } : {}),
       classifierProvider: effConfig.decisionModel.provider,
       classifierTimeoutMs: effConfig.decisionModel.timeoutMs,
       tierModels,
@@ -2875,7 +2958,7 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
     `- **Run ID:** \`${report.runId}\``,
     `- **Timestamp:** ${report.timestamp}`,
     `- **Profile:** \`${report.profile}\` | **Classifier:** \`${report.useClassifier ? "configured" : "heuristic"}\``,
-    `- **Tasks:** ${report.taskCount} | **Concurrency:** ${report.runMeta?.concurrency ?? "-"} | **Elapsed:** ${(report.elapsedMs / 1000).toFixed(2)}s | **Cancelled:** ${report.cancelled}`,
+    `- **Tasks:** ${report.taskCount} | **Concurrency:** ${report.runMeta?.concurrency ?? "-"}${report.runMeta?.parallelLanes && report.runMeta.parallelLanes > 1 ? ` (${report.runMeta.parallelLanes} parallel model lanes)` : ""} | **Elapsed:** ${(report.elapsedMs / 1000).toFixed(2)}s | **Cancelled:** ${report.cancelled}`,
     ...(report.abortedReason
       ? [`- **Status / Abort Reason:** \`${report.abortedReason}\``]
       : []),
