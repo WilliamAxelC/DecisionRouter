@@ -59,6 +59,7 @@ const BOOLEAN_CLI_FLAGS = new Set([
   "save",
   "no-save",
   "skip-preflight",
+  "sequential",
 ]);
 
 function parseArgs(argv: string[]) {
@@ -112,8 +113,8 @@ Usage:
   decision-router status [--config path] [--json]
   decision-router logs [--config path] [--lines 50] [--follow|-f]
   decision-router setup [--config config.yaml] [--non-interactive] [--preset hybrid-3tier|local-cloud|multi-api|acp-3tier|gemini-free|custom]
-  decision-router calibrate [--config path] [--profile auto|all] [--concurrency 2] [--no-classifier] [--skip-preflight] [--dry-run] [--reset] [--json]
-  decision-router benchmark [--config path] [--preset fast|balanced|complete] [--mode router-only|ab-compare|model-compare|routing-only] [--models p/m1,p/m2] [--profile auto] [--concurrency 2] [--no-classifier] [--skip-preflight] [--save|--no-save] [--json]
+  decision-router calibrate [--config path] [--profile auto|all] [--concurrency 2] [--sequential] [--no-classifier] [--skip-preflight] [--dry-run] [--reset] [--json]
+  decision-router benchmark [--config path] [--preset fast|balanced|complete] [--mode router-only|ab-compare|model-compare|routing-only] [--models p/m1,p/m2] [--profile auto] [--concurrency 2] [--sequential] [--no-classifier] [--skip-preflight] [--save|--no-save] [--json]
   decision-router probe-acp [preset|command|--all] [--args "..."] [--working-dir path] [--secret-dir path] [--cwd path] [--runtime-provider openai-env] [--timeout ms] [--json]
   decision-router export [--config path] [--format bundle|json|md|csv] [--hours 24] [--limit 200] [--out path] [--json]
   decision-router stats [--hours 24] [--db path] [--config path]
@@ -321,6 +322,7 @@ async function main() {
           store,
           profileNames,
           concurrency: Number.isFinite(parsedConc) ? parsedConc : 2,
+          parallelModels: flags.sequential !== "true",
           useClassifier: flags["no-classifier"] !== "true",
           dryRun: flags["dry-run"] === "true",
           skipPreflight: flags["skip-preflight"] === "true",
@@ -407,6 +409,7 @@ async function main() {
         profileName: flags.profile?.trim() || undefined,
         useClassifier: flags["no-classifier"] !== "true",
         concurrency: Number.isFinite(parsedConc) && parsedConc > 0 ? parsedConc : 2,
+        parallelModels: flags.sequential !== "true",
         skipPreflight: flags["skip-preflight"] === "true",
         ...(compareModels && compareModels.length > 0 ? { compareModels } : {}),
         signal: ac.signal,

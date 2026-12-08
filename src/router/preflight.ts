@@ -14,6 +14,7 @@ import {
 import type { CandidateRef } from "../types/ir.js";
 import { formatCandidateKey } from "./auto-calibrator.js";
 import { isAbortError, raceWithAbort, runWithConcurrency } from "./calibration-suite.js";
+import { buildModelExecutionLanes } from "./lane-scheduler.js";
 
 export interface PreflightProbeResult {
   candidateKey: string;
@@ -129,28 +130,17 @@ export async function runCandidatePreflight(
     }
   }
 
-  // Group single-profile ACP providers together so probes run sequentially per provider,
-  // avoiding busy-wait collisions during 20s+ workspace cold boots.
-  const buckets: Array<Array<[string, CandidateRef]>> = [];
-  const acpBuckets = new Map<string, Array<[string, CandidateRef]>>();
-  for (const entry of entries) {
-    const [, cand] = entry;
-    const provCfg = opts.config.providers[cand.provider];
-    if (provCfg?.type === "acp" && provCfg.acpProfiles.length <= 1) {
-      let bucket = acpBuckets.get(cand.provider);
-      if (!bucket) {
-        bucket = [];
-        acpBuckets.set(cand.provider, bucket);
-        buckets.push(bucket);
-      }
-      bucket.push(entry);
-    } else {
-      buckets.push([entry]);
-    }
-  }
-
+  const lanes = buildModelExecutionLanes(
+    opts.config,
+    entries,
+    ([, cand]) => cand.provider,
+    { concurrency: 1, parallelModels: true },
+  );
+  const laneConcurrency = Math.min(
+    Math.max(1, lanes.length),
+    Math.max(4, Math.min(8, opts.concurrency ?? 4)),
+  );
   const resultsByKey = new Map<string, PreflightProbeResult>();
-  const concurrency = Math.max(1, Math.min(4, opts.concurrency ?? 2));
   let completed = 0;
 
   const probeOne = async ([candidateKey, cand]: [string, CandidateRef]) => {
@@ -264,12 +254,12 @@ export async function runCandidatePreflight(
   };
 
   await runWithConcurrency(
-    buckets,
-    concurrency,
-    async (bucket) => {
-      for (const entry of bucket) {
+    lanes,
+    laneConcurrency,
+    async (lane) => {
+      for (const { item } of lane.items) {
         if (opts.signal?.aborted) return;
-        await probeOne(entry);
+        await probeOne(item);
       }
     },
     opts.signal,

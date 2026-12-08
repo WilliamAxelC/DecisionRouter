@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Parallel Cross-Tier Execution for Calibration, Benchmark & Preflight (`src/router/lane-scheduler.ts`, `src/router/calibration-suite.ts`, `src/router/benchmark-suite.ts`, `src/router/preflight.ts`, `src/cli.ts`, `src/index.ts`)**:
+  - Added shared provider/ACP-safe lane scheduler (`buildModelExecutionLanes`, `getAcpProfileCapacity`, `isSingleProfileAcpProvider`) that runs distinct HTTP providers and multi-profile ACP pools in parallel across all 3 tiers while serializing single-profile ACP providers into dedicated sequential lanes and splitting concurrency across models sharing the same HTTP provider.
+  - Parallelized `runActiveCalibration` across tier models (plus concurrent classifier risk scoring and parallel per-model recovery lanes), `runBenchmarkSuite` (`ab-compare` `baselines` phase across Light/Medium/Smart and `model-compare` head-to-head arms preserving deterministic output order), and `runCandidatePreflight`, with `parallelModels?: boolean` option and `--sequential` CLI opt-out on `calibrate` and `benchmark`.
+
 ### Added
 - **Cross-Tier Model Fallback Chain & Failover/Failure Observability (`src/router/engine.ts`, `src/server.ts`, `src/storage/db.ts`, `src/tui/app.ts`, `src/dashboard/ui.ts`, `src/utils/report-export.ts`, `src/types/ir.ts`, `src/index.ts`)**:
   - Expanded `DecisionEngine.getTierCandidates` to build a complete cross-tier candidate chain (target tier -> all higher tiers -> all lower tiers as survival fallback) and updated `dispatchCandidates` to fail over across remaining candidates on any upstream failure while keeping non-retryable `400`/`422` free of extra sleep rounds.

@@ -15,6 +15,7 @@ import {
   selectBenchmarkTasks,
   type BenchmarkProgressEvent,
 } from "../src/router/benchmark-suite.js";
+import { buildModelExecutionLanes } from "../src/router/lane-scheduler.js";
 
 const serversToClose: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -888,5 +889,248 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     );
     expect(failoverRes.decision.selectedProvider).toBe("healthy");
     expect(failoverRes.decision.failovers).toBe(1);
+  });
+
+  it("partitions models into ACP/provider-safe parallel execution lanes via buildModelExecutionLanes", () => {
+    const cfg = RouterConfigSchema.parse({
+      providers: {
+        httpA: { type: "openai", baseUrl: "http://127.0.0.1:1/v1", apiKey: "a", models: {} },
+        httpB: { type: "openai", baseUrl: "http://127.0.0.1:2/v1", apiKey: "b", models: {} },
+        httpC: { type: "openai", baseUrl: "http://127.0.0.1:3/v1", apiKey: "c", models: {} },
+        acpSingle: { type: "acp", acpAgent: "qwenpaw", acpProfiles: ["p1"], models: {} },
+        acpDual: { type: "acp", acpAgent: "kimi", acpProfiles: ["p1", "p2"], models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "httpA", model: "m1" }],
+        standard: [{ provider: "httpB", model: "m2" }],
+        complex: [{ provider: "httpC", model: "m3" }],
+        frontier: [{ provider: "httpC", model: "m3" }],
+      },
+    });
+
+    // 1. 3 distinct HTTP providers -> 3 parallel lanes, each perItemConcurrency = concurrency
+    const distinctHttp = buildModelExecutionLanes(
+      cfg,
+      [
+        { provider: "httpA", model: "m1" },
+        { provider: "httpB", model: "m2" },
+        { provider: "httpC", model: "m3" },
+      ],
+      (c) => c.provider,
+      { concurrency: 3 },
+    );
+    expect(distinctHttp).toHaveLength(3);
+    expect(distinctHttp.every((l) => l.items.length === 1 && l.items[0].perItemConcurrency === 3)).toBe(true);
+
+    // 2. 3 models sharing 1 HTTP provider (concurrency=2) -> 3 parallel lanes, perItemConcurrency=1
+    const sharedHttp = buildModelExecutionLanes(
+      cfg,
+      [
+        { provider: "httpA", model: "m1" },
+        { provider: "httpA", model: "m2" },
+        { provider: "httpA", model: "m3" },
+      ],
+      (c) => c.provider,
+      { concurrency: 2 },
+    );
+    expect(sharedHttp).toHaveLength(3);
+    expect(sharedHttp.every((l) => l.items.length === 1 && l.items[0].perItemConcurrency === 1)).toBe(true);
+
+    // 3. 3 models sharing 1 single-profile ACP provider -> collapsed to 1 sequential lane
+    const singleAcp = buildModelExecutionLanes(
+      cfg,
+      [
+        { provider: "acpSingle", model: "m1" },
+        { provider: "acpSingle", model: "m2" },
+        { provider: "acpSingle", model: "m3" },
+      ],
+      (c) => c.provider,
+      { concurrency: 4 },
+    );
+    expect(singleAcp).toHaveLength(1);
+    expect(singleAcp[0].items).toHaveLength(3);
+    expect(singleAcp[0].items.every((x) => x.perItemConcurrency === 1)).toBe(true);
+
+    // 4. Mixed: 2 models on single-profile ACP + 1 model on HTTP -> 2 lanes
+    const mixed = buildModelExecutionLanes(
+      cfg,
+      [
+        { provider: "acpSingle", model: "m1" },
+        { provider: "acpSingle", model: "m2" },
+        { provider: "httpA", model: "m3" },
+      ],
+      (c) => c.provider,
+      { concurrency: 2 },
+    );
+    expect(mixed).toHaveLength(2);
+    expect(mixed[0].items).toHaveLength(2);
+    expect(mixed[1].items).toHaveLength(1);
+
+    // 5. Multi-profile ACP (acpProfiles=2) with 3 models -> 2 lanes, perItemConcurrency=1 (<=2 in-flight)
+    const dualAcp = buildModelExecutionLanes(
+      cfg,
+      [
+        { provider: "acpDual", model: "m1" },
+        { provider: "acpDual", model: "m2" },
+        { provider: "acpDual", model: "m3" },
+      ],
+      (c) => c.provider,
+      { concurrency: 4 },
+    );
+    expect(dualAcp).toHaveLength(2);
+    expect(dualAcp.flatMap((l) => l.items)).toHaveLength(3);
+    expect(dualAcp.every((l) => l.items.every((x) => x.perItemConcurrency === 1))).toBe(true);
+
+    // 6. parallelModels: false -> 1 serial lane
+    const serial = buildModelExecutionLanes(
+      cfg,
+      [
+        { provider: "httpA", model: "m1" },
+        { provider: "httpB", model: "m2" },
+        { provider: "httpC", model: "m3" },
+      ],
+      (c) => c.provider,
+      { concurrency: 2, parallelModels: false },
+    );
+    expect(serial).toHaveLength(1);
+    expect(serial[0].items).toHaveLength(3);
+  });
+
+  it("runs ab-compare baselines and model-compare in parallel across 3 tier models while preserving accuracy and order", async () => {
+    const byPrompt = new Map(BENCHMARK_TASKS.map((t) => [t.prompt, t]));
+    let trackPhase: "ignore" | "baselines" | "model-compare" = "ignore";
+    const inFlightModels = new Set<string>();
+    let maxConcurrentBaselineModels = 0;
+    let maxConcurrentCompareModels = 0;
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model?: string;
+          messages?: Array<{ content?: string }>;
+        };
+        const model = String(body.model ?? "");
+        const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+        const task = byPrompt.get(prompt);
+
+        if (trackPhase !== "ignore") {
+          inFlightModels.add(model);
+          if (trackPhase === "baselines" && inFlightModels.size > maxConcurrentBaselineModels) {
+            maxConcurrentBaselineModels = inFlightModels.size;
+          }
+          if (trackPhase === "model-compare" && inFlightModels.size > maxConcurrentCompareModels) {
+            maxConcurrentCompareModels = inFlightModels.size;
+          }
+        }
+
+        // Make light-model slower in model-compare to prove output order still matches input order
+        const delayMs =
+          trackPhase === "model-compare" && model === "light-model" ? 55 : 35;
+
+        setTimeout(() => {
+          inFlightModels.delete(model);
+          let answer = "WRONG";
+          if (task) {
+            if (model === "smart-model") answer = task.expectedHint;
+            else if (model === "mid-model" && task.band !== "frontier") answer = task.expectedHint;
+            else if (model === "light-model" && (task.band === "trivial" || task.band === "standard")) {
+              answer = task.expectedHint;
+            }
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "par-bench",
+              model,
+              choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 },
+            }),
+          );
+        }, delayMs);
+      });
+    });
+    serversToClose.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+
+    const cfg = RouterConfigSchema.parse({
+      providers: {
+        provLight: {
+          type: "openai",
+          baseUrl,
+          apiKey: "k1",
+          models: { "light-model": { inputPer1M: 0.1, outputPer1M: 0.4 } },
+        },
+        provMid: {
+          type: "openai",
+          baseUrl,
+          apiKey: "k2",
+          models: { "mid-model": { inputPer1M: 1.0, outputPer1M: 3.0 } },
+        },
+        provSmart: {
+          type: "openai",
+          baseUrl,
+          apiKey: "k3",
+          models: { "smart-model": { inputPer1M: 10.0, outputPer1M: 30.0 } },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "provLight", model: "light-model" }],
+        standard: [{ provider: "provMid", model: "mid-model" }],
+        complex: [{ provider: "provMid", model: "mid-model" }],
+        frontier: [{ provider: "provSmart", model: "smart-model" }],
+      },
+    });
+
+    // 1. ab-compare: baselines (Light + Medium + Smart) execute concurrently in phase="baselines"
+    const abPhases = new Set<string>();
+    const abReport = await runBenchmarkSuite({
+      config: cfg,
+      preset: "fast",
+      mode: "ab-compare",
+      useClassifier: false,
+      skipPreflight: true,
+      concurrency: 2,
+      onProgress: (ev) => {
+        abPhases.add(ev.phase);
+        if (ev.phase === "baselines") trackPhase = "baselines";
+      },
+    });
+    expect(abPhases.has("baselines")).toBe(true);
+    expect(maxConcurrentBaselineModels).toBe(3);
+    expect(abReport.runMeta?.parallelLanes).toBe(3);
+    expect(abReport.runMeta?.parallelModels).toBe(true);
+    expect(abReport.arms.lightOnly?.accuracyPct).toBe(50);
+    expect(abReport.arms.mediumOnly?.accuracyPct).toBe(75);
+    expect(abReport.arms.smartOnly?.accuracyPct).toBe(100);
+    expect(abReport.comparisons?.vsLight?.matchedTasks).toBe(8);
+    expect(abReport.comparisons?.vsMedium?.matchedTasks).toBe(8);
+    expect(abReport.comparisons?.vsSmart?.matchedTasks).toBe(8);
+
+    // 2. model-compare: all 3 tier models run concurrently and preserve exact input order
+    inFlightModels.clear();
+    trackPhase = "model-compare";
+    const h2hReport = await runBenchmarkSuite({
+      config: cfg,
+      preset: "fast",
+      mode: "model-compare",
+      compareModels: [
+        { provider: "provLight", model: "light-model" },
+        { provider: "provMid", model: "mid-model" },
+        { provider: "provSmart", model: "smart-model" },
+      ],
+      skipPreflight: true,
+      concurrency: 2,
+    });
+    expect(maxConcurrentCompareModels).toBe(3);
+    expect(h2hReport.runMeta?.parallelLanes).toBe(3);
+    expect(h2hReport.arms.models?.map((m) => m.modelKey)).toEqual([
+      "provLight/light-model",
+      "provMid/mid-model",
+      "provSmart/smart-model",
+    ]);
+    expect(formatBenchmarkMarkdown(h2hReport)).toContain("3 parallel model lanes");
   });
 });
