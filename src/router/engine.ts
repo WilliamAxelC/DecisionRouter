@@ -998,7 +998,9 @@ export class DecisionEngine {
             failedAcpProviders.add(candidate.provider);
           }
 
-          if (!retryable) {
+          const canFailover =
+            retryable || status === 401 || status === 403 || status === 404;
+          if (!canFailover) {
             if (attemptErrors.length > 1) {
               throw new UpstreamError({
                 status,

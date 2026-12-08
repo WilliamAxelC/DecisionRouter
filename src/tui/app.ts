@@ -2201,16 +2201,25 @@ export async function runControlCenterTui(opts?: {
               });
               if (job.recentEvents.length > 12) job.recentEvents.length = 12;
             } else if (ev.phase === "probe") {
-              if (ev.passed) job.passed += 1;
-              else if (ev.error) job.errors += 1;
-              else job.failed += 1;
+              if (ev.retrying) {
+                if (!ev.error) {
+                  job.errors = Math.max(0, job.errors - 1);
+                  if (ev.passed) job.passed += 1;
+                  else job.failed += 1;
+                }
+              } else {
+                if (ev.passed) job.passed += 1;
+                else if (ev.error) job.errors += 1;
+                else job.failed += 1;
+              }
               const lat =
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
+              const retryTag = ev.retrying ? "[retry] " : "";
               const errNote = ev.error ? ` err:${ev.error.slice(0, 28)}` : "";
-              job.currentItem = `${ev.candidateKey ?? ""} · ${ev.probeId ?? ""}${lat}`;
+              job.currentItem = `${retryTag}${ev.candidateKey ?? ""} · ${ev.probeId ?? ""}${lat}`;
               job.recentEvents.unshift({
-                text: `${mark} ${ev.candidateKey ?? ""} ${ev.probeId ?? ""} (${ev.band ?? ""})${lat}${errNote}`,
+                text: `${mark} ${retryTag}${ev.candidateKey ?? ""} ${ev.probeId ?? ""} (${ev.band ?? ""})${lat}${errNote}`,
                 ok: ev.passed,
               });
               if (job.recentEvents.length > 12) job.recentEvents.length = 12;
@@ -2349,17 +2358,26 @@ export async function runControlCenterTui(opts?: {
               });
               if (job.recentEvents.length > 12) job.recentEvents.length = 12;
             } else if (ev.phase !== "summarize") {
-              if (ev.passed) job.passed += 1;
-              else if (ev.error) job.errors += 1;
-              else job.failed += 1;
+              if (ev.retrying) {
+                if (!ev.error) {
+                  job.errors = Math.max(0, job.errors - 1);
+                  if (ev.passed) job.passed += 1;
+                  else job.failed += 1;
+                }
+              } else {
+                if (ev.passed) job.passed += 1;
+                else if (ev.error) job.errors += 1;
+                else job.failed += 1;
+              }
               const lat =
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mdl = ev.selectedModel ? ` ${ev.selectedModel}` : "";
               const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
+              const retryTag = ev.retrying ? "[retry] " : "";
               const errNote = ev.error ? ` err:${ev.error.slice(0, 24)}` : "";
-              job.currentItem = `${ev.arm ?? ev.phase} · ${ev.taskId ?? ""}${mdl}${lat}`;
+              job.currentItem = `${retryTag}${ev.arm ?? ev.phase} · ${ev.taskId ?? ""}${mdl}${lat}`;
               job.recentEvents.unshift({
-                text: `${mark} [${ev.arm ?? ev.phase}] ${ev.taskId ?? ""} (${ev.band ?? ""})${mdl}${lat}${errNote}`,
+                text: `${mark} ${retryTag}[${ev.arm ?? ev.phase}] ${ev.taskId ?? ""} (${ev.band ?? ""})${mdl}${lat}${errNote}`,
                 ok: ev.passed,
               });
               if (job.recentEvents.length > 12) job.recentEvents.length = 12;

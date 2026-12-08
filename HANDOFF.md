@@ -3,7 +3,7 @@
 ## Last updated
 - Date: 2026-12-08
 - Agent/model: Antigravity
-- Branch @ commit: `huawei` (Huawei ACP presets + default guarded `gdeclaw` secret-store bootstrap + Huawei Ascend API `http://models.ascend.huawei.com/v1` + unified bounded retries across all HTTP/ACP adapters, preflight, benchmark, calibration, and `--skip-preflight`)
+- Branch @ commit: `huawei` (Huawei ACP presets + default guarded `gdeclaw` secret-store bootstrap + Huawei Ascend API `http://models.ascend.huawei.com/v1` + deferred benchmark/calibration infra recovery passes, `401`/`403`/`404` candidate failover, matched-task comparisons, unified bounded retries, and `--skip-preflight`)
 
 ## Current state
 - **Report & Diagnostic Exporting (`src/utils/report-export.ts`, `src/tui/app.ts`, `src/server.ts`, `src/dashboard/ui.ts`, `src/cli.ts`)**:
@@ -14,7 +14,7 @@
   - 20-probe active calibration (`[c]` on Dashboard and after Setup Step 5) runs asynchronously in the background without freezing the TUI (`modalLock` unused), showing live phase, progress bar, pass/fail/error counts, current item, and recent events on Dashboard (`80x24` & `120x36`), in the status bar across all `[1-6]` tabs, and inside `[v]` live modal; supports `[K]` `AbortSignal` cancellation without writing partial thresholds to SQLite and `[X]` dismiss after completion.
   - Built-in 32-task stratified Benchmark Suite supports `fast` (8 tasks), `balanced` (16 tasks), and `complete` (32 tasks) presets across `router-only`, `ab-compare`, and `routing-only` modes with configurable profile, classifier toggle, concurrency, and `data/benchmarks/` JSON/Markdown artifact saving (`[b]` in TUI Dashboard or `decision-router benchmark` / `pnpm benchmark`).
   - Shared preflight health check (`src/router/preflight.ts`) serializes single-profile ACP probes (`60s` timeout), retries transient failures (`408`/`429`/`5xx`/network/stream/empty-response) with exponential backoff across both HTTP APIs and ACP models, and verifies non-empty responses before calibration (`[c]`) or benchmark (`[b]`) (`--skip-preflight` flag supported on CLI).
-  - Benchmark & calibration reports (`src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`) separate `infraErrors` from `taskFailures`, return `accuracyPct: null` (`n/a (no valid runs)`) when `validTasks === 0`, guard degenerate comparisons with `null`, and capture `DecisionEngine.executePlan` routing audit (`sourceCounts`, `decisionMs`) even when upstream execution fails.
+  - Benchmark & calibration suites (`src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`, `src/tui/app.ts`) retry transient & unexpected `401`/`403` hiccups in-place, run up to `2` sequential deferred end-of-arm/probe recovery passes (`maxRecoveryPasses`, `recoveryDelayMs`, anti-stall `isPermanentQuotaOrAuthError` guard, live `[retry]` TUI updates), compute matched-task comparisons (`matchedTasksVsLight`, `matchedTasksVsSmart`) so partial infra failures never skew deltas, separate `infraErrors` from `taskFailures`, return `accuracyPct: null` (`n/a (no valid runs)`) when `validTasks === 0`, and capture `DecisionEngine.executePlan` routing audit (`sourceCounts`, `decisionMs`) even when upstream execution fails.
 - **5-Step Interactive Setup Wizard & Custom API Options (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/config/editor.ts`, `src/tui/setup.ts`)**:
   - First run or `pnpm setup` opens the standalone 5-step wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`); `pnpm ui` / `decision-router` opens the full 6-tab Control Center (`Dashboard`, `Setup`, `Settings`, `Models`, `Keys`, `Logs`).
   - `PROVIDER_CATALOG` (`src/tui/setup.ts`) and `MANAGED_ENV_KEYS` (`src/tui/app.ts`) include `huawei-ascend` (`http://models.ascend.huawei.com/v1`, `HUAWEI_ASCEND_API_KEY` with `qwen4-35b-a3b`, `qwen3.8-flash-next`, `deepseek-v4.1-flash`, `glm-5.3-flash`), and Setup/API forms point users to `models.ascend.huawei.com` if they need an API.
@@ -51,7 +51,7 @@
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
 - Export debug bundle: `pnpm cli export` (or `--format json|md|csv --out path`)
 - Standalone ACP model probe: `decision-router probe-acp noc-cowork` (or `gdeclaw`, `csio-codev`, `qwenpaw`, `--all`, `--runtime-provider openai-env`, `--json`)
-- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-08: `tsc --noEmit -p tsconfig.bench.json`, `tsc` -> `dist/`, `16/16` files / `91/91` tests passing)
+- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-08: `tsc --noEmit -p tsconfig.bench.json`, `tsc` -> `dist/`, `16/16` files / `92/92` tests passing)
 
 ## Gotchas
 - Windows `NOC Cowork` / `GDEClaw` / `CSIO CoDev Studio` `Scripts\qwenpaw.exe` (and `Scripts\copaw.exe`) pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "..."` (with guarded `gdeclaw.integration.patch.secret_store_patch.apply()` before `cli()`) and requires per-brand `QWENPAW_WORKING_DIR` / `QWENPAW_SECRET_DIR` + `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
