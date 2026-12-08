@@ -11,6 +11,7 @@ import {
   fetchWithProviderKeys,
   joinUrl,
   parseJsonUpstreamResponse,
+  retryWithBackoff,
   UpstreamError,
   type UpstreamAdapter,
   type UpstreamResult,
@@ -383,64 +384,80 @@ export class OpenAIAdapter implements UpstreamAdapter {
     );
     const body = toOpenAIRequestBody(req, model, providerConfig);
 
-    let res: Response;
-    try {
-      res = await fetchWithProviderKeys({
-        url,
-        body,
-        providerName,
-        providerConfig,
-        model,
-        defaultAuthHeader: "authorization",
-      });
-    } catch (err) {
-      if (
-        req.stream &&
-        body.stream_options &&
-        err instanceof UpstreamError &&
-        err.status === 400 &&
-        /stream_options|include_usage/i.test(err.message)
-      ) {
-        const retryBody = { ...body };
-        delete retryBody.stream_options;
-        res = await fetchWithProviderKeys({
-          url,
-          body: retryBody,
-          providerName,
-          providerConfig,
-          model,
-          defaultAuthHeader: "authorization",
-        });
-      } else {
-        throw err;
-      }
-    }
+    return await retryWithBackoff(
+      async (_attempt, remainingBudgetMs) => {
+        const attemptCfg =
+          remainingBudgetMs < providerConfig.timeoutMs
+            ? { ...providerConfig, timeoutMs: Math.max(200, remainingBudgetMs) }
+            : providerConfig;
 
-    if (req.stream) {
-      if (!res.body) {
-        throw new UpstreamError({
-          status: 502,
-          retryable: true,
+        let res: Response;
+        try {
+          res = await fetchWithProviderKeys({
+            url,
+            body,
+            providerName,
+            providerConfig: attemptCfg,
+            model,
+            defaultAuthHeader: "authorization",
+            maxRetries: 0,
+          });
+        } catch (err) {
+          if (
+            req.stream &&
+            body.stream_options &&
+            err instanceof UpstreamError &&
+            err.status === 400 &&
+            /stream_options|include_usage/i.test(err.message)
+          ) {
+            const retryBody = { ...body };
+            delete retryBody.stream_options;
+            res = await fetchWithProviderKeys({
+              url,
+              body: retryBody,
+              providerName,
+              providerConfig: attemptCfg,
+              model,
+              defaultAuthHeader: "authorization",
+              maxRetries: 0,
+            });
+          } else {
+            throw err;
+          }
+        }
+
+        if (req.stream) {
+          if (!res.body) {
+            throw new UpstreamError({
+              status: 502,
+              retryable: true,
+              provider: providerName,
+              model,
+              message: `${providerName} returned empty stream body`,
+            });
+          }
+          return {
+            kind: "stream",
+            stream: parseOpenAISse(res.body, model),
+          };
+        }
+
+        const json = await parseJsonUpstreamResponse(res, {
           provider: providerName,
           model,
-          message: `${providerName} returned empty stream body`,
+          url,
+          expectKeys: ["choices"],
         });
-      }
-      return {
-        kind: "stream",
-        stream: parseOpenAISse(res.body, model),
-      };
-    }
-
-    const json = await parseJsonUpstreamResponse(res, {
-      provider: providerName,
-      model,
-      url,
-      expectKeys: ["choices"],
-    });
-    return {
-      kind: "response",
-      response: fromOpenAIResponse(json, model),
-    };
+        return {
+          kind: "response",
+          response: fromOpenAIResponse(json, model),
+        };
+      },
+      {
+        maxRetries: providerConfig.maxRetries ?? 2,
+        baseDelayMs: providerConfig.retryBaseDelayMs ?? 500,
+        totalBudgetMs: Math.max(200, providerConfig.timeoutMs),
+      },
+    );
   }
 }

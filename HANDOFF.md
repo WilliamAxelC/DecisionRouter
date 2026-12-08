@@ -1,9 +1,9 @@
 # Handoff — DecisionRouter
 
 ## Last updated
-- Date: 2026-12-07
+- Date: 2026-12-08
 - Agent/model: Antigravity
-- Branch @ commit: `main` (ACP cold-start/protocol fixes, API 429 pacing/safe JSON parsing, classifier diagnostics, preflight checks, infra vs task failure separation, `.env` backfill, report exporting)
+- Branch @ commit: `main` (generic `acpPythonBootstrap` hook, unified bounded retries across all HTTP/ACP adapters, preflight, benchmark, calibration, and `--skip-preflight`)
 
 ## Current state
 - **Report & Diagnostic Exporting (`src/utils/report-export.ts`, `src/tui/app.ts`, `src/server.ts`, `src/dashboard/ui.ts`, `src/cli.ts`)**:
@@ -13,7 +13,7 @@
 - **Non-Blocking Calibration & Benchmark Suite (`src/tui/app.ts`, `src/router/calibration-suite.ts`, `src/router/benchmark-suite.ts`, `src/cli.ts`)**:
   - 20-probe active calibration (`[c]` on Dashboard and after Setup Step 5) runs asynchronously in the background without freezing the TUI (`modalLock` unused), showing live phase, progress bar, pass/fail/error counts, current item, and recent events on Dashboard (`80x24` & `120x36`), in the status bar across all `[1-6]` tabs, and inside `[v]` live modal; supports `[K]` `AbortSignal` cancellation without writing partial thresholds to SQLite and `[X]` dismiss after completion.
   - Built-in 32-task stratified Benchmark Suite supports `fast` (8 tasks), `balanced` (16 tasks), and `complete` (32 tasks) presets across `router-only`, `ab-compare`, and `routing-only` modes with configurable profile, classifier toggle, concurrency, and `data/benchmarks/` JSON/Markdown artifact saving (`[b]` in TUI Dashboard or `decision-router benchmark` / `pnpm benchmark`).
-  - Shared preflight health check (`src/router/preflight.ts`) serializes single-profile ACP probes (`60s` timeout) to avoid cold-boot `busy` collisions, retries HTTP `429`/`504` once (`20s` timeout, `max_tokens: 64`), and verifies non-empty responses before calibration (`[c]`) or benchmark (`[b]`).
+  - Shared preflight health check (`src/router/preflight.ts`) serializes single-profile ACP probes (`60s` timeout), retries transient failures (`408`/`429`/`5xx`/network/stream/empty-response) with exponential backoff across both HTTP APIs and ACP models, and verifies non-empty responses before calibration (`[c]`) or benchmark (`[b]`) (`--skip-preflight` flag supported on CLI).
   - Benchmark & calibration reports (`src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`) separate `infraErrors` from `taskFailures`, return `accuracyPct: null` (`n/a (no valid runs)`) when `validTasks === 0`, guard degenerate comparisons with `null`, and capture `DecisionEngine.executePlan` routing audit (`sourceCounts`, `decisionMs`) even when upstream execution fails.
 - **5-Step Interactive Setup Wizard & Custom API Options (`src/tui/setup-wizard.ts`, `src/tui/app.ts`, `src/config/editor.ts`, `src/tui/setup.ts`)**:
   - First run or `pnpm setup` opens the standalone 5-step wizard (`1 Source -> 2a ACP -> 2b APIs -> 3 Tiers -> 4 Classifier -> 5 Review`); `pnpm ui` / `decision-router` opens the full 6-tab Control Center (`Dashboard`, `Setup`, `Settings`, `Models`, `Keys`, `Logs`).
@@ -24,9 +24,9 @@
   - All `80x24` & `120x36` frames render cleanly within terminal bounds.
 - **Hermetic ACP Runner, `.env` Propagation & Diagnostics (`src/providers/acp-adapter.ts`, `src/tui/app.ts`, `src/config/loader.ts`, `src/cli.ts`)**:
   - `buildEffectiveEnv` in TUI and sibling `.env` + empty-var backfill in `loadConfig` ensure `.env` credentials work immediately; `.env`/config saves call `resetAcpAdapterState` to clear stale cooldowns; `package.json` `prestart` runs `tsc` so `pnpm start` never runs stale `dist/`.
-  - `WarmAcpWorker` / `runAcpPrompt` scope session RPC errors (`AcpError.scope`) separately from process crashes (no 365-day quarantine on healthy `acpCommand` models), isolate `qwenpaw.error` chunks from SSE streams, capture `_meta.usage`, send `qwenpaw.ephemeral`, ignore stale `session/close` errors, reply `-32601` to server->client RPC calls, and filter large QwenPaw catalogs via `filterDiscoveredAcpModels`.
-  - HTTP adapters share `parseJsonUpstreamResponse` (catching HTML & HTTP 200 `{ error }` payloads), `waitForProviderRpmSlot` / `Retry-After` 429 backoff (`rateLimitPerMin`/`rpm`), case-insensitive headers, `stream_options` 400 fallback, and unified `queryParams`/`authHeader`/`lastError` diagnostics on `GeminiAdapter` and `GeminiDecisionClassifier` (`/_router/api/status`).
-  - `resolveAcpSpawnSpec` automatically bypasses Windows QwenPaw/CoPaw pip console launchers (`...\Scripts\qwenpaw.exe` / `copaw.exe`) by running the sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` across probe and runtime sessions (`PYTHONUNBUFFERED=1`, `PYTHONNOUSERSITE=1`), while `mergeAcpEnv` preserves single-casing `Path`/`PATH` and prepends `Scripts` + install root.
+  - `WarmAcpWorker` / `runAcpPrompt` / `AcpAdapter` scope session RPC errors (`AcpError.scope`) separately from process crashes (no 365-day quarantine on healthy `acpCommand` models), retry transient `5xx`/short-`429` session & single-profile process errors (`maxRetries`/`retryBaseDelayMs`, `clearAcpTransientCooldowns`), isolate `qwenpaw.error` chunks from SSE streams, capture `_meta.usage`, send `qwenpaw.ephemeral`, ignore stale `session/close` errors, reply `-32601` to server->client RPC calls, and filter large QwenPaw catalogs via `filterDiscoveredAcpModels`.
+  - HTTP adapters share `retryWithBackoff`, `computeRetryDelayMs`, `isRetryableError`, `parseJsonUpstreamResponse` (catching HTML & HTTP 200 `{ error }` payloads, including `invalid token`/`bad token` 401s), `waitForProviderRpmSlot` / `Retry-After` backoff (`rateLimitPerMin`/`rpm`, `maxRetries`, `retryBaseDelayMs`), case-insensitive headers, `stream_options` 400 fallback, and unified `queryParams`/`authHeader`/`lastError` diagnostics on `GeminiAdapter` and `GeminiDecisionClassifier` (`/_router/api/status`); `DecisionEngine.dispatchCandidates` preserves Round 0 immediate failover and retries full candidate rounds when all fail with retryable errors.
+  - `resolveAcpSpawnSpec` automatically bypasses Windows QwenPaw/CoPaw pip console launchers (`...\Scripts\qwenpaw.exe` / `copaw.exe`) by running the sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` (optionally prepending `acpPythonBootstrap`) across probe and runtime sessions (`PYTHONUNBUFFERED=1`, `PYTHONNOUSERSITE=1`), while `mergeAcpEnv` preserves single-casing `Path`/`PATH` and prepends `Scripts` + install root.
   - `extractAcpModelsFromSessionResult`, `probeAcpAgentModels`, `WarmAcpWorker`, and `runAcpPrompt` handle both camelCase and snake_case (`acp` v0.12.2), use `close` rather than `exit`, and enforce staged `initialize` + total timeouts with `AbortSignal` tree kill.
 - **Multi-Provider Classifier & Cross-Platform Daemon (`src/router/gemini-classifier.ts`, `src/runtime/daemon.ts`)**:
   - Supports `gemini`, `openai` (keyless localhost or authenticated gateway), `anthropic`, and `heuristic` (`<1ms`), plus Windows & POSIX detached daemon management.
@@ -50,11 +50,12 @@
 - Test routing: `pnpm cli test-route "<prompt>" --config config.yaml`
 - Export debug bundle: `pnpm cli export` (or `--format json|md|csv --out path`)
 - Standalone ACP model probe: `decision-router probe-acp qwenpaw` (or `kimi`, `kiro-cli`, `--all`, `--runtime-provider openai-env`, `--json`)
-- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-07: `tsc`, `dist/`, `16/16` files / `88/88` tests passing)
+- Typecheck / Build / Test: `pnpm typecheck && pnpm build && pnpm test` (verified 2026-12-08: `tsc --noEmit -p tsconfig.bench.json`, `tsc` -> `dist/`, `16/16` files / `91/91` tests passing in `13.25s`)
 
 ## Gotchas
-- Windows `Scripts\qwenpaw.exe` / `Scripts\copaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` and requires `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
-- Cold-headless QwenPaw `default` agents without configured `providers`/`active_model` return `0` `available_models` (and `qwenpaw 2.2.1rc0+htrunk14` `--runtime-provider openai-env` may still need verification against the target Windows build if not surfaced in `session/new`).
+- Windows `Scripts\qwenpaw.exe` / `Scripts\copaw.exe` pip console launchers detach a child process and return EOF immediately on stdio pipes; `resolveAcpSpawnSpec` rewrites them to sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"` (with optional `acpPythonBootstrap`) and requires `PYTHONNOUSERSITE=1` + `PYTHONUNBUFFERED=1`.
+- `bench/industry/mock-llms.ts` sets `maxRetries: 0` on simulated fault-injection providers (`gemini`, `smart`) so `PersistentRateLimitQueue` exercises its own queue retry telemetry (`rateLimitedRetries`).
+- Cold-headless QwenPaw `default` agents without configured `providers`/`active_model` return `0` `available_models` (`--runtime-provider openai-env` may still need verification against the target Windows build if not surfaced in `session/new`).
 - Do NOT mix `PATH` and `Path` keys in Windows `spawn` `env` objects; `mergeAcpEnv` consolidates into one case-preserving key.
 - `resolveAcpBinary` isolates temp `binDir` test runs (`hasExplicitBinDir`) while discovering `PATH` binaries normally at runtime.
 - Uses Node 22 built-in `node:sqlite` (`DatabaseSync`), emitting a harmless experimental warning on startup.

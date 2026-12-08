@@ -328,4 +328,300 @@ describe("API resilience, safe JSON parsing, 429 pacing, classifier errors, and 
       delete process.env[keyName];
     }
   });
+
+  it("retries 503, 502, socket drops, inline 503 JSON, and single-key Gemini 429/503 across OpenAI/Anthropic/Gemini/ACP preflight while failing fast on 401", async () => {
+    // 1. OpenAIAdapter: 503 -> socket drop -> OK (3 attempts), inline 200 error -> OK, 401 -> 1 hit only
+    let oaTransientHits = 0;
+    const oaTransientUrl = await startMockServer((_req, _body, res) => {
+      oaTransientHits += 1;
+      if (oaTransientHits === 1) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "overloaded" } }));
+        return;
+      }
+      if (oaTransientHits === 2) {
+        res.socket?.destroy();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "oa-ok",
+          model: "m1",
+          choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        }),
+      );
+    });
+
+    let oaInlineHits = 0;
+    const oaInlineUrl = await startMockServer((_req, _body, res) => {
+      oaInlineHits += 1;
+      if (oaInlineHits === 1) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: 503, message: "no available channel" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "oa-inline-ok",
+          model: "m1",
+          choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        }),
+      );
+    });
+
+    let oa401Hits = 0;
+    const oa401Url = await startMockServer((_req, _body, res) => {
+      oa401Hits += 1;
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "invalid api key" } }));
+    });
+
+    const oa = new OpenAIAdapter();
+    const oaRes = await oa.send(
+      SAMPLE_REQ,
+      "oa-retry",
+      ProviderConfigSchema.parse({
+        type: "openai",
+        baseUrl: oaTransientUrl,
+        apiKey: "k",
+        timeoutMs: 5_000,
+        maxRetries: 2,
+        retryBaseDelayMs: 50,
+        models: { m1: {} },
+      }),
+      "m1",
+    );
+    expect(oaRes.kind).toBe("response");
+    expect(oaTransientHits).toBe(3);
+
+    const oaInlineRes = await oa.send(
+      SAMPLE_REQ,
+      "oa-inline-retry",
+      ProviderConfigSchema.parse({
+        type: "openai",
+        baseUrl: oaInlineUrl,
+        apiKey: "k",
+        timeoutMs: 5_000,
+        maxRetries: 2,
+        retryBaseDelayMs: 50,
+        models: { m1: {} },
+      }),
+      "m1",
+    );
+    expect(oaInlineRes.kind).toBe("response");
+    expect(oaInlineHits).toBe(2);
+
+    await expect(
+      oa.send(
+        SAMPLE_REQ,
+        "oa-401",
+        ProviderConfigSchema.parse({
+          type: "openai",
+          baseUrl: oa401Url,
+          apiKey: "bad",
+          timeoutMs: 5_000,
+          maxRetries: 2,
+          retryBaseDelayMs: 50,
+          models: { m1: {} },
+        }),
+        "m1",
+      ),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(oa401Hits).toBe(1);
+
+    // 2. AnthropicAdapter: 503 -> OK
+    let antHits = 0;
+    const antUrl = await startMockServer((_req, _body, res) => {
+      antHits += 1;
+      if (antHits === 1) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "overloaded" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_1",
+          model: "m1",
+          content: [{ type: "text", text: "OK" }],
+          stop_reason: "end_turn",
+        }),
+      );
+    });
+    const ant = new AnthropicAdapter();
+    const antRes = await ant.send(
+      SAMPLE_REQ,
+      "ant-retry",
+      ProviderConfigSchema.parse({
+        type: "anthropic",
+        baseUrl: antUrl,
+        apiKey: "k",
+        timeoutMs: 5_000,
+        maxRetries: 2,
+        retryBaseDelayMs: 50,
+        models: { m1: {} },
+      }),
+      "m1",
+    );
+    expect(antRes.kind).toBe("response");
+    expect(antHits).toBe(2);
+
+    // 3. Single-key GeminiAdapter: 429 -> 503 -> OK
+    let gemHits = 0;
+    const gemUrl = await startMockServer((_req, _body, res) => {
+      gemHits += 1;
+      if (gemHits === 1) {
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
+        res.end(JSON.stringify({ error: { message: "rate limited" } }));
+        return;
+      }
+      if (gemHits === 2) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "unavailable" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          responseId: "gem-ok",
+          candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }],
+        }),
+      );
+    });
+    const gem = new GeminiAdapter();
+    const gemRes = await gem.send(
+      SAMPLE_REQ,
+      "gem-retry",
+      ProviderConfigSchema.parse({
+        type: "gemini",
+        baseUrl: gemUrl,
+        apiKey: "single-k",
+        timeoutMs: 5_000,
+        maxRetries: 2,
+        retryBaseDelayMs: 50,
+        models: { m1: {} },
+      }),
+      "m1",
+    );
+    expect(gemRes.kind).toBe("response");
+    expect(gemHits).toBe(3);
+
+    // 4. runCandidatePreflight retries transient 503 / empty-body 502 on BOTH HTTP and ACP models
+    let pfApiHits = 0;
+    const pfApiUrl = await startMockServer((_req, _body, res) => {
+      pfApiHits += 1;
+      if (pfApiHits === 1) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "warm up 503" } }));
+        return;
+      }
+      if (pfApiHits === 2) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "empty",
+            model: "m1",
+            choices: [{ index: 0, message: { role: "assistant", content: "" }, finish_reason: "stop" }],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ok",
+          model: "m1",
+          choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        }),
+      );
+    });
+
+    const acpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-pf-acp-"));
+    tempDirs.push(acpDir);
+    const acpCounter = path.join(acpDir, "count.txt");
+    fs.writeFileSync(acpCounter, "0", "utf8");
+    const pfAcpScript = path.join(acpDir, "pf-acp.cjs");
+    fs.writeFileSync(
+      pfAcpScript,
+      `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const counterPath = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  } else if (m.method === "session/new") {
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "pf-s1" } });
+  } else if (m.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: m.id, result: {} });
+  } else if (m.method === "session/prompt") {
+    const n = Number(fs.readFileSync(counterPath, "utf8")) + 1;
+    fs.writeFileSync(counterPath, String(n), "utf8");
+    if (n === 1) {
+      send({
+        jsonrpc: "2.0",
+        id: m.id,
+        error: { code: -32603, message: "Internal error", data: { details: "HTTP 503 transient" } },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "pf-s1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const pfCfg = RouterConfigSchema.parse({
+      providers: {
+        "api-flaky": {
+          type: "openai",
+          baseUrl: pfApiUrl,
+          apiKey: "k",
+          timeoutMs: 5_000,
+          maxRetries: 2,
+          retryBaseDelayMs: 50,
+          models: { m1: {} },
+        },
+        "acp-flaky": {
+          type: "acp",
+          acpCommand: process.execPath,
+          acpArgs: [pfAcpScript, acpCounter],
+          acpThinkingSuffix: false,
+          acpCwd: acpDir,
+          timeoutMs: 5_000,
+          maxRetries: 2,
+          retryBaseDelayMs: 50,
+          models: { "m-acp": {} },
+        },
+      },
+    });
+
+    const preflight = await runCandidatePreflight({
+      config: pfCfg,
+      candidates: [
+        { provider: "api-flaky", model: "m1" },
+        { provider: "acp-flaky", model: "m-acp" },
+      ],
+      concurrency: 2,
+    });
+    expect(preflight.reachable).toBe(2);
+    expect(preflight.allUnreachable).toBe(false);
+    expect(preflight.results.find((r) => r.provider === "api-flaky")?.attempts).toBe(3);
+    expect(preflight.results.find((r) => r.provider === "acp-flaky")?.attempts).toBe(2);
+  });
 });

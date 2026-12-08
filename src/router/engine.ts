@@ -1,8 +1,17 @@
 import type { ProfileConfig, RouterConfig } from "../config/schema.js";
-import type { UpstreamResult } from "../providers/base.js";
-import { UpstreamError } from "../providers/base.js";
+import {
+  computeRetryDelayMs,
+  getRetryAfterMs,
+  isRetryableError,
+  sleepAbortable,
+  UpstreamError,
+  type UpstreamResult,
+} from "../providers/base.js";
 import { CircuitBreaker } from "../providers/circuit-breaker.js";
-import { getUpstreamAdapter } from "../providers/registry.js";
+import {
+  clearAcpTransientCooldowns,
+  getUpstreamAdapter,
+} from "../providers/registry.js";
 import type { DecisionStore } from "../storage/db.js";
 import type {
   BaseTier,
@@ -871,89 +880,162 @@ export class DecisionEngine {
   }> {
     let lastError: unknown;
     let failovers = 0;
-    const failedAcpProviders = new Set<string>();
     const attemptErrors: string[] = [];
-
-    for (let i = 0; i < candidates.length; i++) {
-      const candidate = candidates[i];
-      const providerCfg = this.config.providers[candidate.provider];
-      if (!providerCfg) {
-        const msg = `Provider "${candidate.provider}" is not configured`;
-        lastError = new UpstreamError({
-          status: 500,
-          retryable: true,
-          provider: candidate.provider,
-          model: candidate.model,
-          message: msg,
-        });
-        attemptErrors.push(`${candidate.provider}/${candidate.model}: ${msg}`);
-        failovers += 1;
-        continue;
-      }
-
-      if (providerCfg.type === "acp" && failedAcpProviders.has(candidate.provider)) {
-        failovers += 1;
-        continue;
-      }
-
-      const adapter = getUpstreamAdapter(providerCfg.type);
-      const upstreamReq = candidate.thinkingLevel
-        ? { ...req, thinkingLevel: candidate.thinkingLevel }
-        : req;
-      try {
-        const result = await adapter.send(
-          upstreamReq,
-          candidate.provider,
-          providerCfg,
-          candidate.model,
-        );
-        this.breaker.recordSuccess(candidate.provider, candidate.model);
-        return {
-          result,
-          provider: candidate.provider,
-          model: candidate.model,
-          thinkingLevel: candidate.thinkingLevel,
-          failovers,
-        };
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        const status = err instanceof UpstreamError ? err.status : 500;
-        const retryable = err instanceof UpstreamError ? err.retryable : true;
-        const retryAfterMs =
-          err instanceof UpstreamError ? err.retryAfterMs : undefined;
-        attemptErrors.push(`${candidate.provider}/${candidate.model}: ${msg}`);
-        this.breaker.recordFailure(
-          candidate.provider,
-          candidate.model,
-          msg,
-          Date.now(),
-          { isRateLimit: status === 429, retryAfterMs },
-        );
-
-        const isAcpPoolExhaustion =
-          (providerCfg.acpProfiles.length > 0 && !providerCfg.acpCommand) ||
-          /All ACP profiles|Failed to spawn ACP|ACP process exited|ACP initialize timed out/i.test(
-            msg,
+    const maxRounds =
+      candidates.length <= 1
+        ? 0
+        : Math.max(
+            0,
+            ...candidates.map(
+              (c) => this.config.providers[c.provider]?.maxRetries ?? 2,
+            ),
           );
-        if (providerCfg.type === "acp" && isAcpPoolExhaustion) {
-          failedAcpProviders.add(candidate.provider);
+    const baseDelayMs = Math.max(
+      200,
+      Math.min(
+        ...candidates.map(
+          (c) => this.config.providers[c.provider]?.retryBaseDelayMs ?? 500,
+        ),
+      ),
+    );
+    const maxTimeoutMs = Math.max(
+      200,
+      ...candidates.map(
+        (c) => this.config.providers[c.provider]?.timeoutMs ?? 60_000,
+      ),
+    );
+    const totalBudgetMs =
+      candidates.length <= 1 || maxTimeoutMs <= 500
+        ? maxTimeoutMs
+        : maxTimeoutMs * (1 + maxRounds);
+    const startedAtMs = Date.now();
+
+    for (let round = 0; round <= maxRounds; round++) {
+      const failedAcpProviders = new Set<string>();
+      let roundSawRetryable = false;
+      let roundRetryAfterMs: number | undefined;
+
+      for (let i = 0; i < candidates.length; i++) {
+        const candidate = candidates[i];
+        const providerCfg = this.config.providers[candidate.provider];
+        if (!providerCfg) {
+          const msg = `Provider "${candidate.provider}" is not configured`;
+          lastError = new UpstreamError({
+            status: 500,
+            retryable: true,
+            provider: candidate.provider,
+            model: candidate.model,
+            message: msg,
+          });
+          attemptErrors.push(`${candidate.provider}/${candidate.model}: ${msg}`);
+          roundSawRetryable = true;
+          failovers += 1;
+          continue;
         }
 
-        if (!retryable || i === candidates.length - 1) {
-          if (attemptErrors.length > 1) {
-            throw new UpstreamError({
-              status,
-              retryable,
-              provider: candidate.provider,
-              model: candidate.model,
-              message: `All candidates failed: ${attemptErrors.join(" | ")}`,
-            });
-          }
-          throw err;
+        if (providerCfg.type === "acp" && failedAcpProviders.has(candidate.provider)) {
+          failovers += 1;
+          continue;
         }
-        failovers += 1;
+
+        const adapter = getUpstreamAdapter(providerCfg.type);
+        const upstreamReq = candidate.thinkingLevel
+          ? { ...req, thinkingLevel: candidate.thinkingLevel }
+          : req;
+        // When multiple candidates exist, failover immediately on Round 0 before sleeping between rounds
+        const effectiveProviderCfg =
+          candidates.length > 1 ? { ...providerCfg, maxRetries: 0 } : providerCfg;
+
+        try {
+          const result = await adapter.send(
+            upstreamReq,
+            candidate.provider,
+            effectiveProviderCfg,
+            candidate.model,
+          );
+          this.breaker.recordSuccess(candidate.provider, candidate.model);
+          return {
+            result,
+            provider: candidate.provider,
+            model: candidate.model,
+            thinkingLevel: candidate.thinkingLevel,
+            failovers,
+          };
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = err instanceof UpstreamError ? err.status : 500;
+          const retryable =
+            err instanceof UpstreamError ? err.retryable : isRetryableError(err);
+          const retryAfterMs = getRetryAfterMs(err);
+          const errLine = `${candidate.provider}/${candidate.model}: ${msg}`;
+          if (!attemptErrors.includes(errLine)) {
+            attemptErrors.push(errLine);
+          }
+          if (retryable) {
+            roundSawRetryable = true;
+            if (
+              retryAfterMs !== undefined &&
+              (roundRetryAfterMs === undefined || retryAfterMs < roundRetryAfterMs)
+            ) {
+              roundRetryAfterMs = retryAfterMs;
+            }
+          }
+          this.breaker.recordFailure(
+            candidate.provider,
+            candidate.model,
+            msg,
+            Date.now(),
+            { isRateLimit: status === 429, retryAfterMs },
+          );
+
+          const isAcpPoolExhaustion =
+            (providerCfg.acpProfiles.length > 0 && !providerCfg.acpCommand) ||
+            /All ACP profiles|Failed to spawn ACP|ACP process exited|ACP initialize timed out/i.test(
+              msg,
+            );
+          if (providerCfg.type === "acp" && isAcpPoolExhaustion) {
+            failedAcpProviders.add(candidate.provider);
+          }
+
+          if (!retryable) {
+            if (attemptErrors.length > 1) {
+              throw new UpstreamError({
+                status,
+                retryable,
+                provider: candidate.provider,
+                model: candidate.model,
+                message: `All candidates failed: ${attemptErrors.join(" | ")}`,
+              });
+            }
+            throw err;
+          }
+          if (i < candidates.length - 1) {
+            failovers += 1;
+          }
+        }
       }
+
+      if (!roundSawRetryable || round >= maxRounds) {
+        break;
+      }
+
+      const remainingBudgetMs = totalBudgetMs - (Date.now() - startedAtMs);
+      const delayMs = computeRetryDelayMs({
+        attempt: round,
+        baseDelayMs,
+        retryAfterMs: roundRetryAfterMs,
+        remainingBudgetMs,
+      });
+      if (delayMs === null) {
+        break;
+      }
+      for (const c of candidates) {
+        if (this.config.providers[c.provider]?.type === "acp") {
+          clearAcpTransientCooldowns(c.provider);
+        }
+      }
+      await sleepAbortable(delayMs);
     }
 
     const lastMsg =

@@ -14,6 +14,7 @@ import {
   mergeHeadersCaseInsensitive,
   parseJsonUpstreamResponse,
   parseRetryAfterMs,
+  retryWithBackoff,
   setHeaderCaseInsensitive,
   UpstreamError,
   waitForProviderRpmSlot,
@@ -446,187 +447,208 @@ export class GeminiAdapter implements UpstreamAdapter {
     const keys = getProviderApiKeys(providerConfig);
     const keySlots = keys.length > 0 ? keys : [""];
     const pool = this.getPool(providerName);
-    const nowMs = Date.now();
+    const totalBudgetMs = Math.max(200, providerConfig.timeoutMs);
 
-    // Order candidate key indices round-robin starting at pool.cursor, skipping disabled/cooled-down keys
-    const activeIndices: number[] = [];
-    for (let offset = 0; offset < keySlots.length; offset++) {
-      const idx = (pool.cursor + offset) % keySlots.length;
-      if (pool.disabledKeyIndices.has(idx)) continue;
-      const coolUntil = pool.cooldownUntilByKeyModel.get(`${idx}:${model}`) ?? 0;
-      if (coolUntil > nowMs) continue;
-      activeIndices.push(idx);
-    }
+    return await retryWithBackoff(
+      async (_attempt, remainingBudgetMs) => {
+        const nowMs = Date.now();
 
-    if (pool.disabledKeyIndices.size >= keySlots.length) {
-      throw new UpstreamError({
-        status: 401,
-        retryable: false,
-        provider: providerName,
-        model,
-        message: `${providerName} (${model}): all ${keySlots.length} configured API key(s) failed authentication and were quarantined`,
-      });
-    }
+        // Order candidate key indices round-robin starting at pool.cursor, skipping disabled/cooled-down keys
+        const activeIndices: number[] = [];
+        for (let offset = 0; offset < keySlots.length; offset++) {
+          const idx = (pool.cursor + offset) % keySlots.length;
+          if (pool.disabledKeyIndices.has(idx)) continue;
+          const coolUntil = pool.cooldownUntilByKeyModel.get(`${idx}:${model}`) ?? 0;
+          if (coolUntil > nowMs) continue;
+          activeIndices.push(idx);
+        }
 
-    if (activeIndices.length === 0) {
-      throw new UpstreamError({
-        status: 429,
-        retryable: true,
-        provider: providerName,
-        model,
-        message: `${providerName} (${model}): all healthy API keys are temporarily in 429 cooldown`,
-      });
-    }
-
-    let lastError: UpstreamError | undefined;
-    let transient503Count = 0;
-
-    for (let attemptPos = 0; attemptPos < activeIndices.length; attemptPos++) {
-      const keyIdx = activeIndices[attemptPos];
-      const apiKey = keySlots[keyIdx];
-      pool.cursor = (keyIdx + 1) % keySlots.length;
-
-      if (effectiveRpm) {
-        await waitForProviderRpmSlot(
-          providerName,
-          effectiveRpm,
-          Math.max(0, Math.min(providerConfig.timeoutMs, 15_000)),
-        );
-      }
-
-      const headers = mergeHeadersCaseInsensitive(
-        { "content-type": "application/json" },
-        providerConfig.headers,
-      );
-      if (apiKey) {
-        setHeaderCaseInsensitive(headers, headerName, `${authPrefix}${apiKey}`);
-      }
-
-      let res: Response;
-      try {
-        res = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(providerConfig.timeoutMs),
-        });
-      } catch (err) {
-        lastError = new UpstreamError({
-          status: 504,
-          retryable: true,
-          provider: providerName,
-          model,
-          message: `Network/timeout error calling ${providerName}: ${err instanceof Error ? err.message : String(err)}`,
-        });
-        transient503Count += 1;
-        if (transient503Count >= 2) break;
-        continue;
-      }
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        if (isGeminiAuthError(res.status, errText)) {
-          if (!pool.disabledKeyIndices.has(keyIdx)) {
-            pool.disabledKeyIndices.add(keyIdx);
-            console.warn(
-              `[DecisionRouter] Provider ${providerName} key #${keyIdx + 1} quarantined after HTTP ${res.status} auth error`,
-            );
-          }
-          lastError = new UpstreamError({
-            status: res.status,
+        if (pool.disabledKeyIndices.size >= keySlots.length) {
+          throw new UpstreamError({
+            status: 401,
             retryable: false,
             provider: providerName,
             model,
-            message: `${providerName} (${model}) returned HTTP ${res.status}: ${errText.slice(0, 300)}`,
+            message: `${providerName} (${model}): all ${keySlots.length} configured API key(s) failed authentication and were quarantined`,
           });
-          continue;
         }
 
-        if (res.status === 429) {
-          const parsedRetryMs = parseRetryAfterMs(
-            res.headers.get("retry-after"),
-            errText,
-          );
-          if (keySlots.length > 1) {
-            const coolMs = parsedRetryMs ?? 60_000;
-            if (coolMs > 0) {
-              pool.cooldownUntilByKeyModel.set(`${keyIdx}:${model}`, Date.now() + coolMs);
+        if (activeIndices.length === 0) {
+          let minCoolMs: number | undefined;
+          for (let idx = 0; idx < keySlots.length; idx++) {
+            if (pool.disabledKeyIndices.has(idx)) continue;
+            const coolUntil = pool.cooldownUntilByKeyModel.get(`${idx}:${model}`) ?? 0;
+            if (coolUntil > nowMs) {
+              const rem = coolUntil - nowMs;
+              minCoolMs = minCoolMs === undefined ? rem : Math.min(minCoolMs, rem);
             }
           }
-          lastError = new UpstreamError({
+          throw new UpstreamError({
             status: 429,
             retryable: true,
             provider: providerName,
             model,
-            message: `${providerName} (${model}) returned HTTP 429: ${errText.slice(0, 300)}`,
-            ...(parsedRetryMs !== undefined ? { retryAfterMs: parsedRetryMs } : {}),
+            message: `${providerName} (${model}): all healthy API keys are temporarily in 429 cooldown`,
+            ...(minCoolMs !== undefined ? { retryAfterMs: minCoolMs } : {}),
           });
-          continue;
         }
 
-        const retryable = isRetryableStatus(res.status);
-        lastError = new UpstreamError({
-          status: res.status,
-          retryable,
-          provider: providerName,
-          model,
-          message: `${providerName} (${model}) returned HTTP ${res.status}: ${errText.slice(0, 300)}`,
-        });
-        if (!retryable) throw lastError;
+        let lastError: UpstreamError | undefined;
+        let transient503Count = 0;
 
-        // On model-wide 5xx (e.g. 503 high demand), try at most 1 alternate key instead of spamming all keys
-        transient503Count += 1;
-        if (transient503Count >= 2) break;
-        continue;
-      }
+        for (let attemptPos = 0; attemptPos < activeIndices.length; attemptPos++) {
+          const keyIdx = activeIndices[attemptPos];
+          const apiKey = keySlots[keyIdx];
+          pool.cursor = (keyIdx + 1) % keySlots.length;
 
-      if (req.stream) {
-        if (!res.body) {
+          if (effectiveRpm) {
+            await waitForProviderRpmSlot(
+              providerName,
+              effectiveRpm,
+              Math.max(0, Math.min(remainingBudgetMs, 15_000)),
+            );
+          }
+
+          const headers = mergeHeadersCaseInsensitive(
+            { "content-type": "application/json" },
+            providerConfig.headers,
+          );
+          if (apiKey) {
+            setHeaderCaseInsensitive(headers, headerName, `${authPrefix}${apiKey}`);
+          }
+
+          let res: Response;
+          try {
+            res = await fetch(url, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(body),
+              signal: AbortSignal.timeout(Math.max(200, Math.min(providerConfig.timeoutMs, remainingBudgetMs))),
+            });
+          } catch (err) {
+            lastError = new UpstreamError({
+              status: 504,
+              retryable: true,
+              provider: providerName,
+              model,
+              message: `Network/timeout error calling ${providerName}: ${err instanceof Error ? err.message : String(err)}`,
+            });
+            transient503Count += 1;
+            if (transient503Count >= 2) break;
+            continue;
+          }
+
+          if (!res.ok) {
+            const errText = await res.text().catch(() => "");
+            if (isGeminiAuthError(res.status, errText)) {
+              if (!pool.disabledKeyIndices.has(keyIdx)) {
+                pool.disabledKeyIndices.add(keyIdx);
+                console.warn(
+                  `[DecisionRouter] Provider ${providerName} key #${keyIdx + 1} quarantined after HTTP ${res.status} auth error`,
+                );
+              }
+              lastError = new UpstreamError({
+                status: res.status,
+                retryable: false,
+                provider: providerName,
+                model,
+                message: `${providerName} (${model}) returned HTTP ${res.status}: ${errText.slice(0, 300)}`,
+              });
+              continue;
+            }
+
+            if (res.status === 429) {
+              const parsedRetryMs = parseRetryAfterMs(
+                res.headers.get("retry-after"),
+                errText,
+              );
+              if (keySlots.length > 1) {
+                const coolMs = parsedRetryMs ?? 60_000;
+                if (coolMs > 0) {
+                  pool.cooldownUntilByKeyModel.set(`${keyIdx}:${model}`, Date.now() + coolMs);
+                }
+              }
+              lastError = new UpstreamError({
+                status: 429,
+                retryable: true,
+                provider: providerName,
+                model,
+                message: `${providerName} (${model}) returned HTTP 429: ${errText.slice(0, 300)}`,
+                ...(parsedRetryMs !== undefined ? { retryAfterMs: parsedRetryMs } : {}),
+              });
+              continue;
+            }
+
+            const retryable = isRetryableStatus(res.status);
+            lastError = new UpstreamError({
+              status: res.status,
+              retryable,
+              provider: providerName,
+              model,
+              message: `${providerName} (${model}) returned HTTP ${res.status}: ${errText.slice(0, 300)}`,
+            });
+            if (!retryable) throw lastError;
+
+            // On model-wide 5xx (e.g. 503 high demand), try at most 1 alternate key instead of spamming all keys
+            transient503Count += 1;
+            if (transient503Count >= 2) break;
+            continue;
+          }
+
+          if (req.stream) {
+            if (!res.body) {
+              throw new UpstreamError({
+                status: 502,
+                retryable: true,
+                provider: providerName,
+                model,
+                message: `${providerName} returned empty stream body`,
+              });
+            }
+            return {
+              kind: "stream",
+              stream: parseGeminiSse(res.body, model),
+            };
+          }
+
+          const json = await parseJsonUpstreamResponse(res, {
+            provider: providerName,
+            model,
+            url,
+            expectKeys: ["candidates"],
+          });
+          return {
+            kind: "response",
+            response: fromGeminiResponse(json, model),
+          };
+        }
+
+        if (pool.disabledKeyIndices.size >= keySlots.length && lastError) {
           throw new UpstreamError({
+            status: lastError.status,
+            retryable: false,
+            provider: providerName,
+            model,
+            message: lastError.message,
+          });
+        }
+
+        throw (
+          lastError ??
+          new UpstreamError({
             status: 502,
             retryable: true,
             provider: providerName,
             model,
-            message: `${providerName} returned empty stream body`,
-          });
-        }
-        return {
-          kind: "stream",
-          stream: parseGeminiSse(res.body, model),
-        };
-      }
-
-      const json = await parseJsonUpstreamResponse(res, {
-        provider: providerName,
-        model,
-        url,
-        expectKeys: ["candidates"],
-      });
-      return {
-        kind: "response",
-        response: fromGeminiResponse(json, model),
-      };
-    }
-
-    if (pool.disabledKeyIndices.size >= keySlots.length && lastError) {
-      throw new UpstreamError({
-        status: lastError.status,
-        retryable: false,
-        provider: providerName,
-        model,
-        message: lastError.message,
-      });
-    }
-
-    throw (
-      lastError ??
-      new UpstreamError({
-        status: 502,
-        retryable: true,
-        provider: providerName,
-        model,
-        message: `${providerName} (${model}) failed across active API key pool`,
-      })
+            message: `${providerName} (${model}) failed across active API key pool`,
+          })
+        );
+      },
+      {
+        maxRetries: providerConfig.maxRetries ?? 2,
+        baseDelayMs: providerConfig.retryBaseDelayMs ?? 500,
+        totalBudgetMs,
+      },
     );
   }
 }

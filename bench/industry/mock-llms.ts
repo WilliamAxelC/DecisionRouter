@@ -349,10 +349,12 @@ export function buildIndustrySimConfig(
       ],
     },
     providers: {
+      // Simulated fault-injection harness delegates 429/503 retries to PersistentRateLimitQueue
       gemini: {
         type: "gemini",
         baseUrl: mocks.geminiUrl,
         apiKey: "sim-gem",
+        maxRetries: 0,
         models: {
           "gemini-3.8-flash": {
             contextWindow: 1048576,
@@ -371,6 +373,7 @@ export function buildIndustrySimConfig(
         type: "anthropic",
         baseUrl: mocks.anthropicUrl,
         apiKey: "sim-smart",
+        maxRetries: 0,
         models: {
           "gemini-4-hydrogen": {
             contextWindow: 1048576,

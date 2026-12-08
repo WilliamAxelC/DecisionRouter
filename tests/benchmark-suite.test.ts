@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { RouterConfigSchema } from "../src/config/schema.js";
+import { parseOpenAIRequest } from "../src/protocols/openai.js";
+import { DecisionEngine } from "../src/router/engine.js";
 import {
   BENCHMARK_TASKS,
   formatBenchmarkMarkdown,
@@ -407,5 +409,112 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     expect(txt).toContain("Infrastructure Errors");
     expect(md).toContain("n/a (no valid runs)");
     expect(md).toContain("## Infrastructure Errors");
+  });
+
+  it("recovers from transient 503/429 errors during preflight, benchmark arms, and single-candidate DecisionEngine execution instead of skipping", async () => {
+    const byPrompt = new Map(BENCHMARK_TASKS.map((t) => [t.prompt, t]));
+    const hitsByPromptModel = new Map<string, number>();
+
+    const flakyServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model?: string;
+          messages?: Array<{ content?: string }>;
+        };
+        const model = String(body.model ?? "");
+        const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+        const hitKey = `${model}::${prompt}`;
+        const n = (hitsByPromptModel.get(hitKey) ?? 0) + 1;
+        hitsByPromptModel.set(hitKey, n);
+
+        // Fail first attempt of every call (preflight and every task across all arms!) with 503 or 429
+        if (n === 1) {
+          if (model === "light-model") {
+            res.writeHead(429, { "content-type": "application/json", "retry-after": "0" });
+            res.end(JSON.stringify({ error: { message: "transient 429" } }));
+          } else {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: { message: "transient 503" } }));
+          }
+          return;
+        }
+
+        const task = byPrompt.get(prompt);
+        const content = task
+          ? model === "smart-model" || task.band === "trivial" || task.band === "standard"
+            ? task.expectedHint
+            : "WRONG"
+          : "OK";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "mock-ok",
+            model,
+            choices: [
+              { index: 0, message: { role: "assistant", content }, finish_reason: "stop" },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
+          }),
+        );
+      });
+    });
+    serversToClose.push(flakyServer);
+    await new Promise<void>((resolve) => flakyServer.listen(0, "127.0.0.1", () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(flakyServer.address() as { port: number }).port}/v1`;
+
+    const cfg = RouterConfigSchema.parse({
+      providers: {
+        flaky: {
+          type: "openai",
+          baseUrl,
+          apiKey: "test-key",
+          timeoutMs: 5_000,
+          maxRetries: 2,
+          retryBaseDelayMs: 50,
+          models: {
+            "light-model": { inputPer1M: 0.1, outputPer1M: 0.4 },
+            "smart-model": { inputPer1M: 5.0, outputPer1M: 15.0 },
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "flaky", model: "light-model" }],
+        standard: [{ provider: "flaky", model: "light-model" }],
+        complex: [{ provider: "flaky", model: "smart-model" }],
+        frontier: [{ provider: "flaky", model: "smart-model" }],
+      },
+    });
+
+    // 1. Single-candidate DecisionEngine.execute recovers via adapter retry
+    const engine = new DecisionEngine(cfg);
+    const singleRes = await engine.execute(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: "What is 2 + 2?" }],
+      }),
+    );
+    expect(singleRes.result.kind).toBe("response");
+
+    // 2. Full benchmark suite (fast = 8 tasks, ab-compare) recovers from 503/429 in preflight and all 3 arms
+    const report = await runBenchmarkSuite({
+      config: cfg,
+      preset: "fast",
+      mode: "ab-compare",
+      useClassifier: false,
+      concurrency: 4,
+    });
+    expect(report.infraAbort).toBeUndefined();
+    expect(report.preflight?.reachable).toBe(2);
+    expect(report.preflight?.allUnreachable).toBe(false);
+    expect(report.arms.decisionRouter?.validTasks).toBe(8);
+    expect(report.arms.decisionRouter?.infraErrors).toBe(0);
+    expect(report.arms.decisionRouter?.accuracyPct).toBeGreaterThanOrEqual(50);
+    expect(report.arms.lightOnly?.validTasks).toBe(8);
+    expect(report.arms.lightOnly?.infraErrors).toBe(0);
+    expect(report.arms.smartOnly?.validTasks).toBe(8);
+    expect(report.arms.smartOnly?.infraErrors).toBe(0);
+    expect(report.arms.smartOnly?.accuracyPct).toBe(100);
   });
 });
