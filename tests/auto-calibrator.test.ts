@@ -1032,5 +1032,71 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     expect(
       new AutoCalibrator(configA, storeA).getEffectiveThresholds("auto", configA.profiles.auto).highRiskThreshold,
     ).toBe(seededHigh);
+
+    // Deferred recovery pass heals probes that fail all initial/in-place retries during a burst outage
+    let calBurstHealed = false;
+    const burstCalUrl = await startHttpServer((_req, bodyStr, res) => {
+      const body = JSON.parse(bodyStr) as { model?: string; messages?: Array<{ content?: string }> };
+      const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+      const probe = CALIBRATION_PROBES.find((p) => p.prompt === prompt);
+      if (probe && (probe.id === "triv-01" || probe.id === "cpx-01") && !calBurstHealed) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "transient burst 503" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "cal-burst",
+          model: body.model ?? "m",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: probe ? probe.expectedHint : "OK" },
+              finish_reason: "stop",
+            },
+          ],
+        }),
+      );
+    });
+    const burstCalCfg = RouterConfigSchema.parse({
+      providers: {
+        p: {
+          type: "openai",
+          baseUrl: burstCalUrl,
+          apiKey: "k",
+          timeoutMs: 5_000,
+          maxRetries: 1,
+          retryBaseDelayMs: 30,
+          models: { light: {}, smart: {} },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "p", model: "light" }],
+        standard: [{ provider: "p", model: "light" }],
+        complex: [{ provider: "p", model: "smart" }],
+        frontier: [{ provider: "p", model: "smart" }],
+      },
+    });
+    const burstCalStore = new DecisionStore(":memory:");
+    storesToClose.push(burstCalStore);
+    const calRetries: Array<{ probeId?: string; retrying?: boolean }> = [];
+    const burstCalReport = await runActiveCalibration({
+      config: burstCalCfg,
+      store: burstCalStore,
+      concurrency: 4,
+      useClassifier: false,
+      skipPreflight: true,
+      maxRecoveryPasses: 2,
+      recoveryDelayMs: 50,
+      onProgress: (ev) => {
+        if (ev.retrying) calRetries.push(ev);
+        if (ev.phase === "probe" && !ev.retrying && ev.completed >= CALIBRATION_PROBES.length * 2) {
+          calBurstHealed = true;
+        }
+      },
+    });
+    expect(calRetries.length).toBeGreaterThan(0);
+    expect(burstCalReport.models.every((m) => m.errors === 0 && m.total === CALIBRATION_PROBES.length)).toBe(true);
   });
 });

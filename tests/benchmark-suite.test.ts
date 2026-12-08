@@ -517,4 +517,271 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     expect(report.arms.smartOnly?.infraErrors).toBe(0);
     expect(report.arms.smartOnly?.accuracyPct).toBe(100);
   });
+
+  it("retries sustained infra failures via deferred end-of-arm recovery passes and excludes permanent failures via matched-task comparisons", async () => {
+    const byPrompt = new Map(BENCHMARK_TASKS.map((t) => [t.prompt, t]));
+    const fastTasks = selectBenchmarkTasks("fast");
+
+    // 1. Burst outage: fails ALL initial + in-place retries for specific tasks until after the main pass,
+    //    then recovers cleanly during the deferred end-of-arm recovery pass
+    let burstCalls = 0;
+    const burstFailPrompts = new Set([fastTasks[0].prompt, fastTasks[3].prompt]);
+    let burstRecovered = false;
+    const burstServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        burstCalls += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model?: string;
+          messages?: Array<{ content?: string }>;
+        };
+        const model = String(body.model ?? "");
+        const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+        const task = byPrompt.get(prompt);
+
+        // Fail every initial + in-place retry for burstFailPrompts until enough calls have elapsed to trigger recovery
+        if (task && burstFailPrompts.has(prompt) && !burstRecovered) {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "sustained burst 503" } }));
+          return;
+        }
+
+        const content = task ? task.expectedHint : "OK";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: `burst-${burstCalls}`,
+            model,
+            choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 },
+          }),
+        );
+      });
+    });
+    serversToClose.push(burstServer);
+    await new Promise<void>((resolve) => burstServer.listen(0, "127.0.0.1", () => resolve()));
+    const burstUrl = `http://127.0.0.1:${(burstServer.address() as { port: number }).port}/v1`;
+
+    const burstCfg = RouterConfigSchema.parse({
+      providers: {
+        burst: {
+          type: "openai",
+          baseUrl: burstUrl,
+          apiKey: "k",
+          timeoutMs: 5_000,
+          maxRetries: 1,
+          retryBaseDelayMs: 30,
+          models: {
+            "light-model": { inputPer1M: 0.1, outputPer1M: 0.4 },
+            "smart-model": { inputPer1M: 5.0, outputPer1M: 15.0 },
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "burst", model: "light-model" }],
+        standard: [{ provider: "burst", model: "light-model" }],
+        complex: [{ provider: "burst", model: "smart-model" }],
+        frontier: [{ provider: "burst", model: "smart-model" }],
+      },
+    });
+
+    const retryEvents: BenchmarkProgressEvent[] = [];
+    const burstReport = await runBenchmarkSuite({
+      config: burstCfg,
+      preset: "fast",
+      mode: "ab-compare",
+      useClassifier: false,
+      skipPreflight: true,
+      maxRecoveryPasses: 2,
+      recoveryDelayMs: 60,
+      concurrency: 4,
+      onProgress: (ev) => {
+        if (ev.retrying) retryEvents.push(ev);
+        // Flip server healthy right as the main pass finishes its 8th task for an arm
+        if (!ev.retrying && ev.completed > 0 && ev.completed % 8 === 0) {
+          burstRecovered = true;
+        }
+      },
+    });
+    expect(retryEvents.length).toBeGreaterThan(0);
+    expect(burstReport.arms.decisionRouter?.validTasks).toBe(8);
+    expect(burstReport.arms.decisionRouter?.infraErrors).toBe(0);
+    expect((burstReport.arms.decisionRouter?.retries ?? 0)).toBeGreaterThan(0);
+    expect(burstReport.arms.lightOnly?.validTasks).toBe(8);
+    expect(burstReport.arms.smartOnly?.validTasks).toBe(8);
+
+    // 2. Partial permanent quota exhaustion on Light + transient 401 hiccup recovery + 403 candidate failover:
+    //    - Light fails permanently on complex/frontier tasks (403 token quota is not enough -> 401 Invalid token),
+    //      passes on trivial/standard (and recovers 1 transient 401 hiccup)
+    //    - Smart succeeds on all 8 tasks (with Router getting complex/frontier right and trivial/standard mixed or full)
+    //    - Comparisons compute accuracyDeltaVsLightPct ONLY on the 4 matched valid tasks!
+    const hardBandPrompts = new Set(
+      fastTasks.filter((t) => t.band === "complex" || t.band === "frontier").map((t) => t.prompt),
+    );
+    const std01Prompt = fastTasks.find((t) => t.band === "standard")!.prompt;
+    let std01Hits = 0;
+
+    const mixedUrl = await new Promise<string>((resolve) => {
+      const s = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            model?: string;
+            messages?: Array<{ content?: string }>;
+          };
+          const model = String(body.model ?? "");
+          const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+          const task = byPrompt.get(prompt);
+
+          if (model === "light-model" && task) {
+            if (hardBandPrompts.has(prompt)) {
+              const isFirstHard = prompt === fastTasks.find((t) => hardBandPrompts.has(t.prompt))?.prompt;
+              if (isFirstHard) {
+                res.writeHead(403, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    error: { type: "new_api_error", message: "token quota is not enough" },
+                  }),
+                );
+              } else {
+                res.writeHead(401, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    error: { type: "new_api_error", message: "Invalid token" },
+                  }),
+                );
+              }
+              return;
+            }
+            if (prompt === std01Prompt) {
+              std01Hits += 1;
+              if (std01Hits === 1) {
+                res.writeHead(401, { "content-type": "application/json" });
+                res.end(JSON.stringify({ error: { message: "transient 401 gateway glitch" } }));
+                return;
+              }
+            }
+          }
+
+          // Smart gets all right; DecisionRouter intentionally answers wrongly on 1 hard task to prove matched-task comparison avoids skew!
+          const content =
+            model === "smart-router-mid" && hardBandPrompts.has(prompt)
+              ? "WRONG"
+              : task
+                ? task.expectedHint
+                : "OK";
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "mixed",
+              model,
+              choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 25, completion_tokens: 8, total_tokens: 33 },
+            }),
+          );
+        });
+      });
+      serversToClose.push(s);
+      s.listen(0, "127.0.0.1", () =>
+        resolve(`http://127.0.0.1:${(s.address() as { port: number }).port}/v1`),
+      );
+    });
+
+    const mixedCfg = RouterConfigSchema.parse({
+      providers: {
+        mixed: {
+          type: "openai",
+          baseUrl: mixedUrl,
+          apiKey: "k",
+          timeoutMs: 5_000,
+          maxRetries: 1,
+          retryBaseDelayMs: 30,
+          models: {
+            "light-model": { inputPer1M: 0.1, outputPer1M: 0.4 },
+            "smart-router-mid": { inputPer1M: 1.0, outputPer1M: 3.0 },
+            "smart-model": { inputPer1M: 5.0, outputPer1M: 15.0 },
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "mixed", model: "light-model" }],
+        standard: [{ provider: "mixed", model: "light-model" }],
+        complex: [{ provider: "mixed", model: "smart-router-mid" }],
+        frontier: [{ provider: "mixed", model: "smart-router-mid" }],
+      },
+    });
+
+    // Override frontier baseline smartCand resolution via frontier tier or verify failover + matched comparison
+    const mixedReport = await runBenchmarkSuite({
+      config: mixedCfg,
+      preset: "fast",
+      mode: "ab-compare",
+      useClassifier: false,
+      skipPreflight: true,
+      maxRecoveryPasses: 2,
+      recoveryDelayMs: 40,
+      concurrency: 2,
+    });
+    // Light failed permanently on the 4 complex/frontier tasks, recovered the transient 401 on standard -> 4/4 valid (100%)
+    expect(mixedReport.arms.lightOnly?.validTasks).toBe(4);
+    expect(mixedReport.arms.lightOnly?.infraErrors).toBe(4);
+    expect(mixedReport.arms.lightOnly?.accuracyPct).toBe(100);
+    // Router got 4/4 on trivial/standard and 0/3 (plus 1 infra on light-model) on complex/frontier,
+    // BUT on the 4 shared valid tasks (trivial/standard) vs Light, delta MUST be 0% (no infra-skewed -42.9%!)
+    expect(mixedReport.arms.decisionRouter?.accuracyPct).toBeLessThan(80);
+    expect(mixedReport.comparisons?.matchedTasksVsLight).toBe(4);
+    expect(mixedReport.comparisons?.accuracyDeltaVsLightPct).toBe(0);
+    expect(mixedReport.comparisons?.note).toContain("4/8 shared valid tasks");
+    expect(formatBenchmarkReport(mixedReport)).toContain("Note: Matched comparison:");
+    expect(formatBenchmarkMarkdown(mixedReport)).toContain("Retries");
+
+    // 3. DecisionEngine.execute fails over across candidates on 403 token quota error
+    const failoverCfg = RouterConfigSchema.parse({
+      providers: {
+        depleted: {
+          type: "openai",
+          baseUrl: mixedUrl,
+          apiKey: "k",
+          timeoutMs: 5_000,
+          models: { "light-model": {} },
+        },
+        healthy: {
+          type: "openai",
+          baseUrl: mixedUrl,
+          apiKey: "k",
+          timeoutMs: 5_000,
+          models: { "smart-model": {} },
+        },
+      },
+      tiers: {
+        trivial: [
+          { provider: "depleted", model: "light-model" },
+          { provider: "healthy", model: "smart-model" },
+        ],
+        standard: [
+          { provider: "depleted", model: "light-model" },
+          { provider: "healthy", model: "smart-model" },
+        ],
+        complex: [
+          { provider: "depleted", model: "light-model" },
+          { provider: "healthy", model: "smart-model" },
+        ],
+        frontier: [
+          { provider: "depleted", model: "light-model" },
+          { provider: "healthy", model: "smart-model" },
+        ],
+      },
+    });
+    const failoverEngine = new DecisionEngine(failoverCfg);
+    const failoverRes = await failoverEngine.execute(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: fastTasks.find((t) => hardBandPrompts.has(t.prompt))!.prompt }],
+      }),
+    );
+    expect(failoverRes.decision.selectedProvider).toBe("healthy");
+    expect(failoverRes.decision.failovers).toBe(1);
+  });
 });

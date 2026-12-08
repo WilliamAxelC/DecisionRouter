@@ -98,6 +98,7 @@ export interface CalibrationProgressEvent {
   completed: number;
   total: number;
   passed?: boolean;
+  retrying?: boolean;
   error?: string;
   latencyMs?: number;
 }
@@ -111,6 +112,8 @@ export interface RunActiveCalibrationOptions {
   useClassifier?: boolean;
   dryRun?: boolean;
   skipPreflight?: boolean;
+  maxRecoveryPasses?: number;
+  recoveryDelayMs?: number;
   probes?: CalibrationProbe[];
   signal?: AbortSignal;
   onProgress?: (ev: CalibrationProgressEvent) => void;
@@ -664,70 +667,95 @@ export async function runActiveCalibration(
   }
 
   let completedProbes = 0;
+  const isPermanentCalError = (message: string | undefined): boolean =>
+    Boolean(
+      message &&
+        /token quota is not enough|insufficient[_\s-]?quota|quota exceeded|invalid token|invalid api key|authentication failed|account.*suspended/i.test(
+          message,
+        ),
+    );
+  const shouldRetryCalError = (err: unknown, attempt: number): boolean => {
+    if (isAbortError(err)) return false;
+    if (isRetryableError(err)) return true;
+    if (err instanceof UpstreamError && (err.status === 400 || err.status === 422)) {
+      return false;
+    }
+    return attempt === 0;
+  };
+
+  const runProbeJob = async (
+    job: { key: string; cand: CandidateRef; probe: CalibrationProbe },
+    isRecovery = false,
+  ): Promise<ProbeOutcome | null> => {
+    if (options.signal?.aborted) return null;
+    const providerCfg = config.providers[job.cand.provider];
+    const adapter = getUpstreamAdapter(providerCfg.type);
+    const req = buildProbeRequest(job.probe, job.cand);
+    const t0 = performance.now();
+    let passed = false;
+    let error: string | undefined;
+    const maxRetries = isRecovery ? 1 : Math.max(1, providerCfg.maxRetries ?? 2);
+    const baseDelayMs = Math.max(200, providerCfg.retryBaseDelayMs ?? 500);
+    const totalBudgetMs =
+      providerCfg.timeoutMs <= 500
+        ? providerCfg.timeoutMs
+        : Math.max(providerCfg.timeoutMs, 30_000) * (1 + maxRetries);
+    const attemptBaseCfg = { ...providerCfg, maxRetries: 0 };
+
+    try {
+      await retryWithBackoff(
+        async (_attempt, remainingBudgetMs) => {
+          const cfg =
+            remainingBudgetMs < attemptBaseCfg.timeoutMs
+              ? { ...attemptBaseCfg, timeoutMs: Math.max(200, remainingBudgetMs) }
+              : attemptBaseCfg;
+          const result = await raceWithAbort(
+            adapter.send(req, job.cand.provider, cfg, job.cand.model),
+            options.signal,
+          );
+          const text = await raceWithAbort(extractResultText(result), options.signal);
+          passed = job.probe.grade(text);
+        },
+        {
+          maxRetries,
+          baseDelayMs,
+          totalBudgetMs,
+          signal: options.signal,
+          shouldRetry: (err, attempt) => shouldRetryCalError(err, attempt),
+          onRetry: () => {
+            if (providerCfg.type === "acp") {
+              clearAcpTransientCooldowns(job.cand.provider);
+            }
+          },
+        },
+      );
+      error = undefined;
+    } catch (err) {
+      if (isAbortError(err) || options.signal?.aborted) return null;
+      error = err instanceof Error ? err.message : String(err);
+    }
+
+    if (options.signal?.aborted) return null;
+    const latencyMs = Number((performance.now() - t0).toFixed(1));
+    const outcome: ProbeOutcome = {
+      probeId: job.probe.id,
+      band: job.probe.band,
+      riskScore: riskScores.get(job.probe.id) ?? job.probe.fallbackRiskScore,
+      passed,
+      latencyMs,
+      ...(error ? { error } : {}),
+    };
+    outcomesByModel.get(job.key)!.set(job.probe.id, outcome);
+    return outcome;
+  };
+
   if (!options.signal?.aborted && jobs.length > 0) {
     await runWithConcurrency(
       jobs,
       concurrency,
       async (job) => {
-        if (options.signal?.aborted) return;
-        const providerCfg = config.providers[job.cand.provider];
-        const adapter = getUpstreamAdapter(providerCfg.type);
-        const req = buildProbeRequest(job.probe, job.cand);
-        const t0 = performance.now();
-        let passed = false;
-        let error: string | undefined;
-        const maxRetries = Math.max(1, providerCfg.maxRetries ?? 2);
-        const baseDelayMs = Math.max(200, providerCfg.retryBaseDelayMs ?? 500);
-        const totalBudgetMs =
-          providerCfg.timeoutMs <= 500
-            ? providerCfg.timeoutMs
-            : Math.max(providerCfg.timeoutMs, 30_000) * (1 + maxRetries);
-        const attemptBaseCfg = { ...providerCfg, maxRetries: 0 };
-
-        try {
-          await retryWithBackoff(
-            async (_attempt, remainingBudgetMs) => {
-              const cfg =
-                remainingBudgetMs < attemptBaseCfg.timeoutMs
-                  ? { ...attemptBaseCfg, timeoutMs: Math.max(200, remainingBudgetMs) }
-                  : attemptBaseCfg;
-              const result = await raceWithAbort(
-                adapter.send(req, job.cand.provider, cfg, job.cand.model),
-                options.signal,
-              );
-              const text = await raceWithAbort(extractResultText(result), options.signal);
-              passed = job.probe.grade(text);
-            },
-            {
-              maxRetries,
-              baseDelayMs,
-              totalBudgetMs,
-              signal: options.signal,
-              shouldRetry: (err) => isRetryableError(err),
-              onRetry: () => {
-                if (providerCfg.type === "acp") {
-                  clearAcpTransientCooldowns(job.cand.provider);
-                }
-              },
-            },
-          );
-          error = undefined;
-        } catch (err) {
-          if (isAbortError(err) || options.signal?.aborted) return;
-          error = err instanceof Error ? err.message : String(err);
-        }
-
-        if (options.signal?.aborted) return;
-        const latencyMs = Number((performance.now() - t0).toFixed(1));
-        outcomesByModel.get(job.key)!.set(job.probe.id, {
-          probeId: job.probe.id,
-          band: job.probe.band,
-          riskScore: riskScores.get(job.probe.id) ?? job.probe.fallbackRiskScore,
-          passed,
-          latencyMs,
-          ...(error ? { error } : {}),
-        });
-
+        const outcome = await runProbeJob(job, false);
+        if (!outcome || options.signal?.aborted) return;
         completedProbes += 1;
         options.onProgress?.({
           phase: "probe",
@@ -736,13 +764,79 @@ export async function runActiveCalibration(
           band: job.probe.band,
           completed: completedProbes,
           total: jobs.length,
-          passed,
-          ...(error ? { error } : {}),
-          latencyMs,
+          passed: outcome.passed,
+          ...(outcome.error ? { error: outcome.error } : {}),
+          latencyMs: outcome.latencyMs,
         });
       },
       options.signal,
     );
+
+    // Deferred end-of-pass recovery for probes that failed with infra errors
+    const maxRecoveryPasses = Math.max(0, options.maxRecoveryPasses ?? 2);
+    const permanentStoppedKeys = new Set<string>();
+    for (let pass = 0; pass < maxRecoveryPasses && !options.signal?.aborted; pass++) {
+      const failedJobs = jobs.filter((job) => {
+        if (permanentStoppedKeys.has(job.key)) return false;
+        const provCfg = config.providers[job.cand.provider];
+        if (!provCfg || provCfg.timeoutMs <= 500) return false;
+        return Boolean(outcomesByModel.get(job.key)?.get(job.probe.id)?.error);
+      });
+      if (failedJobs.length === 0) break;
+
+      const delayMs = options.recoveryDelayMs ?? (pass === 0 ? 2_500 : 5_000);
+      await new Promise<void>((resolve) => {
+        if (delayMs <= 0 || options.signal?.aborted) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          options.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, delayMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (options.signal?.aborted) break;
+
+      for (const job of failedJobs) {
+        if (config.providers[job.cand.provider]?.type === "acp") {
+          clearAcpTransientCooldowns(job.cand.provider);
+        }
+      }
+
+      const consecutivePermByModel = new Map<string, number>();
+      for (const job of failedJobs) {
+        if (options.signal?.aborted) break;
+        if (permanentStoppedKeys.has(job.key)) continue;
+        const outcome = await runProbeJob(job, true);
+        if (!outcome || options.signal?.aborted) break;
+        options.onProgress?.({
+          phase: "probe",
+          candidateKey: job.key,
+          probeId: job.probe.id,
+          band: job.probe.band,
+          completed: completedProbes,
+          total: jobs.length,
+          passed: outcome.passed,
+          retrying: true,
+          ...(outcome.error ? { error: outcome.error } : {}),
+          latencyMs: outcome.latencyMs,
+        });
+        if (outcome.error && isPermanentCalError(outcome.error)) {
+          const count = (consecutivePermByModel.get(job.key) ?? 0) + 1;
+          consecutivePermByModel.set(job.key, count);
+          if (count >= 2) {
+            permanentStoppedKeys.add(job.key);
+          }
+        } else {
+          consecutivePermByModel.set(job.key, 0);
+        }
+      }
+    }
   }
 
   // 3. Summarize per-model performance

@@ -67,6 +67,8 @@ export interface BenchmarkProgressEvent {
   completed: number;
   total: number;
   passed?: boolean;
+  retrying?: boolean;
+  attempt?: number;
   tier?: string;
   selectedModel?: string;
   latencyMs?: number;
@@ -81,6 +83,8 @@ export interface RunBenchmarkSuiteOptions {
   useClassifier?: boolean;
   concurrency?: number;
   skipPreflight?: boolean;
+  maxRecoveryPasses?: number;
+  recoveryDelayMs?: number;
   signal?: AbortSignal;
   onProgress?: (ev: BenchmarkProgressEvent) => void;
 }
@@ -95,6 +99,7 @@ export interface BenchmarkArmSummary {
   infraErrors: number;
   taskFailures: number;
   errors: number;
+  retries?: number;
   accuracyPct: number | null;
   avgLatencyMs: number;
   p50LatencyMs: number;
@@ -133,6 +138,7 @@ export interface BenchmarkFailureSample {
   taskId: string;
   band: BaseTier;
   model: string;
+  attempts?: number;
   error?: string;
   expectedHint: string;
 }
@@ -159,6 +165,8 @@ export interface BenchmarkSuiteReport {
   comparisons?: {
     valid: boolean;
     note?: string;
+    matchedTasksVsLight?: number;
+    matchedTasksVsSmart?: number;
     accuracyDeltaVsLightPct?: number | null;
     accuracyRetentionVsSmartPct?: number | null;
     speedupVsSmart?: number | null;
@@ -454,6 +462,7 @@ interface ArmTaskRecord {
   taskId: string;
   band: BaseTier;
   passed: boolean;
+  attempts?: number;
   error?: string;
   latencyMs: number;
   costUsd: number;
@@ -466,6 +475,80 @@ interface ArmTaskRecord {
   decisionSource: string;
   minRequiredTier: BaseTier;
   idealTier: BaseTier;
+}
+
+function isPermanentQuotaOrAuthError(message: string | undefined): boolean {
+  if (!message) return false;
+  return /token quota is not enough|insufficient[_\s-]?quota|quota exceeded|invalid token|invalid api key|authentication failed|account.*suspended/i.test(
+    message,
+  );
+}
+
+function shouldRetryBenchmarkError(err: unknown, attempt: number): boolean {
+  if (isAbortError(err)) return false;
+  if (isRetryableError(err)) return true;
+  if (err instanceof UpstreamError && (err.status === 400 || err.status === 422)) {
+    return false;
+  }
+  return attempt === 0;
+}
+
+function compareArmsOnMatchedTasks(
+  drRecords: ArmTaskRecord[],
+  baseRecords: ArmTaskRecord[],
+): {
+  matchedCount: number;
+  drAcc: number | null;
+  baseAcc: number | null;
+  drAvgLatencyMs: number;
+  baseAvgLatencyMs: number;
+  drCostUsd: number;
+  baseCostUsd: number;
+} {
+  const baseValidByTask = new Map<string, ArmTaskRecord>();
+  for (const r of baseRecords) {
+    if (!r.error) {
+      baseValidByTask.set(r.taskId, r);
+    }
+  }
+  const matchedDr: ArmTaskRecord[] = [];
+  const matchedBase: ArmTaskRecord[] = [];
+  for (const r of drRecords) {
+    if (!r.error) {
+      const b = baseValidByTask.get(r.taskId);
+      if (b) {
+        matchedDr.push(r);
+        matchedBase.push(b);
+      }
+    }
+  }
+  const count = matchedDr.length;
+  if (count === 0) {
+    return {
+      matchedCount: 0,
+      drAcc: null,
+      baseAcc: null,
+      drAvgLatencyMs: 0,
+      baseAvgLatencyMs: 0,
+      drCostUsd: 0,
+      baseCostUsd: 0,
+    };
+  }
+  const drPassed = matchedDr.filter((r) => r.passed).length;
+  const basePassed = matchedBase.filter((r) => r.passed).length;
+  const drLat = matchedDr.reduce((a, r) => a + r.latencyMs, 0) / count;
+  const baseLat = matchedBase.reduce((a, r) => a + r.latencyMs, 0) / count;
+  const drCost = matchedDr.reduce((a, r) => a + r.costUsd, 0);
+  const baseCost = matchedBase.reduce((a, r) => a + r.costUsd, 0);
+  return {
+    matchedCount: count,
+    drAcc: Number(((drPassed / count) * 100).toFixed(1)),
+    baseAcc: Number(((basePassed / count) * 100).toFixed(1)),
+    drAvgLatencyMs: Number(drLat.toFixed(1)),
+    baseAvgLatencyMs: Number(baseLat.toFixed(1)),
+    drCostUsd: Number(drCost.toFixed(6)),
+    baseCostUsd: Number(baseCost.toFixed(6)),
+  };
 }
 
 function summarizeArm(
@@ -498,10 +581,12 @@ function summarizeArm(
   let estimatedCostUsd = 0;
   let selfHandledCount = 0;
   let escalatedCount = 0;
+  let retries = 0;
 
   for (const r of records) {
     byBand[r.band].total += 1;
     allLatencies.push(r.latencyMs);
+    retries += Math.max(0, (r.attempts ?? 1) - 1);
     if (r.error) {
       infraErrors += 1;
       byBand[r.band].infraErrors += 1;
@@ -540,6 +625,7 @@ function summarizeArm(
     infraErrors,
     taskFailures,
     errors: infraErrors,
+    retries,
     accuracyPct:
       validTasks > 0 ? Number(((passed / validTasks) * 100).toFixed(1)) : null,
     avgLatencyMs,
@@ -659,92 +745,106 @@ export async function runBenchmarkSuite(
     phase: "light-arm" | "smart-arm",
     cand: CandidateRef | undefined,
   ): Promise<ArmTaskRecord[]> => {
-    const records: ArmTaskRecord[] = [];
-    if (!cand || !effConfig.providers[cand.provider]) return records;
+    if (!cand || !effConfig.providers[cand.provider]) return [];
     const providerCfg = effConfig.providers[cand.provider];
     const adapter = getUpstreamAdapter(providerCfg.type);
     const modelKey = formatCandidateKey(cand);
+    const recordsByIndex: Array<ArmTaskRecord | undefined> = new Array(tasks.length);
 
+    const executeTask = async (
+      task: BenchmarkTask,
+      prevAttempts: number,
+      isRecovery: boolean,
+    ): Promise<ArmTaskRecord | null> => {
+      if (options.signal?.aborted) return null;
+      const req: CanonicalRequest = {
+        ...buildCanonicalBenchmarkReq(task, cand.model),
+        ...(cand.thinkingLevel ? { thinkingLevel: cand.thinkingLevel } : {}),
+      };
+      const t0 = performance.now();
+      let passed = false;
+      let error: string | undefined;
+      let costUsd = 0;
+      let attemptsInCall = 0;
+      const maxRetries = isRecovery ? 1 : Math.max(1, providerCfg.maxRetries ?? 2);
+      const baseDelayMs = Math.max(200, providerCfg.retryBaseDelayMs ?? 500);
+      const totalBudgetMs =
+        providerCfg.timeoutMs <= 500
+          ? providerCfg.timeoutMs
+          : Math.max(providerCfg.timeoutMs, 30_000) * (1 + maxRetries);
+      const attemptBaseCfg = { ...providerCfg, maxRetries: 0 };
+
+      try {
+        await retryWithBackoff(
+          async (_attempt, remainingBudgetMs) => {
+            attemptsInCall += 1;
+            const cfg =
+              remainingBudgetMs < attemptBaseCfg.timeoutMs
+                ? { ...attemptBaseCfg, timeoutMs: Math.max(200, remainingBudgetMs) }
+                : attemptBaseCfg;
+            const res = await raceWithAbort(
+              adapter.send(req, cand.provider, cfg, cand.model),
+              options.signal,
+            );
+            const { text, usage } = await raceWithAbort(
+              readResultTextAndUsage(res, options.signal),
+              options.signal,
+            );
+            passed = task.grade(text);
+            costUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
+              inputTokens: usage.inputTokens || Math.ceil(task.prompt.length / 4),
+              outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
+              cachedInputTokens: usage.cachedInputTokens ?? 0,
+            });
+          },
+          {
+            maxRetries,
+            baseDelayMs,
+            totalBudgetMs,
+            signal: options.signal,
+            shouldRetry: (err, attempt) => shouldRetryBenchmarkError(err, attempt),
+            onRetry: () => {
+              if (providerCfg.type === "acp") {
+                clearAcpTransientCooldowns(cand.provider);
+              }
+            },
+          },
+        );
+        error = undefined;
+      } catch (err) {
+        if (isAbortError(err) || options.signal?.aborted) return null;
+        error = err instanceof Error ? err.message : String(err);
+      }
+      if (options.signal?.aborted) return null;
+      const latencyMs = Number((performance.now() - t0).toFixed(1));
+      return {
+        taskId: task.id,
+        band: task.band,
+        passed,
+        attempts: prevAttempts + Math.max(1, attemptsInCall),
+        ...(error ? { error } : {}),
+        latencyMs,
+        costUsd,
+        tier: arm === "light-only" ? "standard" : "frontier",
+        model: modelKey,
+        selfHandled: false,
+        escalated: false,
+        expectedHint: task.expectedHint,
+        decisionMs: 0,
+        decisionSource: "direct",
+        minRequiredTier: task.minRequiredTier,
+        idealTier: task.idealTier,
+      };
+    };
+
+    const indexedTasks = tasks.map((task, idx) => ({ task, idx }));
     await runWithConcurrency(
-      tasks,
+      indexedTasks,
       concurrency,
-      async (task) => {
-        if (options.signal?.aborted) return;
-        const req: CanonicalRequest = {
-          ...buildCanonicalBenchmarkReq(task, cand.model),
-          ...(cand.thinkingLevel ? { thinkingLevel: cand.thinkingLevel } : {}),
-        };
-        const t0 = performance.now();
-        let passed = false;
-        let error: string | undefined;
-        let costUsd = 0;
-        const maxRetries = Math.max(1, providerCfg.maxRetries ?? 2);
-        const baseDelayMs = Math.max(200, providerCfg.retryBaseDelayMs ?? 500);
-        const totalBudgetMs =
-          providerCfg.timeoutMs <= 500
-            ? providerCfg.timeoutMs
-            : Math.max(providerCfg.timeoutMs, 30_000) * (1 + maxRetries);
-        const attemptBaseCfg = { ...providerCfg, maxRetries: 0 };
-
-        try {
-          await retryWithBackoff(
-            async (_attempt, remainingBudgetMs) => {
-              const cfg =
-                remainingBudgetMs < attemptBaseCfg.timeoutMs
-                  ? { ...attemptBaseCfg, timeoutMs: Math.max(200, remainingBudgetMs) }
-                  : attemptBaseCfg;
-              const res = await raceWithAbort(
-                adapter.send(req, cand.provider, cfg, cand.model),
-                options.signal,
-              );
-              const { text, usage } = await raceWithAbort(
-                readResultTextAndUsage(res, options.signal),
-                options.signal,
-              );
-              passed = task.grade(text);
-              costUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
-                inputTokens: usage.inputTokens || Math.ceil(task.prompt.length / 4),
-                outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
-                cachedInputTokens: usage.cachedInputTokens ?? 0,
-              });
-            },
-            {
-              maxRetries,
-              baseDelayMs,
-              totalBudgetMs,
-              signal: options.signal,
-              shouldRetry: (err) => isRetryableError(err),
-              onRetry: () => {
-                if (providerCfg.type === "acp") {
-                  clearAcpTransientCooldowns(cand.provider);
-                }
-              },
-            },
-          );
-          error = undefined;
-        } catch (err) {
-          if (isAbortError(err) || options.signal?.aborted) return;
-          error = err instanceof Error ? err.message : String(err);
-        }
-        if (options.signal?.aborted) return;
-        const latencyMs = Number((performance.now() - t0).toFixed(1));
-        records.push({
-          taskId: task.id,
-          band: task.band,
-          passed,
-          ...(error ? { error } : {}),
-          latencyMs,
-          costUsd,
-          tier: arm === "light-only" ? "standard" : "frontier",
-          model: modelKey,
-          selfHandled: false,
-          escalated: false,
-          expectedHint: task.expectedHint,
-          decisionMs: 0,
-          decisionSource: "direct",
-          minRequiredTier: task.minRequiredTier,
-          idealTier: task.idealTier,
-        });
+      async ({ task, idx }) => {
+        const rec = await executeTask(task, 0, false);
+        if (!rec || options.signal?.aborted) return;
+        recordsByIndex[idx] = rec;
         globalCompleted += 1;
         options.onProgress?.({
           phase,
@@ -753,15 +853,74 @@ export async function runBenchmarkSuite(
           band: task.band,
           completed: globalCompleted,
           total: totalUnits,
-          passed,
+          passed: rec.passed,
+          attempt: rec.attempts,
           selectedModel: modelKey,
-          latencyMs,
-          ...(error ? { error } : {}),
+          latencyMs: rec.latencyMs,
+          ...(rec.error ? { error: rec.error } : {}),
         });
       },
       options.signal,
     );
-    return records;
+
+    const maxRecoveryPasses = Math.max(0, options.maxRecoveryPasses ?? 2);
+    if (
+      !options.signal?.aborted &&
+      maxRecoveryPasses > 0 &&
+      providerCfg.timeoutMs > 500
+    ) {
+      for (let pass = 0; pass < maxRecoveryPasses && !options.signal?.aborted; pass++) {
+        const failedIndices = tasks
+          .map((_, i) => i)
+          .filter((i) => Boolean(recordsByIndex[i]?.error));
+        if (failedIndices.length === 0) break;
+
+        const delayMs = options.recoveryDelayMs ?? (pass === 0 ? 2_500 : 5_000);
+        await sleepAbortable(delayMs, options.signal);
+        if (options.signal?.aborted) break;
+
+        if (providerCfg.type === "acp") {
+          clearAcpTransientCooldowns(cand.provider);
+        }
+
+        let consecutivePermanentErrors = 0;
+        let stopRecovery = false;
+        for (const idx of failedIndices) {
+          if (options.signal?.aborted) break;
+          const prev = recordsByIndex[idx]!;
+          const updated = await executeTask(tasks[idx], prev.attempts ?? 1, true);
+          if (!updated || options.signal?.aborted) break;
+          recordsByIndex[idx] = updated;
+          options.onProgress?.({
+            phase,
+            arm,
+            taskId: tasks[idx].id,
+            band: tasks[idx].band,
+            completed: globalCompleted,
+            total: totalUnits,
+            passed: updated.passed,
+            retrying: true,
+            attempt: updated.attempts,
+            selectedModel: modelKey,
+            latencyMs: updated.latencyMs,
+            ...(updated.error ? { error: updated.error } : {}),
+          });
+
+          if (updated.error && isPermanentQuotaOrAuthError(updated.error)) {
+            consecutivePermanentErrors += 1;
+            if (consecutivePermanentErrors >= 2) {
+              stopRecovery = true;
+              break;
+            }
+          } else {
+            consecutivePermanentErrors = 0;
+          }
+        }
+        if (stopRecovery) break;
+      }
+    }
+
+    return recordsByIndex.filter((r): r is ArmTaskRecord => Boolean(r));
   };
 
   let routingRecords: ArmTaskRecord[] = [];
@@ -900,107 +1059,124 @@ export async function runBenchmarkSuite(
     );
   } else {
     // 1. Run DecisionRouter full execution arm
-    await runWithConcurrency(
-      tasks,
-      concurrency,
-      async (task) => {
-        if (options.signal?.aborted) return;
-        const req = buildCanonicalBenchmarkReq(task, profileName);
-        const t0 = performance.now();
-        let passed = false;
-        let error: string | undefined;
-        let costUsd = 0;
-        let tier = "standard";
-        let model = "unknown";
-        let source = "heuristic";
-        let selfHandled = false;
-        let escalated = false;
-        let decisionMs = 0;
+    const routerRecordsByIndex: Array<ArmTaskRecord | undefined> = new Array(tasks.length);
 
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            const plan = await raceWithAbort(engine.decide(req), options.signal);
-            tier = plan.decision.tier;
-            model = `${plan.decision.selectedProvider}/${plan.decision.selectedModel}${plan.decision.thinkingLevel ? `@${plan.decision.thinkingLevel}` : ""}`;
-            source = plan.decision.source;
-            selfHandled = plan.decision.selfHandled;
-            escalated = plan.decision.escalated;
-            decisionMs = plan.decision.decisionMs;
+    const executeRouterTask = async (
+      task: BenchmarkTask,
+      prevAttempts: number,
+      isRecovery: boolean,
+    ): Promise<ArmTaskRecord | null> => {
+      if (options.signal?.aborted) return null;
+      const req = buildCanonicalBenchmarkReq(task, profileName);
+      const t0 = performance.now();
+      let passed = false;
+      let error: string | undefined;
+      let costUsd = 0;
+      let tier = "standard";
+      let model = "unknown";
+      let source = "heuristic";
+      let selfHandled = false;
+      let escalated = false;
+      let decisionMs = 0;
+      let attemptsInCall = 0;
+      const maxOuterAttempts = isRecovery ? 1 : 2;
 
-            const exec = await raceWithAbort(
-              engine.executePlan(req, plan),
-              options.signal,
-            );
-            const { text, usage } = await raceWithAbort(
-              readResultTextAndUsage(exec.result, options.signal),
-              options.signal,
-            );
-            passed = task.grade(text);
-            tier = exec.decision.tier;
-            model = `${exec.decision.selectedProvider}/${exec.decision.selectedModel}${exec.decision.thinkingLevel ? `@${exec.decision.thinkingLevel}` : ""}`;
-            source = exec.decision.source;
-            selfHandled = exec.decision.selfHandled;
-            escalated = exec.decision.escalated;
-            decisionMs = exec.decision.decisionMs;
-            costUsd = estimateCostUsd(
-              effConfig,
-              exec.decision.selectedProvider,
-              exec.decision.selectedModel,
-              {
-                inputTokens: usage.inputTokens || exec.decision.estimatedInputTokens,
-                outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
-                cachedInputTokens: usage.cachedInputTokens ?? 0,
-              },
-            );
-            error = undefined;
-            break;
-          } catch (err) {
-            if (isAbortError(err) || options.signal?.aborted) return;
-            error = err instanceof Error ? err.message : String(err);
-            const selProviderName = model.split("/")[0] ?? "";
-            const selProviderCfg = effConfig.providers[selProviderName];
-            const allowOuterRetry =
-              attempt === 0 &&
-              isRetryableError(err) &&
-              (!selProviderCfg || selProviderCfg.timeoutMs > 500);
-            if (allowOuterRetry) {
-              const retryAfter = getRetryAfterMs(err);
-              if (retryAfter !== undefined && retryAfter > 15_000) {
-                break;
-              }
-              if (selProviderCfg?.type === "acp") {
-                clearAcpTransientCooldowns(selProviderName);
-              }
-              await sleepAbortable(
-                Math.min(retryAfter ?? 1_500, 10_000),
-                options.signal,
-              );
-              if (options.signal?.aborted) return;
-              continue;
+      for (let attempt = 0; attempt < maxOuterAttempts; attempt++) {
+        attemptsInCall += 1;
+        try {
+          const plan = await raceWithAbort(engine.decide(req), options.signal);
+          tier = plan.decision.tier;
+          model = `${plan.decision.selectedProvider}/${plan.decision.selectedModel}${plan.decision.thinkingLevel ? `@${plan.decision.thinkingLevel}` : ""}`;
+          source = plan.decision.source;
+          selfHandled = plan.decision.selfHandled;
+          escalated = plan.decision.escalated;
+          decisionMs = plan.decision.decisionMs;
+
+          const exec = await raceWithAbort(
+            engine.executePlan(req, plan),
+            options.signal,
+          );
+          const { text, usage } = await raceWithAbort(
+            readResultTextAndUsage(exec.result, options.signal),
+            options.signal,
+          );
+          passed = task.grade(text);
+          tier = exec.decision.tier;
+          model = `${exec.decision.selectedProvider}/${exec.decision.selectedModel}${exec.decision.thinkingLevel ? `@${exec.decision.thinkingLevel}` : ""}`;
+          source = exec.decision.source;
+          selfHandled = exec.decision.selfHandled;
+          escalated = exec.decision.escalated;
+          decisionMs = exec.decision.decisionMs;
+          costUsd = estimateCostUsd(
+            effConfig,
+            exec.decision.selectedProvider,
+            exec.decision.selectedModel,
+            {
+              inputTokens: usage.inputTokens || exec.decision.estimatedInputTokens,
+              outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
+              cachedInputTokens: usage.cachedInputTokens ?? 0,
+            },
+          );
+          error = undefined;
+          break;
+        } catch (err) {
+          if (isAbortError(err) || options.signal?.aborted) return null;
+          error = err instanceof Error ? err.message : String(err);
+          const selProviderName = model.split("/")[0] ?? "";
+          const selProviderCfg = effConfig.providers[selProviderName];
+          const allowOuterRetry =
+            attempt + 1 < maxOuterAttempts &&
+            shouldRetryBenchmarkError(err, attempt) &&
+            (!selProviderCfg || selProviderCfg.timeoutMs > 500);
+          if (allowOuterRetry) {
+            const retryAfter = getRetryAfterMs(err);
+            if (retryAfter !== undefined && retryAfter > 15_000) {
+              break;
             }
-            break;
+            if (selProviderCfg?.type === "acp") {
+              clearAcpTransientCooldowns(selProviderName);
+            }
+            const waitMs = isRetryableError(err)
+              ? Math.min(retryAfter ?? 1_500, 10_000)
+              : 500;
+            await sleepAbortable(waitMs, options.signal);
+            if (options.signal?.aborted) return null;
+            continue;
           }
+          break;
         }
+      }
 
-        if (options.signal?.aborted) return;
-        const latencyMs = Number((performance.now() - t0).toFixed(1));
-        routerRecords.push({
-          taskId: task.id,
-          band: task.band,
-          passed,
-          ...(error ? { error } : {}),
-          latencyMs,
-          costUsd,
-          tier,
-          model,
-          selfHandled,
-          escalated,
-          expectedHint: task.expectedHint,
-          decisionMs,
-          decisionSource: source,
-          minRequiredTier: task.minRequiredTier,
-          idealTier: task.idealTier,
-        });
+      if (options.signal?.aborted) return null;
+      const latencyMs = Number((performance.now() - t0).toFixed(1));
+      return {
+        taskId: task.id,
+        band: task.band,
+        passed,
+        attempts: prevAttempts + Math.max(1, attemptsInCall),
+        ...(error ? { error } : {}),
+        latencyMs,
+        costUsd,
+        tier,
+        model,
+        selfHandled,
+        escalated,
+        expectedHint: task.expectedHint,
+        decisionMs,
+        decisionSource: source,
+        minRequiredTier: task.minRequiredTier,
+        idealTier: task.idealTier,
+      };
+    };
+
+    const indexedTasks = tasks.map((task, idx) => ({ task, idx }));
+    await runWithConcurrency(
+      indexedTasks,
+      concurrency,
+      async ({ task, idx }) => {
+        const rec = await executeRouterTask(task, 0, false);
+        if (!rec || options.signal?.aborted) return;
+        routerRecordsByIndex[idx] = rec;
         globalCompleted += 1;
         options.onProgress?.({
           phase: "router-arm",
@@ -1009,15 +1185,90 @@ export async function runBenchmarkSuite(
           band: task.band,
           completed: globalCompleted,
           total: totalUnits,
-          passed,
-          tier,
-          selectedModel: model,
-          latencyMs,
-          ...(error ? { error } : {}),
+          passed: rec.passed,
+          attempt: rec.attempts,
+          tier: rec.tier,
+          selectedModel: rec.model,
+          latencyMs: rec.latencyMs,
+          ...(rec.error ? { error: rec.error } : {}),
         });
       },
       options.signal,
     );
+
+    const maxRecoveryPasses = Math.max(0, options.maxRecoveryPasses ?? 2);
+    const erroredProvidersTiny = tasks
+      .map((_, i) => routerRecordsByIndex[i])
+      .filter((r): r is ArmTaskRecord => Boolean(r?.error))
+      .every((r) => {
+        const prov = r.model.split("/")[0] ?? "";
+        const cfg = effConfig.providers[prov];
+        return Boolean(cfg && cfg.timeoutMs <= 500);
+      });
+
+    if (
+      !options.signal?.aborted &&
+      maxRecoveryPasses > 0 &&
+      !erroredProvidersTiny
+    ) {
+      const permanentStoppedModels = new Set<string>();
+      for (let pass = 0; pass < maxRecoveryPasses && !options.signal?.aborted; pass++) {
+        const failedIndices = tasks
+          .map((_, i) => i)
+          .filter((i) => {
+            const rec = routerRecordsByIndex[i];
+            return Boolean(rec?.error && !permanentStoppedModels.has(rec.model));
+          });
+        if (failedIndices.length === 0) break;
+
+        const delayMs = options.recoveryDelayMs ?? (pass === 0 ? 2_500 : 5_000);
+        await sleepAbortable(delayMs, options.signal);
+        if (options.signal?.aborted) break;
+
+        for (const [provName, provCfg] of Object.entries(effConfig.providers)) {
+          if (provCfg.type === "acp") {
+            clearAcpTransientCooldowns(provName);
+          }
+        }
+
+        const consecutivePermByModel = new Map<string, number>();
+        for (const idx of failedIndices) {
+          if (options.signal?.aborted) break;
+          const prev = routerRecordsByIndex[idx]!;
+          if (permanentStoppedModels.has(prev.model)) continue;
+          const updated = await executeRouterTask(tasks[idx], prev.attempts ?? 1, true);
+          if (!updated || options.signal?.aborted) break;
+          routerRecordsByIndex[idx] = updated;
+          options.onProgress?.({
+            phase: "router-arm",
+            arm: "decision-router",
+            taskId: tasks[idx].id,
+            band: tasks[idx].band,
+            completed: globalCompleted,
+            total: totalUnits,
+            passed: updated.passed,
+            retrying: true,
+            attempt: updated.attempts,
+            tier: updated.tier,
+            selectedModel: updated.model,
+            latencyMs: updated.latencyMs,
+            ...(updated.error ? { error: updated.error } : {}),
+          });
+
+          if (updated.error && isPermanentQuotaOrAuthError(updated.error)) {
+            const cnt = (consecutivePermByModel.get(updated.model) ?? 0) + 1;
+            consecutivePermByModel.set(updated.model, cnt);
+            if (cnt >= 2) {
+              permanentStoppedModels.add(updated.model);
+            }
+          } else {
+            consecutivePermByModel.set(updated.model, 0);
+          }
+        }
+      }
+    }
+
+    routerRecords = routerRecordsByIndex.filter((r): r is ArmTaskRecord => Boolean(r));
 
     if (canRunLight && !options.signal?.aborted) {
       lightRecords = await runDirectBaselineArm("light-only", "light-arm", lightCand);
@@ -1055,47 +1306,51 @@ export async function runBenchmarkSuite(
 
   let comparisons: BenchmarkSuiteReport["comparisons"];
   if (decisionRouterSummary && (lightSummary || smartSummary)) {
-    const drAcc = decisionRouterSummary.accuracyPct;
-    const lightAcc = lightSummary?.accuracyPct ?? null;
-    const smartAcc = smartSummary?.accuracyPct ?? null;
+    const matchedLight = lightSummary
+      ? compareArmsOnMatchedTasks(routerRecords, lightRecords)
+      : undefined;
+    const matchedSmart = smartSummary
+      ? compareArmsOnMatchedTasks(routerRecords, smartRecords)
+      : undefined;
+
+    const matchedTasksVsLight = matchedLight?.matchedCount;
+    const matchedTasksVsSmart = matchedSmart?.matchedCount;
 
     const accuracyDeltaVsLightPct =
-      lightSummary !== undefined
-        ? drAcc !== null && lightAcc !== null
-          ? Number((drAcc - lightAcc).toFixed(1))
+      matchedLight !== undefined
+        ? matchedLight.matchedCount > 0 &&
+          matchedLight.drAcc !== null &&
+          matchedLight.baseAcc !== null
+          ? Number((matchedLight.drAcc - matchedLight.baseAcc).toFixed(1))
           : null
         : undefined;
 
     const accuracyRetentionVsSmartPct =
-      smartSummary !== undefined
-        ? drAcc !== null && smartAcc !== null && smartAcc > 0
-          ? Number(((drAcc / smartAcc) * 100).toFixed(1))
+      matchedSmart !== undefined
+        ? matchedSmart.matchedCount > 0 &&
+          matchedSmart.drAcc !== null &&
+          matchedSmart.baseAcc !== null &&
+          matchedSmart.baseAcc > 0
+          ? Number(((matchedSmart.drAcc / matchedSmart.baseAcc) * 100).toFixed(1))
           : null
         : undefined;
 
     const speedupVsSmart =
-      smartSummary !== undefined
-        ? decisionRouterSummary.validTasks > 0 &&
-          smartSummary.validTasks > 0 &&
-          decisionRouterSummary.avgLatencyMs > 0
+      matchedSmart !== undefined
+        ? matchedSmart.matchedCount > 0 && matchedSmart.drAvgLatencyMs > 0
           ? Number(
-              (
-                smartSummary.avgLatencyMs / decisionRouterSummary.avgLatencyMs
-              ).toFixed(2),
+              (matchedSmart.baseAvgLatencyMs / matchedSmart.drAvgLatencyMs).toFixed(2),
             )
           : null
         : undefined;
 
     const costSavingsVsSmartPct =
-      smartSummary !== undefined
-        ? decisionRouterSummary.validTasks > 0 &&
-          smartSummary.validTasks > 0 &&
-          smartSummary.estimatedCostUsd > 0
+      matchedSmart !== undefined
+        ? matchedSmart.matchedCount > 0 && matchedSmart.baseCostUsd > 0
           ? Number(
               (
-                ((smartSummary.estimatedCostUsd -
-                  decisionRouterSummary.estimatedCostUsd) /
-                  smartSummary.estimatedCostUsd) *
+                ((matchedSmart.baseCostUsd - matchedSmart.drCostUsd) /
+                  matchedSmart.baseCostUsd) *
                 100
               ).toFixed(1),
             )
@@ -1109,9 +1364,40 @@ export async function runBenchmarkSuite(
       costSavingsVsSmartPct,
     ].some((v) => v !== undefined && v !== null);
 
+    let note: string | undefined;
+    if (!valid) {
+      note = "n/a (no valid runs)";
+    } else if (
+      decisionRouterSummary.infraErrors > 0 ||
+      (lightSummary?.infraErrors ?? 0) > 0 ||
+      (smartSummary?.infraErrors ?? 0) > 0
+    ) {
+      const noteParts: string[] = [];
+      if (lightSummary && lightSummary.infraErrors > 0) {
+        noteParts.push(
+          `vs Light on ${matchedTasksVsLight ?? 0}/${tasks.length} shared valid tasks (${lightSummary.infraErrors} Light infra errors excluded)`,
+        );
+      }
+      if (smartSummary && smartSummary.infraErrors > 0) {
+        noteParts.push(
+          `vs Smart on ${matchedTasksVsSmart ?? 0}/${tasks.length} shared valid tasks (${smartSummary.infraErrors} Smart infra errors excluded)`,
+        );
+      }
+      if (decisionRouterSummary.infraErrors > 0) {
+        noteParts.push(
+          `${decisionRouterSummary.infraErrors} Router infra errors excluded`,
+        );
+      }
+      if (noteParts.length > 0) {
+        note = `Matched comparison: ${noteParts.join("; ")}`;
+      }
+    }
+
     comparisons = {
       valid,
-      ...(!valid ? { note: "n/a (no valid runs)" } : {}),
+      ...(note ? { note } : {}),
+      ...(matchedTasksVsLight !== undefined ? { matchedTasksVsLight } : {}),
+      ...(matchedTasksVsSmart !== undefined ? { matchedTasksVsSmart } : {}),
       ...(accuracyDeltaVsLightPct !== undefined
         ? { accuracyDeltaVsLightPct }
         : {}),
@@ -1145,6 +1431,7 @@ export async function runBenchmarkSuite(
           taskId: r.taskId,
           band: r.band,
           model: r.model,
+          ...(r.attempts ? { attempts: r.attempts } : {}),
           ...(r.error ? { error: r.error } : {}),
           expectedHint: r.expectedHint,
         });
@@ -1232,8 +1519,13 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
       const bandStr = BANDS.map(
         (b) => `${b}=${arm.byBand[b].passed}/${arm.byBand[b].valid}`,
       ).join(" ");
+      const validSpan =
+        arm.infraErrors > 0
+          ? `${arm.passed}/${arm.validTasks} valid of ${arm.total}`
+          : `${arm.passed}/${arm.validTasks} valid`;
+      const retryNote = (arm.retries ?? 0) > 0 ? ` | retries=${arm.retries}` : "";
       lines.push(
-        `  - ${arm.label}: ${arm.passed}/${arm.validTasks} valid (${fmtAcc(arm.accuracyPct)}) | avg=${arm.avgLatencyMs}ms p95=${arm.p95LatencyMs}ms | $${arm.estimatedCostUsd.toFixed(4)} | infraErr=${arm.infraErrors} taskFail=${arm.taskFailures}`,
+        `  - ${arm.label}: ${validSpan} (${fmtAcc(arm.accuracyPct)}) | avg=${arm.avgLatencyMs}ms p95=${arm.p95LatencyMs}ms | $${arm.estimatedCostUsd.toFixed(4)}${retryNote} | infraErr=${arm.infraErrors} taskFail=${arm.taskFailures}`,
         `      Bands: ${bandStr}${arm.arm === "decision-router" ? ` | self=${arm.selfHandledCount} esc=${arm.escalatedCount}` : ""}`,
       );
     }
@@ -1263,6 +1555,9 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
         "",
         `Comparisons: ${c.valid ? parts.join(" | ") : c.note ?? "n/a (no valid runs)"}`,
       );
+      if (c.valid && c.note) {
+        lines.push(`  Note: ${c.note}`);
+      }
     }
   }
 
@@ -1272,8 +1567,9 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
   if (infraList.length > 0) {
     lines.push("", `Infrastructure Errors (${infraList.length}):`);
     for (const f of infraList.slice(0, 8)) {
+      const attNote = (f.attempts ?? 1) > 1 ? ` (attempts=${f.attempts})` : "";
       lines.push(
-        `  - [${f.arm}] ${f.taskId} (${f.model}): ${f.error?.slice(0, 90) ?? "upstream error"}`,
+        `  - [${f.arm}] ${f.taskId} (${f.model})${attNote}: ${f.error?.slice(0, 90) ?? "upstream error"}`,
       );
     }
     if (infraList.length > 8) {
@@ -1334,12 +1630,14 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
   if (armList.length > 0) {
     md.push("## Execution Arms", "");
     md.push(
-      "| Arm | Passed (Valid) | Accuracy | Avg Latency | p95 Latency | Est Cost | Infra Errors | Task Failures |",
+      "| Arm | Passed (Valid) | Accuracy | Avg Latency | p95 Latency | Est Cost | Retries | Infra Errors | Task Failures |",
     );
-    md.push("|---|---:|---:|---:|---:|---:|---:|---:|");
+    md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (const a of armList) {
+      const validSpan =
+        a.infraErrors > 0 ? `${a.passed}/${a.validTasks} (of ${a.total})` : `${a.passed}/${a.validTasks}`;
       md.push(
-        `| ${a.label} | ${a.passed}/${a.validTasks} | ${fmtAcc(a.accuracyPct)} | ${a.avgLatencyMs} ms | ${a.p95LatencyMs} ms | $${a.estimatedCostUsd.toFixed(5)} | ${a.infraErrors} | ${a.taskFailures} |`,
+        `| ${a.label} | ${validSpan} | ${fmtAcc(a.accuracyPct)} | ${a.avgLatencyMs} ms | ${a.p95LatencyMs} ms | $${a.estimatedCostUsd.toFixed(5)} | ${a.retries ?? 0} | ${a.infraErrors} | ${a.taskFailures} |`,
       );
     }
     md.push("");
@@ -1370,6 +1668,9 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
         md.push(
           `- **Cost Savings vs Smart:** ${cell(c.costSavingsVsSmartPct, "%")}`,
         );
+      }
+      if (c.note) {
+        md.push(`- **Note:** ${c.note}`);
       }
       md.push("");
     }
