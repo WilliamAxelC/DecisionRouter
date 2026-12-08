@@ -1,6 +1,14 @@
 import type { ProfileConfig, RouterConfig } from "../config/schema.js";
-import { UpstreamError, sleepAbortable, type UpstreamResult } from "../providers/base.js";
-import { getUpstreamAdapter } from "../providers/registry.js";
+import {
+  isRetryableError,
+  retryWithBackoff,
+  UpstreamError,
+  type UpstreamResult,
+} from "../providers/base.js";
+import {
+  clearAcpTransientCooldowns,
+  getUpstreamAdapter,
+} from "../providers/registry.js";
 import type { CalibrationRecord, DecisionStore } from "../storage/db.js";
 import type { BaseTier, CandidateRef, CanonicalRequest } from "../types/ir.js";
 import {
@@ -392,7 +400,15 @@ export async function extractResultText(result: UpstreamResult): Promise<string>
   }
   const chunks: string[] = [];
   for await (const ev of result.stream) {
-    if (ev.type === "text_delta") {
+    if (ev.type === "error") {
+      throw new UpstreamError({
+        status: 502,
+        retryable: true,
+        provider: "calibration",
+        model: "stream",
+        message: ev.message || "Upstream stream error",
+      });
+    } else if (ev.type === "text_delta") {
       chunks.push(ev.text);
     }
   }
@@ -660,34 +676,45 @@ export async function runActiveCalibration(
         const t0 = performance.now();
         let passed = false;
         let error: string | undefined;
+        const maxRetries = Math.max(1, providerCfg.maxRetries ?? 2);
+        const baseDelayMs = Math.max(200, providerCfg.retryBaseDelayMs ?? 500);
+        const totalBudgetMs =
+          providerCfg.timeoutMs <= 500
+            ? providerCfg.timeoutMs
+            : Math.max(providerCfg.timeoutMs, 30_000) * (1 + maxRetries);
+        const attemptBaseCfg = { ...providerCfg, maxRetries: 0 };
 
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            const result = await raceWithAbort(
-              adapter.send(req, job.cand.provider, providerCfg, job.cand.model),
-              options.signal,
-            );
-            const text = await raceWithAbort(extractResultText(result), options.signal);
-            passed = job.probe.grade(text);
-            error = undefined;
-            break;
-          } catch (err) {
-            if (isAbortError(err)) return;
-            error = err instanceof Error ? err.message : String(err);
-            if (
-              attempt === 0 &&
-              err instanceof UpstreamError &&
-              err.status === 429
-            ) {
-              await sleepAbortable(
-                Math.min(err.retryAfterMs ?? 3_000, 10_000),
+        try {
+          await retryWithBackoff(
+            async (_attempt, remainingBudgetMs) => {
+              const cfg =
+                remainingBudgetMs < attemptBaseCfg.timeoutMs
+                  ? { ...attemptBaseCfg, timeoutMs: Math.max(200, remainingBudgetMs) }
+                  : attemptBaseCfg;
+              const result = await raceWithAbort(
+                adapter.send(req, job.cand.provider, cfg, job.cand.model),
                 options.signal,
               );
-              if (options.signal?.aborted) return;
-              continue;
-            }
-            break;
-          }
+              const text = await raceWithAbort(extractResultText(result), options.signal);
+              passed = job.probe.grade(text);
+            },
+            {
+              maxRetries,
+              baseDelayMs,
+              totalBudgetMs,
+              signal: options.signal,
+              shouldRetry: (err) => isRetryableError(err),
+              onRetry: () => {
+                if (providerCfg.type === "acp") {
+                  clearAcpTransientCooldowns(job.cand.provider);
+                }
+              },
+            },
+          );
+          error = undefined;
+        } catch (err) {
+          if (isAbortError(err) || options.signal?.aborted) return;
+          error = err instanceof Error ? err.message : String(err);
         }
 
         if (options.signal?.aborted) return;

@@ -3,8 +3,18 @@ import path from "node:path";
 import { estimateCostUsd } from "../config/loader.js";
 import type { RouterConfig } from "../config/schema.js";
 import { parseOpenAIRequest } from "../protocols/openai.js";
-import { UpstreamError, sleepAbortable, type UpstreamResult } from "../providers/base.js";
-import { getUpstreamAdapter } from "../providers/registry.js";
+import {
+  getRetryAfterMs,
+  isRetryableError,
+  retryWithBackoff,
+  sleepAbortable,
+  UpstreamError,
+  type UpstreamResult,
+} from "../providers/base.js";
+import {
+  clearAcpTransientCooldowns,
+  getUpstreamAdapter,
+} from "../providers/registry.js";
 import type {
   BaseTier,
   CandidateRef,
@@ -413,7 +423,15 @@ async function readResultTextAndUsage(
   let cachedInputTokens = 0;
   for await (const ev of result.stream) {
     if (signal?.aborted) break;
-    if (ev.type === "text_delta") {
+    if (ev.type === "error") {
+      throw new UpstreamError({
+        status: 502,
+        retryable: true,
+        provider: "benchmark",
+        model: "stream",
+        message: ev.message || "Upstream stream error",
+      });
+    } else if (ev.type === "text_delta") {
       chunks.push(ev.text);
     } else if (ev.type === "message_start") {
       if (ev.inputTokens) inputTokens = ev.inputTokens;
@@ -660,41 +678,53 @@ export async function runBenchmarkSuite(
         let passed = false;
         let error: string | undefined;
         let costUsd = 0;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            const res = await raceWithAbort(
-              adapter.send(req, cand.provider, providerCfg, cand.model),
-              options.signal,
-            );
-            const { text, usage } = await raceWithAbort(
-              readResultTextAndUsage(res, options.signal),
-              options.signal,
-            );
-            passed = task.grade(text);
-            costUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
-              inputTokens: usage.inputTokens || Math.ceil(task.prompt.length / 4),
-              outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
-              cachedInputTokens: usage.cachedInputTokens ?? 0,
-            });
-            error = undefined;
-            break;
-          } catch (err) {
-            if (isAbortError(err)) return;
-            error = err instanceof Error ? err.message : String(err);
-            if (
-              attempt === 0 &&
-              err instanceof UpstreamError &&
-              err.status === 429
-            ) {
-              await sleepAbortable(
-                Math.min(err.retryAfterMs ?? 3_000, 10_000),
+        const maxRetries = Math.max(1, providerCfg.maxRetries ?? 2);
+        const baseDelayMs = Math.max(200, providerCfg.retryBaseDelayMs ?? 500);
+        const totalBudgetMs =
+          providerCfg.timeoutMs <= 500
+            ? providerCfg.timeoutMs
+            : Math.max(providerCfg.timeoutMs, 30_000) * (1 + maxRetries);
+        const attemptBaseCfg = { ...providerCfg, maxRetries: 0 };
+
+        try {
+          await retryWithBackoff(
+            async (_attempt, remainingBudgetMs) => {
+              const cfg =
+                remainingBudgetMs < attemptBaseCfg.timeoutMs
+                  ? { ...attemptBaseCfg, timeoutMs: Math.max(200, remainingBudgetMs) }
+                  : attemptBaseCfg;
+              const res = await raceWithAbort(
+                adapter.send(req, cand.provider, cfg, cand.model),
                 options.signal,
               );
-              if (options.signal?.aborted) return;
-              continue;
-            }
-            break;
-          }
+              const { text, usage } = await raceWithAbort(
+                readResultTextAndUsage(res, options.signal),
+                options.signal,
+              );
+              passed = task.grade(text);
+              costUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
+                inputTokens: usage.inputTokens || Math.ceil(task.prompt.length / 4),
+                outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
+                cachedInputTokens: usage.cachedInputTokens ?? 0,
+              });
+            },
+            {
+              maxRetries,
+              baseDelayMs,
+              totalBudgetMs,
+              signal: options.signal,
+              shouldRetry: (err) => isRetryableError(err),
+              onRetry: () => {
+                if (providerCfg.type === "acp") {
+                  clearAcpTransientCooldowns(cand.provider);
+                }
+              },
+            },
+          );
+          error = undefined;
+        } catch (err) {
+          if (isAbortError(err) || options.signal?.aborted) return;
+          error = err instanceof Error ? err.message : String(err);
         }
         if (options.signal?.aborted) return;
         const latencyMs = Number((performance.now() - t0).toFixed(1));
@@ -925,15 +955,24 @@ export async function runBenchmarkSuite(
             error = undefined;
             break;
           } catch (err) {
-            if (isAbortError(err)) return;
+            if (isAbortError(err) || options.signal?.aborted) return;
             error = err instanceof Error ? err.message : String(err);
-            if (
+            const selProviderName = model.split("/")[0] ?? "";
+            const selProviderCfg = effConfig.providers[selProviderName];
+            const allowOuterRetry =
               attempt === 0 &&
-              err instanceof UpstreamError &&
-              err.status === 429
-            ) {
+              isRetryableError(err) &&
+              (!selProviderCfg || selProviderCfg.timeoutMs > 500);
+            if (allowOuterRetry) {
+              const retryAfter = getRetryAfterMs(err);
+              if (retryAfter !== undefined && retryAfter > 15_000) {
+                break;
+              }
+              if (selProviderCfg?.type === "acp") {
+                clearAcpTransientCooldowns(selProviderName);
+              }
               await sleepAbortable(
-                Math.min(err.retryAfterMs ?? 3_000, 10_000),
+                Math.min(retryAfter ?? 1_500, 10_000),
                 options.signal,
               );
               if (options.signal?.aborted) return;

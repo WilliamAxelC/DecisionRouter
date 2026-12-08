@@ -162,6 +162,134 @@ export function parseRetryAfterMs(
   return undefined;
 }
 
+function makeAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+export function isRetryableError(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return false;
+  if (err instanceof UpstreamError) return err.retryable;
+  if (err instanceof Error) {
+    const code = (err as { code?: string }).code ?? "";
+    const text = `${code} ${err.message}`;
+    return /ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ECONNREFUSED|UND_ERR_|fetch failed|socket hang up|network|timed out|timeout/i.test(
+      text,
+    );
+  }
+  return false;
+}
+
+export function getRetryAfterMs(err: unknown): number | undefined {
+  if (err instanceof UpstreamError) return err.retryAfterMs;
+  if (err && typeof err === "object" && "retryAfterMs" in err) {
+    const val = (err as { retryAfterMs?: unknown }).retryAfterMs;
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+  }
+  return undefined;
+}
+
+export function computeRetryDelayMs(opts: {
+  attempt: number;
+  baseDelayMs?: number;
+  retryAfterMs?: number;
+  maxDelayMs?: number;
+  remainingBudgetMs: number;
+  minHeadroomMs?: number;
+}): number | null {
+  const minHeadroom = opts.minHeadroomMs ?? 400;
+  if (opts.remainingBudgetMs <= minHeadroom + 100) {
+    return null;
+  }
+  const hasRetryAfter =
+    opts.retryAfterMs !== undefined &&
+    Number.isFinite(opts.retryAfterMs) &&
+    opts.retryAfterMs >= 0;
+  const maxDelayLimit = opts.maxDelayMs ?? 15_000;
+  if (
+    hasRetryAfter &&
+    (opts.retryAfterMs! > maxDelayLimit || opts.retryAfterMs! > opts.remainingBudgetMs)
+  ) {
+    return null;
+  }
+  const rawBase = hasRetryAfter
+    ? opts.retryAfterMs!
+    : (opts.baseDelayMs ?? 500) * Math.pow(2, Math.max(0, opts.attempt));
+  const jitter = Math.floor(
+    Math.random() * Math.min(200, Math.max(40, Math.floor(rawBase * 0.25))),
+  );
+  const floorMs = opts.retryAfterMs === 0 ? 50 : 150;
+  const maxCap = Math.min(
+    maxDelayLimit,
+    opts.remainingBudgetMs - minHeadroom,
+  );
+  if (maxCap <= 0) return null;
+  const delay = Math.min(Math.max(floorMs, rawBase + jitter), maxCap);
+  return delay > 0 ? delay : null;
+}
+
+/**
+ * Retries an async operation with exponential backoff + jitter (respecting Retry-After
+ * and total timeout budget) whenever `shouldRetry` (default `isRetryableError`) returns true.
+ */
+export async function retryWithBackoff<T>(
+  fn: (attempt: number, remainingBudgetMs: number) => Promise<T>,
+  opts: {
+    maxRetries: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    totalBudgetMs: number;
+    signal?: AbortSignal;
+    shouldRetry?: (err: unknown, attempt: number) => boolean;
+    onRetry?: (info: { attempt: number; delayMs: number; error: unknown }) => void;
+  },
+): Promise<T> {
+  const maxRetries = Math.max(0, opts.maxRetries);
+  const totalBudgetMs = Math.max(200, opts.totalBudgetMs);
+  const startedAtMs = Date.now();
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (opts.signal?.aborted) {
+      throw makeAbortError();
+    }
+    const remainingBudgetMs = totalBudgetMs - (Date.now() - startedAtMs);
+    try {
+      return await fn(attempt, Math.max(200, remainingBudgetMs));
+    } catch (err) {
+      lastError = err;
+      if (opts.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+        throw err;
+      }
+      const canRetry =
+        attempt < maxRetries &&
+        (opts.shouldRetry ? opts.shouldRetry(err, attempt) : isRetryableError(err));
+      if (!canRetry) {
+        throw err;
+      }
+      const postRemainingMs = totalBudgetMs - (Date.now() - startedAtMs);
+      const delayMs = computeRetryDelayMs({
+        attempt,
+        baseDelayMs: opts.baseDelayMs,
+        retryAfterMs: getRetryAfterMs(err),
+        maxDelayMs: opts.maxDelayMs,
+        remainingBudgetMs: postRemainingMs,
+      });
+      if (delayMs === null) {
+        throw err;
+      }
+      opts.onRetry?.({ attempt, delayMs, error: err });
+      await sleepAbortable(delayMs, opts.signal);
+      if (opts.signal?.aborted) {
+        throw makeAbortError();
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 export function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -224,7 +352,7 @@ function classifyInlineErrorStatus(
   if (numCode === 401 || numCode === 403 || numCode === 429 || numCode === 503) {
     return numCode;
   }
-  if (/401|403|unauthorized|invalid api key|authentication/i.test(rawText)) {
+  if (/401|403|unauthorized|invalid api key|invalid token|bad token|authentication/i.test(rawText)) {
     return 401;
   }
   if (/429|rate limit|too many requests|quota/i.test(rawText)) {
@@ -337,7 +465,7 @@ export async function parseJsonUpstreamResponse(
 
 /**
  * Executes an upstream HTTP POST with automatic round-robin API key selection,
- * client-side RPM pacing, and 429/503 Retry-After backoff before failing over.
+ * client-side RPM pacing, and 408/429/5xx/network backoff retries before failing over.
  */
 export async function fetchWithProviderKeys(opts: {
   url: string;
@@ -347,6 +475,8 @@ export async function fetchWithProviderKeys(opts: {
   model: string;
   defaultAuthHeader: string;
   extraHeaders?: Record<string, string>;
+  maxRetries?: number;
+  signal?: AbortSignal;
 }): Promise<Response> {
   const keys = getProviderApiKeys(opts.providerConfig);
   const attempts: Array<string | undefined> = keys.length > 0 ? keys : [undefined];
@@ -369,13 +499,18 @@ export async function fetchWithProviderKeys(opts: {
     opts.providerConfig.rpm ??
     opts.providerConfig.models[opts.model]?.rpm;
 
-  const totalBudgetMs = Math.max(1_000, opts.providerConfig.timeoutMs);
+  const totalBudgetMs = Math.max(200, opts.providerConfig.timeoutMs);
   const startedAtMs = Date.now();
-  const maxRateRetries = 2;
-  let rateRetries = 0;
+  const maxRetries = Math.max(0, opts.maxRetries ?? opts.providerConfig.maxRetries ?? 2);
+  const baseDelayMs = opts.providerConfig.retryBaseDelayMs ?? 500;
+  let retriesDone = 0;
 
   while (true) {
+    if (opts.signal?.aborted) {
+      throw makeAbortError();
+    }
     let lastRetryableErr: UpstreamError | undefined;
+    let lastNonRetryableErr: UpstreamError | undefined;
 
     for (let offset = 0; offset < total; offset++) {
       const remainingMs = totalBudgetMs - (Date.now() - startedAtMs);
@@ -384,6 +519,7 @@ export async function fetchWithProviderKeys(opts: {
           opts.providerName,
           effectiveRpm,
           Math.max(0, Math.min(remainingMs, 15_000)),
+          opts.signal,
         );
       }
 
@@ -398,9 +534,13 @@ export async function fetchWithProviderKeys(opts: {
       }
 
       const attemptTimeoutMs = Math.max(
-        500,
+        200,
         Math.min(opts.providerConfig.timeoutMs, totalBudgetMs - (Date.now() - startedAtMs)),
       );
+      const timeoutSig = AbortSignal.timeout(attemptTimeoutMs);
+      const reqSig = opts.signal
+        ? AbortSignal.any([opts.signal, timeoutSig])
+        : timeoutSig;
 
       let res: Response;
       try {
@@ -408,16 +548,24 @@ export async function fetchWithProviderKeys(opts: {
           method: "POST",
           headers,
           body: JSON.stringify(opts.body),
-          signal: AbortSignal.timeout(attemptTimeoutMs),
+          signal: reqSig,
         });
       } catch (err) {
-        throw new UpstreamError({
+        if (opts.signal?.aborted) {
+          throw makeAbortError();
+        }
+        const netErr = new UpstreamError({
           status: 504,
           retryable: true,
           provider: opts.providerName,
           model: opts.model,
           message: `Network/timeout error calling ${opts.providerName}: ${err instanceof Error ? err.message : String(err)}`,
         });
+        lastRetryableErr = netErr;
+        if (offset < total - 1) {
+          continue;
+        }
+        break;
       }
 
       if (res.ok) {
@@ -426,23 +574,33 @@ export async function fetchWithProviderKeys(opts: {
 
       const errText = await res.text().catch(() => "");
       const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), errText);
-      const shouldRotateKey =
-        offset < total - 1 &&
-        (res.status === 429 || res.status === 401 || res.status === 403);
-      if (shouldRotateKey) {
-        continue;
-      }
-
+      const retryable = isRetryableStatus(res.status);
       const upErr = new UpstreamError({
         status: res.status,
-        retryable: isRetryableStatus(res.status),
+        retryable,
         provider: opts.providerName,
         model: opts.model,
         message: `${opts.providerName} (${opts.model}) returned HTTP ${res.status}: ${errText.slice(0, 300)}`,
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       });
 
-      if (res.status === 429) {
+      const shouldRotateKey =
+        offset < total - 1 &&
+        (res.status === 429 ||
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 408 ||
+          res.status >= 500);
+      if (shouldRotateKey) {
+        if (retryable) {
+          lastRetryableErr = upErr;
+        } else {
+          lastNonRetryableErr = upErr;
+        }
+        continue;
+      }
+
+      if (retryable) {
         lastRetryableErr = upErr;
         break;
       }
@@ -451,28 +609,29 @@ export async function fetchWithProviderKeys(opts: {
     }
 
     if (!lastRetryableErr) {
-      throw new UpstreamError({
-        status: 502,
-        retryable: true,
-        provider: opts.providerName,
-        model: opts.model,
-        message: `${opts.providerName} exhausted all configured API keys`,
-      });
+      throw (
+        lastNonRetryableErr ??
+        new UpstreamError({
+          status: 502,
+          retryable: true,
+          provider: opts.providerName,
+          model: opts.model,
+          message: `${opts.providerName} exhausted all configured API keys`,
+        })
+      );
     }
 
-    const elapsedMs = Date.now() - startedAtMs;
-    const remainingBudgetMs = totalBudgetMs - elapsedMs;
-    if (rateRetries < maxRateRetries && remainingBudgetMs > 600) {
-      const baseBackoff =
-        lastRetryableErr.retryAfterMs ?? 1000 * Math.pow(2, rateRetries);
-      const jitter = Math.floor(Math.random() * 150);
-      const delayMs = Math.min(
-        Math.max(150, baseBackoff + jitter),
-        Math.min(15_000, remainingBudgetMs - 400),
-      );
-      if (delayMs > 0) {
-        rateRetries += 1;
-        await sleepAbortable(delayMs);
+    if (retriesDone < maxRetries) {
+      const remainingBudgetMs = totalBudgetMs - (Date.now() - startedAtMs);
+      const delayMs = computeRetryDelayMs({
+        attempt: retriesDone,
+        baseDelayMs,
+        retryAfterMs: lastRetryableErr.retryAfterMs,
+        remainingBudgetMs,
+      });
+      if (delayMs !== null) {
+        retriesDone += 1;
+        await sleepAbortable(delayMs, opts.signal);
         continue;
       }
     }

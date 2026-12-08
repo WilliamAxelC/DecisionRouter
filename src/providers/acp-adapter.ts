@@ -14,7 +14,9 @@ import type {
   ThinkingLevel,
 } from "../types/ir.js";
 import {
+  computeRetryDelayMs,
   isRetryableStatus,
+  sleepAbortable,
   UpstreamError,
   type UpstreamAdapter,
   type UpstreamResult,
@@ -167,6 +169,7 @@ export interface AcpRunOptions {
   dangerouslySkipPermissions?: boolean;
   commandOverride?: string;
   argsOverride?: string[];
+  pythonBootstrap?: string;
   envOverride?: NodeJS.ProcessEnv;
   extraEnv?: Record<string, string>;
   onTextDelta?: (text: string) => void;
@@ -813,11 +816,16 @@ export interface ResolvedAcpSpawnSpec {
   bypassedPipLauncher: boolean;
 }
 
+const DEFAULT_GDECLAW_BOOTSTRAP =
+  `import importlib, importlib.util; ` +
+  `importlib.util.find_spec("gdeclaw") and importlib.import_module("gdeclaw.integration.patch.secret_store_patch").apply()`;
+
 /**
  * Resolves the effective OS process spawn command & arguments for ACP servers.
  * On Windows, pip console-script launchers (`...\Scripts\qwenpaw.exe` / `copaw.exe`)
  * detach a child process so stdio pipes see EOF immediately; bypass the launcher
- * by invoking the sibling `python.exe -u -c "from <pkg>.cli.main import cli; cli()"`.
+ * by invoking the sibling `python.exe -u -c "..."`, prepending `pythonBootstrap`
+ * (defaulting on `huawei` to the guarded `gdeclaw` secret-store patch) before `cli()`.
  */
 export function resolveAcpSpawnSpec(
   command: string,
@@ -826,6 +834,7 @@ export function resolveAcpSpawnSpec(
     platform?: NodeJS.Platform;
     env?: NodeJS.ProcessEnv;
     existsSync?: (p: string) => boolean;
+    pythonBootstrap?: string;
   },
 ): ResolvedAcpSpawnSpec {
   const platform = opts?.platform ?? process.platform;
@@ -845,11 +854,20 @@ export function resolveAcpSpawnSpec(
         path.win32.join(installDir, "python.exe"),
         path.win32.join(installDir, "Scripts", "python.exe"),
       ];
+      const rawBootstrap = (opts?.pythonBootstrap ?? DEFAULT_GDECLAW_BOOTSTRAP)
+        .trim()
+        .replace(/;+\s*$/, "");
+      if (/[\r\n]/.test(rawBootstrap)) {
+        throw new AcpError(400, "ACP pythonBootstrap must be a single-line Python expression");
+      }
+      const entryCode = rawBootstrap
+        ? `${rawBootstrap}; from ${pkg}.cli.main import cli; cli()`
+        : `from ${pkg}.cli.main import cli; cli()`;
       for (const candidate of candidates) {
         if (checkExists(candidate)) {
           return {
             command: candidate,
-            args: ["-u", "-c", `from ${pkg}.cli.main import cli; cli()`, ...args],
+            args: ["-u", "-c", entryCode, ...args],
             bypassedPipLauncher: true,
           };
         }
@@ -863,9 +881,12 @@ export function resolveAcpSpawnSpec(
 export function spawnAcpProcess(
   command: string,
   args: string[],
-  opts: { cwd: string; env: NodeJS.ProcessEnv },
+  opts: { cwd: string; env: NodeJS.ProcessEnv; pythonBootstrap?: string },
 ): ChildProcessWithoutNullStreams {
-  const spec = resolveAcpSpawnSpec(command, args, { env: opts.env });
+  const spec = resolveAcpSpawnSpec(command, args, {
+    env: opts.env,
+    pythonBootstrap: opts.pythonBootstrap,
+  });
   const effCommand = spec.command;
   const effArgs = spec.args;
   const spawnEnv = spec.bypassedPipLauncher
@@ -942,7 +963,11 @@ export async function runAcpPrompt(opts: AcpRunOptions): Promise<AcpRunResult> {
   const env = mergeAcpEnv(opts.envOverride ?? resolved.env, opts.extraEnv, command);
 
   const t0 = performance.now();
-  const child = spawnAcpProcess(command, args, { cwd, env });
+  const child = spawnAcpProcess(command, args, {
+    cwd,
+    env,
+    pythonBootstrap: opts.pythonBootstrap,
+  });
 
   const rl = readline.createInterface({ input: child.stdout });
   let stderrTail = "";
@@ -1353,6 +1378,7 @@ export async function probeAcpAgentModels(opts: {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   extraEnv?: Record<string, string>;
+  pythonBootstrap?: string;
   timeoutMs?: number;
   initTimeoutMs?: number;
   signal?: AbortSignal;
@@ -1400,7 +1426,10 @@ export async function probeAcpAgentModels(opts: {
     opts.extraEnv,
     cmd,
   );
-  const spawnSpec = resolveAcpSpawnSpec(cmd, opts.args, { env: childEnv });
+  const spawnSpec = resolveAcpSpawnSpec(cmd, opts.args, {
+    env: childEnv,
+    pythonBootstrap: opts.pythonBootstrap,
+  });
   const bypassedPipLauncher = spawnSpec.bypassedPipLauncher;
 
   opts.onProgress?.("initialize");
@@ -1410,7 +1439,11 @@ export async function probeAcpAgentModels(opts: {
     let initialized = false;
     let agentInfo: { name?: string; version?: string } | undefined;
     let stderrTail = "";
-    const child = spawnAcpProcess(cmd, opts.args, { cwd, env: childEnv });
+    const child = spawnAcpProcess(cmd, opts.args, {
+      cwd,
+      env: childEnv,
+      pythonBootstrap: opts.pythonBootstrap,
+    });
     child.stdin.on("error", () => {
       // ignore EPIPE on abrupt close/cancel
     });
@@ -1645,6 +1678,7 @@ interface WorkerSpawnConfig {
   idleTimeoutMs: number;
   commandOverride?: string;
   argsOverride?: string[];
+  pythonBootstrap?: string;
   envOverride?: NodeJS.ProcessEnv;
   extraEnv?: Record<string, string>;
 }
@@ -1678,6 +1712,7 @@ class WarmAcpWorker {
       | "dangerouslySkipPermissions"
       | "commandOverride"
       | "argsOverride"
+      | "pythonBootstrap"
       | "extraEnv"
     >,
   ): boolean {
@@ -1689,6 +1724,7 @@ class WarmAcpWorker {
       this.cfg.commandOverride === cfg.commandOverride &&
       JSON.stringify(this.cfg.argsOverride ?? null) ===
         JSON.stringify(cfg.argsOverride ?? null) &&
+      (this.cfg.pythonBootstrap ?? "") === (cfg.pythonBootstrap ?? "") &&
       JSON.stringify(this.cfg.extraEnv ?? {}) ===
         JSON.stringify(cfg.extraEnv ?? {})
     );
@@ -1778,6 +1814,7 @@ class WarmAcpWorker {
     const child = spawnAcpProcess(command, args, {
       cwd: this.cfg.cwd,
       env,
+      pythonBootstrap: this.cfg.pythonBootstrap,
     });
     this.child = child;
     const rl = readline.createInterface({ input: child.stdout });
@@ -2196,6 +2233,14 @@ class WarmAcpWorker {
   }
 }
 
+function isRetryableAcpFailure(status: number, retryAfterMs?: number): boolean {
+  if (!isRetryableStatus(status)) return false;
+  if (status === 429 && retryAfterMs !== undefined && retryAfterMs > 15_000) {
+    return false;
+  }
+  return true;
+}
+
 interface ProfilePoolState {
   provider: string;
   profile: string;
@@ -2301,6 +2346,21 @@ export class AcpAdapter implements UpstreamAdapter {
       if (st.worker) {
         st.worker.shutdown();
         st.worker = undefined;
+      }
+    }
+  }
+
+  /**
+   * Clears short transient cooldowns (not 401/403 quarantines or >2m quota lockouts)
+   * without shutting down warm healthy workers.
+   */
+  clearTransientCooldowns(providerName?: string): void {
+    const nowMs = Date.now();
+    for (const st of this.profileStates.values()) {
+      if (providerName && st.provider !== providerName) continue;
+      if (st.busy || st.quarantined) continue;
+      if (st.cooldownUntilMs !== null && st.cooldownUntilMs - nowMs <= 120_000) {
+        st.cooldownUntilMs = null;
       }
     }
   }
@@ -2425,6 +2485,7 @@ export class AcpAdapter implements UpstreamAdapter {
       dangerouslySkipPermissions: providerConfig.acpDangerouslySkipPermissions,
       commandOverride,
       argsOverride: providerConfig.acpArgs,
+      pythonBootstrap: providerConfig.acpPythonBootstrap,
       extraEnv: providerConfig.acpEnv,
     };
     if (!st.worker || !st.worker.matchesConfig(spawnCfg)) {
@@ -2499,8 +2560,13 @@ export class AcpAdapter implements UpstreamAdapter {
       const attemptErrors: string[] = [];
       let lastStatus = 503;
       let lastMessage = "All ACP profiles unavailable";
+      const maxRetries = Math.max(0, providerConfig.maxRetries ?? 2);
+      const baseDelayMs = providerConfig.retryBaseDelayMs ?? 500;
+      const totalBudgetMs = Math.max(200, timeoutMs);
+      const startedAtMs = Date.now();
+      let retryCount = 0;
 
-      for (let i = 0; i < profiles.length; i++) {
+      while (true) {
         const acq = await this.acquireProfile(
           providerName,
           providerConfig,
@@ -2517,11 +2583,12 @@ export class AcpAdapter implements UpstreamAdapter {
 
         const st = acq.state;
         attempted.add(st.profile);
+        let retryDelayMs: number | null = null;
         try {
           const res = await this.runWithWorker(st, providerConfig, {
             modelId,
             prompt,
-            timeoutMs,
+            timeoutMs: Math.max(200, totalBudgetMs - (Date.now() - startedAtMs)),
           });
           this.markProfileSuccess(st);
           return {
@@ -2537,38 +2604,68 @@ export class AcpAdapter implements UpstreamAdapter {
           );
           const message = err instanceof Error ? err.message : String(err);
 
-          if (isMultiModelCommand && scope === "session") {
-            throw new UpstreamError({
-              status,
-              retryable: isRetryableStatus(status),
-              provider: providerName,
-              model,
-              message: `[${st.profile}] (${status}) ${message}`,
-              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          const canRetryInPlace =
+            retryCount < maxRetries &&
+            isRetryableAcpFailure(status, retryAfterMs) &&
+            (profiles.length === 1 || (isMultiModelCommand && scope === "session"));
+          if (canRetryInPlace) {
+            const delayMs = computeRetryDelayMs({
+              attempt: retryCount,
+              baseDelayMs,
+              retryAfterMs,
+              remainingBudgetMs: totalBudgetMs - (Date.now() - startedAtMs),
             });
+            if (delayMs !== null) {
+              retryDelayMs = delayMs;
+              lastStatus = status;
+              lastMessage = message;
+              retryCount += 1;
+            }
           }
 
-          this.markProfileFailure(st, status, message, retryAfterMs);
-          lastStatus = status;
-          lastMessage = message;
-          attemptErrors.push(`[${st.profile}] (${status}) ${message}`);
-          const canFailover =
-            isRetryableStatus(status) || status === 401 || status === 403;
-          if (!canFailover) {
-            throw new UpstreamError({
-              status,
-              retryable: false,
-              provider: providerName,
-              model,
-              message:
-                attemptErrors.length > 1
-                  ? `All ACP profiles failed for "${providerName}": ${attemptErrors.join(" | ")}`
-                  : attemptErrors[0],
-              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-            });
+          if (retryDelayMs === null) {
+            if (isMultiModelCommand && scope === "session") {
+              throw new UpstreamError({
+                status,
+                retryable: isRetryableStatus(status),
+                provider: providerName,
+                model,
+                message: `[${st.profile}] (${status}) ${message}`,
+                ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+              });
+            }
+
+            this.markProfileFailure(st, status, message, retryAfterMs);
+            lastStatus = status;
+            lastMessage = message;
+            attemptErrors.push(`[${st.profile}] (${status}) ${message}`);
+            const canFailover =
+              isRetryableStatus(status) || status === 401 || status === 403;
+            if (!canFailover) {
+              throw new UpstreamError({
+                status,
+                retryable: false,
+                provider: providerName,
+                model,
+                message:
+                  attemptErrors.length > 1
+                    ? `All ACP profiles failed for "${providerName}": ${attemptErrors.join(" | ")}`
+                    : attemptErrors[0],
+                ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+              });
+            }
           }
         } finally {
           this.releaseProfile(st);
+        }
+
+        if (retryDelayMs !== null) {
+          attempted.delete(st.profile);
+          await sleepAbortable(retryDelayMs);
+          continue;
+        }
+        if (attempted.size >= profiles.length) {
+          break;
         }
       }
 
@@ -2654,9 +2751,15 @@ export class AcpAdapter implements UpstreamAdapter {
     const runLoop = async () => {
       let currentState: ProfilePoolState | null = initialState;
       const attemptErrors: string[] = [];
+      const maxRetries = Math.max(0, providerConfig.maxRetries ?? 2);
+      const baseDelayMs = providerConfig.retryBaseDelayMs ?? 500;
+      const totalBudgetMs = Math.max(200, timeoutMs);
+      const startedAtMs = Date.now();
+      let retryCount = 0;
 
-      for (let attempt = 0; attempt < profiles.length; attempt++) {
+      while (true) {
         if (!currentState) {
+          if (attempted.size >= profiles.length) break;
           const nextAcq = await this.acquireProfile(
             providerName,
             providerConfig,
@@ -2674,6 +2777,7 @@ export class AcpAdapter implements UpstreamAdapter {
         let started = false;
         let emittedAnyChunk = false;
         let bufferedBannerCandidate = "";
+        let retryDelayMs: number | null = null;
 
         const ensureStarted = () => {
           if (!started) {
@@ -2695,7 +2799,7 @@ export class AcpAdapter implements UpstreamAdapter {
           const res = await this.runWithWorker(st, providerConfig, {
             modelId,
             prompt,
-            timeoutMs,
+            timeoutMs: Math.max(200, totalBudgetMs - (Date.now() - startedAtMs)),
             onThoughtDelta: (thinking) => {
               ensureStarted();
               emittedAnyChunk = true;
@@ -2772,20 +2876,50 @@ export class AcpAdapter implements UpstreamAdapter {
             providerConfig.acpCommand && providerConfig.acpProfiles.length === 0,
           );
           const message = err instanceof Error ? err.message : String(err);
-          attemptErrors.push(`[${st.profile}] (${status}) ${message}`);
-          if (!(isMultiModelCommand && scope === "session")) {
-            this.markProfileFailure(st, status, message, retryAfterMs);
+
+          const canRetryInPlace =
+            !emittedAnyChunk &&
+            retryCount < maxRetries &&
+            isRetryableAcpFailure(status, retryAfterMs) &&
+            (profiles.length === 1 || (isMultiModelCommand && scope === "session"));
+          if (canRetryInPlace) {
+            const delayMs = computeRetryDelayMs({
+              attempt: retryCount,
+              baseDelayMs,
+              retryAfterMs,
+              remainingBudgetMs: totalBudgetMs - (Date.now() - startedAtMs),
+            });
+            if (delayMs !== null) {
+              retryDelayMs = delayMs;
+              retryCount += 1;
+            }
           }
 
-          const canFailover =
-            !emittedAnyChunk &&
-            (isRetryableStatus(status) || status === 401 || status === 403);
-          if (!canFailover || (isMultiModelCommand && scope === "session")) {
-            push({ type: "error", message });
-            return;
+          if (retryDelayMs === null) {
+            attemptErrors.push(`[${st.profile}] (${status}) ${message}`);
+            if (!(isMultiModelCommand && scope === "session")) {
+              this.markProfileFailure(st, status, message, retryAfterMs);
+            }
+
+            const canFailover =
+              !emittedAnyChunk &&
+              (isRetryableStatus(status) || status === 401 || status === 403);
+            if (!canFailover || (isMultiModelCommand && scope === "session")) {
+              push({ type: "error", message });
+              return;
+            }
           }
         } finally {
           this.releaseProfile(st);
+        }
+
+        if (retryDelayMs !== null) {
+          attempted.delete(st.profile);
+          await sleepAbortable(retryDelayMs);
+          continue;
+        }
+        if (attempted.size >= profiles.length) {
+          break;
         }
       }
 

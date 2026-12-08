@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -881,12 +882,14 @@ rl.on("line", (line) => {
         existsSync: (p) => p === "D:\\Program Files\\NOC Cowork\\python.exe",
       },
     );
+    const expectedQwenBootstrap =
+      'import importlib, importlib.util; importlib.util.find_spec("gdeclaw") and importlib.import_module("gdeclaw.integration.patch.secret_store_patch").apply(); from qwenpaw.cli.main import cli; cli()';
     expect(noc).toEqual({
       command: "D:\\Program Files\\NOC Cowork\\python.exe",
       args: [
         "-u",
         "-c",
-        "from qwenpaw.cli.main import cli; cli()",
+        expectedQwenBootstrap,
         "acp",
         "--agent",
         "default",
@@ -903,7 +906,21 @@ rl.on("line", (line) => {
       },
     );
     expect(gde.command).toBe("D:\\Program Files\\GDEClaw\\python.exe");
+    expect(gde.args[2]).toBe(expectedQwenBootstrap);
     expect(gde.bypassedPipLauncher).toBe(true);
+
+    const qwenWithBootstrap = resolveAcpSpawnSpec(
+      "C:\\Tools\\QwenPaw\\Scripts\\qwenpaw.exe",
+      baseArgs,
+      {
+        platform: "win32",
+        existsSync: (p) => p === "C:\\Tools\\QwenPaw\\python.exe",
+        pythonBootstrap: "import custom_hook; custom_hook.apply()",
+      },
+    );
+    expect(qwenWithBootstrap.args[2]).toBe(
+      "import custom_hook; custom_hook.apply(); from qwenpaw.cli.main import cli; cli()",
+    );
 
     const csio = resolveAcpSpawnSpec(
       "D:\\Program Files\\CSIO_CoDev_Studio\\Scripts\\qwenpaw.exe",
@@ -924,7 +941,9 @@ rl.on("line", (line) => {
         existsSync: (p) => p === "D:\\Tools\\CoPaw\\python.exe",
       },
     );
-    expect(copaw.args[2]).toBe("from copaw.cli.main import cli; cli()");
+    expect(copaw.args[2]).toBe(
+      'import importlib, importlib.util; importlib.util.find_spec("gdeclaw") and importlib.import_module("gdeclaw.integration.patch.secret_store_patch").apply(); from copaw.cli.main import cli; cli()',
+    );
     expect(copaw.bypassedPipLauncher).toBe(true);
 
     // Unchanged on POSIX or when sibling python.exe does not exist
@@ -1020,7 +1039,7 @@ rl.on("line", (line) => {
       id: m.id,
       result: {
         protocol_version: 1,
-        agent_info: { name: "qwenpaw", version: "2.2.1rc0+htrunk14" },
+        agent_info: { name: "qwenpaw", version: "2.2.1" },
       },
     });
   } else if (m.method === "session/new") {
@@ -1085,7 +1104,7 @@ rl.on("line", (line) => {
     expect(probe.ok).toBe(true);
     expect(probe.agentInfo).toEqual({
       name: "qwenpaw",
-      version: "2.2.1rc0+htrunk14",
+      version: "2.2.1",
     });
     expect(probe.currentModelId).toBe("runtime-openai:Qwen3.5");
     expect(probe.models).toEqual([
@@ -1110,7 +1129,7 @@ rl.on("line", (line) => {
         stream: false,
         headers: {},
       },
-      "noc_cowork",
+      "qwenpaw_agent",
       cfg,
       "runtime-openai:Qwen3.5",
     );
@@ -1139,7 +1158,7 @@ rl.on("line", (line) => {
       id: m.id,
       result: {
         protocol_version: 1,
-        agent_info: { name: "qwenpaw", version: "2.2.1rc0+htrunk14" },
+        agent_info: { name: "qwenpaw", version: "2.2.1" },
       },
     });
   } else if (m.method === "session/new") {
@@ -1167,7 +1186,7 @@ rl.on("line", (line) => {
     expect(bareProbe.ok).toBe(true);
     expect(bareProbe.agentInfo).toEqual({
       name: "qwenpaw",
-      version: "2.2.1rc0+htrunk14",
+      version: "2.2.1",
     });
     expect(bareProbe.models).toEqual([]);
   });
@@ -1474,5 +1493,183 @@ rl.on("line", (line) => {
     ).toBe(true);
     expect(traceLines.some((t) => t.clientRpcErrCode === -32601)).toBe(true);
     expect(detectAcpBannerError("HTTP 401 means Authentication required.", 0, 0)).toBeNull();
+  });
+
+  it("executes guarded gdeclaw secret-store patch before cli() in python subprocess and retries transient ACP 503 errors", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-gdeclaw-retry-"));
+    tempDirs.push(dir);
+
+    // 1. Verify default -c bootstrap string in live python3 (both without and with gdeclaw package)
+    const spec = resolveAcpSpawnSpec(
+      "D:\\Program Files\\NOC Cowork\\Scripts\\qwenpaw.exe",
+      ["acp", "--agent", "default"],
+      {
+        platform: "win32",
+        existsSync: (p) => p === "D:\\Program Files\\NOC Cowork\\python.exe",
+      },
+    );
+    const bootstrapCode = spec.args[2];
+    const pyPlain = path.join(dir, "py-plain");
+    fs.mkdirSync(path.join(pyPlain, "qwenpaw", "cli"), { recursive: true });
+    fs.writeFileSync(path.join(pyPlain, "qwenpaw", "__init__.py"), "", "utf8");
+    fs.writeFileSync(path.join(pyPlain, "qwenpaw", "cli", "__init__.py"), "", "utf8");
+    fs.writeFileSync(
+      path.join(pyPlain, "qwenpaw", "cli", "main.py"),
+      'import os, sys\ndef cli():\n    print("PATCHED=" + os.environ.get("GDECLAW_APPLIED", "0") + " ARGS=" + ",".join(sys.argv[1:]))\n',
+      "utf8",
+    );
+
+    const pyWithPatch = path.join(dir, "py-gdeclaw");
+    fs.mkdirSync(path.join(pyWithPatch, "gdeclaw", "integration", "patch"), { recursive: true });
+    fs.writeFileSync(path.join(pyWithPatch, "gdeclaw", "__init__.py"), "", "utf8");
+    fs.writeFileSync(path.join(pyWithPatch, "gdeclaw", "integration", "__init__.py"), "", "utf8");
+    fs.writeFileSync(path.join(pyWithPatch, "gdeclaw", "integration", "patch", "__init__.py"), "", "utf8");
+    fs.writeFileSync(
+      path.join(pyWithPatch, "gdeclaw", "integration", "patch", "secret_store_patch.py"),
+      'import os\ndef apply():\n    os.environ["GDECLAW_APPLIED"] = "1"\n',
+      "utf8",
+    );
+
+    const pyBin = process.platform === "win32" ? "python" : "python3";
+    const plainRes = spawnSync(pyBin, ["-u", "-c", bootstrapCode, "acp", "--agent", "default"], {
+      env: { ...process.env, PYTHONPATH: pyPlain },
+      encoding: "utf8",
+    });
+    expect(plainRes.status).toBe(0);
+    expect(plainRes.stdout.trim()).toBe("PATCHED=0 ARGS=acp,--agent,default");
+
+    const patchedRes = spawnSync(pyBin, ["-u", "-c", bootstrapCode, "acp", "--agent", "default"], {
+      env: {
+        ...process.env,
+        PYTHONPATH: `${pyWithPatch}${path.delimiter}${pyPlain}`,
+      },
+      encoding: "utf8",
+    });
+    expect(patchedRes.status).toBe(0);
+    expect(patchedRes.stdout.trim()).toBe("PATCHED=1 ARGS=acp,--agent,default");
+
+    // 2. Single-command AcpAdapter retries transient 503 session errors and transient process crashes,
+    //    succeeding on attempt 3 while failing immediately on 401 without retries
+    const countFile = path.join(dir, "acp-attempts.json");
+    fs.writeFileSync(countFile, JSON.stringify({ session: 0, crash: 0, auth: 0 }), "utf8");
+    const retryScript = path.join(dir, "mock-acp-retry.cjs");
+    fs.writeFileSync(
+      retryScript,
+      `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const countFile = process.argv[2];
+const modeArg = process.argv[3];
+const bump = (k) => {
+  const cur = JSON.parse(fs.readFileSync(countFile, "utf8"));
+  cur[k] = (cur[k] || 0) + 1;
+  fs.writeFileSync(countFile, JSON.stringify(cur), "utf8");
+  return cur[k];
+};
+if (modeArg === "crash-twice") {
+  const n = bump("crash");
+  if (n < 3) {
+    process.stderr.write("503 service temporarily unavailable\\n");
+    process.exit(1);
+  }
+}
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let modelId = "m";
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  } else if (m.method === "session/new") {
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s1" } });
+  } else if (m.method === "session/set_model") {
+    modelId = m.params.modelId;
+    send({ jsonrpc: "2.0", id: m.id, result: {} });
+  } else if (m.method === "session/prompt") {
+    if (modelId === "auth-fail") {
+      bump("auth");
+      send({
+        jsonrpc: "2.0",
+        id: m.id,
+        error: { code: -32603, message: "Internal error", data: { details: "HTTP 401 Invalid token" } },
+      });
+      return;
+    }
+    if (modelId === "session-flaky") {
+      const n = bump("session");
+      if (n < 3) {
+        send({
+          jsonrpc: "2.0",
+          id: m.id,
+          error: { code: -32603, message: "Internal error", data: { details: "HTTP 503 channel busy" } },
+        });
+        return;
+      }
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "acp-retry-ok" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const adapter = new AcpAdapter();
+    adaptersToShutdown.push(adapter);
+    const baseReq: CanonicalRequest = {
+      protocol: "openai",
+      requestedModel: "auto",
+      messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+      stream: false,
+      headers: {},
+    };
+
+    const sessionCfg = ProviderConfigSchema.parse({
+      type: "acp",
+      acpCommand: process.execPath,
+      acpArgs: [retryScript, countFile, "steady"],
+      acpThinkingSuffix: false,
+      acpCwd: dir,
+      timeoutMs: 8_000,
+      maxRetries: 2,
+      retryBaseDelayMs: 100,
+    });
+    const sessionOk = await adapter.send(baseReq, "acp-sess-retry", sessionCfg, "session-flaky");
+    expect(sessionOk.kind).toBe("response");
+    if (sessionOk.kind === "response") {
+      expect(sessionOk.response.content[0]).toEqual({ type: "text", text: "acp-retry-ok" });
+    }
+    await expect(
+      adapter.send(baseReq, "acp-sess-retry", sessionCfg, "auth-fail"),
+    ).rejects.toThrow(/401/);
+
+    const crashCfg = ProviderConfigSchema.parse({
+      type: "acp",
+      acpCommand: process.execPath,
+      acpArgs: [retryScript, countFile, "crash-twice"],
+      acpThinkingSuffix: false,
+      acpCwd: dir,
+      timeoutMs: 8_000,
+      maxRetries: 2,
+      retryBaseDelayMs: 100,
+    });
+    const crashOk = await adapter.send(baseReq, "acp-crash-retry", crashCfg, "m");
+    expect(crashOk.kind).toBe("response");
+    if (crashOk.kind === "response") {
+      expect(crashOk.response.content[0]).toEqual({ type: "text", text: "acp-retry-ok" });
+    }
+
+    const counts = JSON.parse(fs.readFileSync(countFile, "utf8")) as Record<string, number>;
+    expect(counts.session).toBe(3);
+    expect(counts.crash).toBe(3);
+    expect(counts.auth).toBe(1);
   });
 });

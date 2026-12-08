@@ -1,7 +1,13 @@
 import type { RouterConfig } from "../config/schema.js";
 import { parseOpenAIRequest } from "../protocols/openai.js";
-import { UpstreamError, type UpstreamResult } from "../providers/base.js";
 import {
+  isRetryableError,
+  retryWithBackoff,
+  UpstreamError,
+  type UpstreamResult,
+} from "../providers/base.js";
+import {
+  clearAcpTransientCooldowns,
   getUpstreamAdapter,
   resetAcpAdapterState,
 } from "../providers/registry.js";
@@ -14,6 +20,7 @@ export interface PreflightProbeResult {
   provider: string;
   model: string;
   ok: boolean;
+  attempts?: number;
   latencyMs: number;
   error?: string;
 }
@@ -37,21 +44,6 @@ export interface RunCandidatePreflightOptions {
     total: number;
     result: PreflightProbeResult;
   }) => void;
-}
-
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 async function consumeProbeResult(
@@ -82,7 +74,13 @@ async function consumeProbeResult(
   for await (const ev of result.stream) {
     if (signal?.aborted) break;
     if (ev.type === "error") {
-      throw new Error(ev.message || "Upstream stream error");
+      throw new UpstreamError({
+        status: 502,
+        retryable: true,
+        provider: "preflight",
+        model: "stream",
+        message: ev.message || "Upstream stream error",
+      });
     }
     if (
       (ev.type === "text_delta" && ev.text.trim().length > 0) ||
@@ -106,7 +104,8 @@ async function consumeProbeResult(
 /**
  * Probes each unique upstream candidate with a lightweight single call before launching
  * full benchmark or calibration suites. Single-profile ACP providers are serialized so
- * concurrent probes do not contend on cold boot (`busy`), and HTTP APIs retry once on 429/504.
+ * concurrent probes do not contend on cold boot (`busy`), and transient failures
+ * retry with exponential backoff across both HTTP APIs and ACP models.
  */
 export async function runCandidatePreflight(
   opts: RunCandidatePreflightOptions,
@@ -174,16 +173,24 @@ export async function runCandidatePreflight(
     }
 
     const defaultTimeout = providerCfg.type === "acp" ? 60_000 : 20_000;
-    const effectiveTimeoutMs = Math.min(
-      providerCfg.timeoutMs || defaultTimeout,
-      opts.timeoutMs ?? defaultTimeout,
+    const effectiveTimeoutMs = Math.max(
+      200,
+      Math.min(
+        providerCfg.timeoutMs || defaultTimeout,
+        opts.timeoutMs ?? defaultTimeout,
+      ),
     );
     const probeCfg = {
       ...providerCfg,
-      timeoutMs: Math.max(200, effectiveTimeoutMs),
+      timeoutMs: effectiveTimeoutMs,
+      maxRetries: 0,
     };
 
-    const sendOnce = async () => {
+    const sendOnce = async (attemptTimeoutMs: number) => {
+      const cfg =
+        attemptTimeoutMs < probeCfg.timeoutMs
+          ? { ...probeCfg, timeoutMs: Math.max(200, attemptTimeoutMs) }
+          : probeCfg;
       const req = {
         ...parseOpenAIRequest(
           {
@@ -196,39 +203,48 @@ export async function runCandidatePreflight(
         ),
         ...(cand.thinkingLevel ? { thinkingLevel: cand.thinkingLevel } : {}),
       };
-      const adapter = getUpstreamAdapter(probeCfg.type);
+      const adapter = getUpstreamAdapter(cfg.type);
       const upstreamRes = await raceWithAbort(
-        adapter.send(req, cand.provider, probeCfg, cand.model),
+        adapter.send(req, cand.provider, cfg, cand.model),
         opts.signal,
       );
       await raceWithAbort(consumeProbeResult(upstreamRes, opts.signal), opts.signal);
     };
 
+    const maxRetries = Math.max(1, providerCfg.maxRetries ?? 2);
+    const baseDelayMs = providerCfg.retryBaseDelayMs ?? 500;
+    const totalBudgetMs =
+      effectiveTimeoutMs <= 500
+        ? effectiveTimeoutMs
+        : effectiveTimeoutMs * (1 + maxRetries);
+
     let ok = false;
     let error: string | undefined;
-    const maxAttempts = probeCfg.type === "acp" ? 1 : 2;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        await sendOnce();
-        ok = true;
-        error = undefined;
-        break;
-      } catch (err) {
-        if (isAbortError(err)) return;
-        error = err instanceof Error ? err.message : String(err);
-        const canRetry =
-          attempt + 1 < maxAttempts &&
-          probeCfg.type !== "acp" &&
-          err instanceof UpstreamError &&
-          (err.status === 429 || err.status === 504);
-        if (canRetry) {
-          const waitMs = Math.min(err.retryAfterMs ?? 1_500, 5_000);
-          await sleepAbortable(waitMs, opts.signal);
-          if (opts.signal?.aborted) return;
-          continue;
-        }
-        break;
-      }
+    let attempts = 0;
+
+    try {
+      await retryWithBackoff(
+        async (_attempt, remainingBudgetMs) => {
+          attempts += 1;
+          await sendOnce(Math.min(effectiveTimeoutMs, remainingBudgetMs));
+        },
+        {
+          maxRetries,
+          baseDelayMs,
+          totalBudgetMs,
+          signal: opts.signal,
+          shouldRetry: (err) => isRetryableError(err),
+          onRetry: () => {
+            if (probeCfg.type === "acp") {
+              clearAcpTransientCooldowns(cand.provider);
+            }
+          },
+        },
+      );
+      ok = true;
+    } catch (err) {
+      if (isAbortError(err) || opts.signal?.aborted) return;
+      error = err instanceof Error ? err.message : String(err);
     }
 
     if (opts.signal?.aborted) return;
@@ -238,6 +254,7 @@ export async function runCandidatePreflight(
       provider: cand.provider,
       model: cand.model,
       ok,
+      attempts,
       latencyMs,
       ...(error ? { error } : {}),
     };

@@ -11,6 +11,7 @@ import {
   fetchWithProviderKeys,
   joinUrl,
   parseJsonUpstreamResponse,
+  retryWithBackoff,
   UpstreamError,
   type UpstreamAdapter,
   type UpstreamResult,
@@ -320,44 +321,59 @@ export class AnthropicAdapter implements UpstreamAdapter {
     );
     const body = toAnthropicRequestBody(req, model, providerConfig);
 
-    const res = await fetchWithProviderKeys({
-      url,
-      body,
-      providerName,
-      providerConfig,
-      model,
-      defaultAuthHeader: "x-api-key",
-      extraHeaders: {
-        "anthropic-version":
-          req.headers["anthropic-version"] ?? "2023-06-01",
-      },
-    });
+    return await retryWithBackoff(
+      async (_attempt, remainingBudgetMs) => {
+        const attemptCfg =
+          remainingBudgetMs < providerConfig.timeoutMs
+            ? { ...providerConfig, timeoutMs: Math.max(200, remainingBudgetMs) }
+            : providerConfig;
 
-    if (req.stream) {
-      if (!res.body) {
-        throw new UpstreamError({
-          status: 502,
-          retryable: true,
+        const res = await fetchWithProviderKeys({
+          url,
+          body,
+          providerName,
+          providerConfig: attemptCfg,
+          model,
+          defaultAuthHeader: "x-api-key",
+          extraHeaders: {
+            "anthropic-version":
+              req.headers["anthropic-version"] ?? "2023-06-01",
+          },
+          maxRetries: 0,
+        });
+
+        if (req.stream) {
+          if (!res.body) {
+            throw new UpstreamError({
+              status: 502,
+              retryable: true,
+              provider: providerName,
+              model,
+              message: `${providerName} returned empty stream body`,
+            });
+          }
+          return {
+            kind: "stream",
+            stream: parseAnthropicSse(res.body, model),
+          };
+        }
+
+        const json = await parseJsonUpstreamResponse(res, {
           provider: providerName,
           model,
-          message: `${providerName} returned empty stream body`,
+          url,
+          expectKeys: ["content"],
         });
-      }
-      return {
-        kind: "stream",
-        stream: parseAnthropicSse(res.body, model),
-      };
-    }
-
-    const json = await parseJsonUpstreamResponse(res, {
-      provider: providerName,
-      model,
-      url,
-      expectKeys: ["content"],
-    });
-    return {
-      kind: "response",
-      response: fromAnthropicResponse(json, model),
-    };
+        return {
+          kind: "response",
+          response: fromAnthropicResponse(json, model),
+        };
+      },
+      {
+        maxRetries: providerConfig.maxRetries ?? 2,
+        baseDelayMs: providerConfig.retryBaseDelayMs ?? 500,
+        totalBudgetMs: Math.max(200, providerConfig.timeoutMs),
+      },
+    );
   }
 }

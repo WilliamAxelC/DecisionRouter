@@ -934,16 +934,16 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
       ...Array.from({ length: 24 }, (_, i) => ({ modelId: `github-models:m-${i}` })),
       { modelId: "openai:o3" },
       { modelId: "volcengine:doubao-pro" },
-      { modelId: "ascend:qwen4-35b-a3b" },
-      { modelId: "isdp:DeepSeek-V4-Flash" },
+      { modelId: "local-gw:qwen4-35b-a3b" },
+      { modelId: "custom-gw:DeepSeek-V4-Flash" },
     ];
     const filtered = filterDiscoveredAcpModels(bigCatalog, {
       isQwenPaw: true,
-      currentModelId: "ascend:qwen4-35b-a3b",
+      currentModelId: "local-gw:qwen4-35b-a3b",
     });
     expect(filtered).toEqual([
-      "ascend:qwen4-35b-a3b",
-      "isdp:DeepSeek-V4-Flash",
+      "local-gw:qwen4-35b-a3b",
+      "custom-gw:DeepSeek-V4-Flash",
     ]);
     expect(filtered).not.toContain("openai:o3");
   });

@@ -19,3 +19,7 @@ export function getUpstreamAdapter(type: ProviderType): UpstreamAdapter {
 export function resetAcpAdapterState(providerName?: string): void {
   (adapters.acp as AcpAdapter).resetProviderState(providerName);
 }
+
+export function clearAcpTransientCooldowns(providerName?: string): void {
+  (adapters.acp as AcpAdapter).clearTransientCooldowns(providerName);
+}
