@@ -20,6 +20,7 @@ export interface DecisionLogRecord {
   escalated: boolean;
   selfHandled?: boolean;
   failovers: number;
+  failoverSummary?: string;
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
@@ -102,6 +103,7 @@ export class DecisionStore {
         escalated INTEGER NOT NULL DEFAULT 0,
         self_handled INTEGER NOT NULL DEFAULT 0,
         failovers INTEGER NOT NULL DEFAULT 0,
+        failover_summary TEXT,
         input_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
         cached_input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +134,13 @@ export class DecisionStore {
     } catch {
       // Column already exists on newer schemas
     }
+    try {
+      this.db.exec(
+        "ALTER TABLE decisions ADD COLUMN failover_summary TEXT;",
+      );
+    } catch {
+      // Column already exists on newer schemas
+    }
   }
 
   record(entry: DecisionLogRecord): number {
@@ -140,9 +149,9 @@ export class DecisionStore {
         created_at_ms, protocol, requested_model, profile, tier, specialist,
         source, reason, selected_provider, selected_model,
         decision_ms, total_ms, cache_sticky, escalated, self_handled, failovers,
-        input_tokens, output_tokens, cached_input_tokens,
+        failover_summary, input_tokens, output_tokens, cached_input_tokens,
         estimated_cost_usd, baseline_cost_usd, status_code
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const res = stmt.run(
@@ -162,6 +171,7 @@ export class DecisionStore {
       entry.escalated ? 1 : 0,
       entry.selfHandled ? 1 : 0,
       entry.failovers,
+      entry.failoverSummary ?? null,
       entry.inputTokens,
       entry.outputTokens,
       entry.cachedInputTokens,
@@ -197,6 +207,7 @@ export class DecisionStore {
       escalated: Number(r.escalated) === 1,
       selfHandled: Number(r.self_handled ?? 0) === 1,
       failovers: Number(r.failovers),
+      ...(r.failover_summary ? { failoverSummary: String(r.failover_summary) } : {}),
       inputTokens: Number(r.input_tokens),
       outputTokens: Number(r.output_tokens),
       cachedInputTokens: Number(r.cached_input_tokens),

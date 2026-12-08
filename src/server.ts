@@ -17,7 +17,7 @@ import {
 import { AcpAdapter } from "./providers/acp-adapter.js";
 import { UpstreamError } from "./providers/base.js";
 import { getUpstreamAdapter } from "./providers/registry.js";
-import { DecisionEngine } from "./router/engine.js";
+import { DecisionEngine, formatFailoverSummary } from "./router/engine.js";
 import { readDaemonLogs } from "./runtime/daemon.js";
 import type { DecisionStore } from "./storage/db.js";
 import type {
@@ -53,6 +53,15 @@ export function sanitizeHeaderValue(value: string, maxLen = 120): string {
 }
 
 function buildRouterHeaders(decision: RoutingDecision): Record<string, string> {
+  const failedFrom =
+    decision.failoverEvents && decision.failoverEvents.length > 0
+      ? [...new Set(decision.failoverEvents.map((e) => e.from))].join(",")
+      : undefined;
+  const failoverDetails = formatFailoverSummary(
+    decision.failoverEvents,
+    `${decision.selectedProvider}/${decision.selectedModel}`,
+    200,
+  );
   return {
     "X-Router-Model": sanitizeHeaderValue(
       `${decision.selectedProvider}/${decision.selectedModel}`,
@@ -86,6 +95,12 @@ function buildRouterHeaders(decision: RoutingDecision): Record<string, string> {
       ? { "X-Router-Frontier-Threshold": String(decision.effectiveFrontierThreshold) }
       : {}),
     "X-Router-Failovers": String(decision.failovers),
+    ...(failedFrom
+      ? { "X-Router-Failover-From": sanitizeHeaderValue(failedFrom, 180) }
+      : {}),
+    ...(failoverDetails
+      ? { "X-Router-Failover-Details": sanitizeHeaderValue(failoverDetails, 200) }
+      : {}),
   };
 }
 
@@ -123,6 +138,11 @@ function recordUsageToStore(
     effectiveUsage,
   );
 
+  const failoverSummary = formatFailoverSummary(
+    decision.failoverEvents,
+    `${decision.selectedProvider}/${decision.selectedModel}`,
+  );
+
   store.record({
     createdAtMs: Date.now(),
     protocol: req.protocol,
@@ -140,6 +160,7 @@ function recordUsageToStore(
     escalated: decision.escalated,
     selfHandled: decision.selfHandled,
     failovers: decision.failovers,
+    ...(failoverSummary ? { failoverSummary } : {}),
     inputTokens: effectiveUsage.inputTokens,
     outputTokens: effectiveUsage.outputTokens,
     cachedInputTokens: effectiveUsage.cachedInputTokens ?? 0,
@@ -321,6 +342,40 @@ export function createApp(deps: AppDependencies): Hono {
         err instanceof UpstreamError ? err.status : 500;
       const message =
         err instanceof Error ? err.message : "Internal router error";
+      const totalMs = Math.round((performance.now() - startMs) * 100) / 100;
+      console.error(
+        `[DecisionRouter] [request-failed] ${protocol} model=${canonicalReq.requestedModel} status=${status}: ${message}`,
+      );
+      try {
+        const defProfile = Object.keys(config.profiles)[0] ?? "auto";
+        store.record({
+          createdAtMs: Date.now(),
+          protocol: canonicalReq.protocol,
+          requestedModel: canonicalReq.requestedModel,
+          profile: defProfile,
+          tier: "error",
+          source: "error",
+          reason: `Upstream error: ${message.slice(0, 220)}`,
+          selectedProvider: err instanceof UpstreamError ? err.provider : "router",
+          selectedModel:
+            err instanceof UpstreamError ? err.model : canonicalReq.requestedModel,
+          decisionMs: 0,
+          totalMs,
+          cacheSticky: false,
+          escalated: false,
+          selfHandled: false,
+          failovers: 0,
+          failoverSummary: message.slice(0, 240),
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedInputTokens: 0,
+          estimatedCostUsd: 0,
+          baselineCostUsd: 0,
+          statusCode: status,
+        });
+      } catch {
+        // Ignore DB logging errors so the upstream error response still returns cleanly
+      }
       return c.json(
         {
           error: {

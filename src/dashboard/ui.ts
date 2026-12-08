@@ -360,11 +360,16 @@ export function renderDashboardHtml(): string {
         document.getElementById('recentBody').innerHTML = (recent.items || []).map(r => {
           const flags = [
             '<span class="badge">' + esc(r.source) + '</span>',
+            r.statusCode >= 400 ? '<span class="badge flag-fail">ERR ' + esc(r.statusCode) + '</span>' : '',
             r.selfHandled ? '<span class="badge flag-sticky">self</span>' : '',
             r.cacheSticky ? '<span class="badge flag-sticky">sticky</span>' : '',
             r.escalated ? '<span class="badge flag-esc">escalated</span>' : '',
             r.failovers > 0 ? '<span class="badge flag-fail">failover:' + r.failovers + '</span>' : ''
           ].filter(Boolean).join(' ');
+          const reasonText =
+            r.failoverSummary && !String(r.reason || '').includes(r.failoverSummary)
+              ? r.reason + ' [fallback: ' + r.failoverSummary + ']'
+              : r.reason;
           const dt = new Date(r.createdAtMs).toLocaleTimeString();
           return '<tr>' +
             '<td class="mono">' + esc(dt) + '</td>' +
@@ -375,7 +380,7 @@ export function renderDashboardHtml(): string {
             '<td class="mono">' + r.decisionMs.toFixed(1) + 'ms / ' + r.totalMs.toFixed(0) + 'ms</td>' +
             '<td class="mono">' + r.inputTokens + '→' + r.outputTokens + (r.cachedInputTokens ? ' (' + r.cachedInputTokens + 'c)' : '') + '</td>' +
             '<td class="mono">' + fmtUsd(r.estimatedCostUsd) + '</td>' +
-            '<td>' + esc(r.reason) + '</td>' +
+            '<td>' + esc(reasonText) + '</td>' +
           '</tr>';
         }).join('');
 

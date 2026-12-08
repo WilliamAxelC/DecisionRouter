@@ -227,6 +227,7 @@ export function formatDecisionsCsv(decisions: DecisionLogRecord[]): string {
     "escalated",
     "selfHandled",
     "failovers",
+    "failoverSummary",
     "inputTokens",
     "outputTokens",
     "cachedInputTokens",
@@ -254,6 +255,7 @@ export function formatDecisionsCsv(decisions: DecisionLogRecord[]): string {
       d.escalated,
       Boolean(d.selfHandled),
       d.failovers,
+      d.failoverSummary ?? "",
       d.inputTokens,
       d.outputTokens,
       d.cachedInputTokens,
@@ -398,14 +400,29 @@ export function formatDiagnosticMarkdown(bundle: DiagnosticBundle): string {
   if (bundle.recentDecisions.length > 0) {
     md.push(`## Recent Routing Decisions (${bundle.recentDecisions.length})`, "");
     md.push(
-      "| Time | Proto | Req Model | Tier | Selected | Source | Dec (ms) | Total (ms) | Cost (USD) | Reason |",
+      "| Time | Proto | Req Model | Status | Tier | Selected | Source | Failovers | Dec (ms) | Total (ms) | Cost (USD) | Reason |",
     );
-    md.push("|---|---|---|---|---|---|---:|---:|---:|---|");
+    md.push("|---|---|---|---|---|---|---|---:|---:|---:|---:|---|");
     for (const d of bundle.recentDecisions.slice(0, 60)) {
-      const safeReason = d.reason.replace(/\|/g, "/").replace(/\r?\n/g, " ").slice(0, 80);
+      const combinedReason =
+        d.failoverSummary && !d.reason.includes(d.failoverSummary)
+          ? `${d.reason} [fallback: ${d.failoverSummary}]`
+          : d.reason;
+      const safeReason = combinedReason.replace(/\|/g, "/").replace(/\r?\n/g, " ").slice(0, 140);
       md.push(
-        `| ${new Date(d.createdAtMs).toISOString()} | ${d.protocol} | \`${d.requestedModel}\` | ${d.tier}${d.specialist ? `:${d.specialist}` : ""} | \`${d.selectedProvider}/${d.selectedModel}\` | ${d.source} | ${d.decisionMs.toFixed(1)} | ${d.totalMs.toFixed(1)} | $${d.estimatedCostUsd.toFixed(5)} | ${safeReason} |`,
+        `| ${new Date(d.createdAtMs).toISOString()} | ${d.protocol} | \`${d.requestedModel}\` | ${d.statusCode} | ${d.tier}${d.specialist ? `:${d.specialist}` : ""} | \`${d.selectedProvider}/${d.selectedModel}\` | ${d.source} | ${d.failovers} | ${d.decisionMs.toFixed(1)} | ${d.totalMs.toFixed(1)} | $${d.estimatedCostUsd.toFixed(5)} | ${safeReason} |`,
       );
+    }
+    const failoversOrErrors = bundle.recentDecisions.filter(
+      (d) => d.failovers > 0 || d.statusCode >= 400,
+    );
+    if (failoversOrErrors.length > 0) {
+      md.push("", "### Failovers & Request Failures", "");
+      for (const d of failoversOrErrors.slice(0, 30)) {
+        md.push(
+          `- ${new Date(d.createdAtMs).toISOString()} [${d.statusCode}] \`${d.selectedProvider}/${d.selectedModel}\` (failovers=${d.failovers}): ${d.failoverSummary ?? d.reason}`,
+        );
+      }
     }
     md.push("");
   }

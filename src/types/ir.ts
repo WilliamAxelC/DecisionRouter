@@ -164,6 +164,13 @@ export interface CandidateRef {
   thinkingLevel?: ThinkingLevel;
 }
 
+export interface FailoverEvent {
+  from: string;
+  status?: number;
+  error: string;
+  to?: string;
+}
+
 export interface RoutingDecision {
   profile: string;
   tier: RoutingTier;
@@ -181,6 +188,7 @@ export interface RoutingDecision {
   selfHandled: boolean;
   selfAnswer?: string;
   failovers: number;
+  failoverEvents?: FailoverEvent[];
   selectedProvider: string;
   selectedModel: string;
   thinkingLevel?: ThinkingLevel;
