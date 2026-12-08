@@ -312,6 +312,13 @@ export class GeminiDecisionClassifier {
     return new Date(nowMs).toISOString().slice(0, 10);
   }
 
+  private cooldownTransientError(
+    bucket: BucketUsage,
+    config: DecisionModelConfig,
+  ): void {
+    bucket.cooldownUntilMs = Date.now() + (config.timeoutMs <= 500 ? 1_000 : 20_000);
+  }
+
   private getBucket(model: string, keyIndex: number, nowMs: number): BucketUsage {
     const k = `${keyIndex}:${model}`;
     const today = this.utcDayKey(nowMs);
@@ -654,6 +661,7 @@ export class GeminiDecisionClassifier {
           this.recordError(
             `verifyDraftAnswer ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          this.cooldownTransientError(bucket, config);
           continue;
         }
       }
@@ -847,6 +855,7 @@ export class GeminiDecisionClassifier {
           this.recordError(
             `gemini ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          this.cooldownTransientError(bucket, config);
           continue;
         }
       }
@@ -970,6 +979,7 @@ export class GeminiDecisionClassifier {
           this.recordError(
             `openai ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          this.cooldownTransientError(bucket, config);
           continue;
         }
       }
@@ -1050,6 +1060,7 @@ export class GeminiDecisionClassifier {
           this.recordError(
             `anthropic ${modelEntry.id}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          this.cooldownTransientError(bucket, config);
           continue;
         }
       }

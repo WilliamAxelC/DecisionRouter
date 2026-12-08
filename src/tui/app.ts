@@ -27,6 +27,8 @@ import { AutoCalibrator, formatCandidateKey } from "../router/auto-calibrator.js
 import {
   formatBenchmarkMarkdown,
   formatBenchmarkReport,
+  parseCandidateKey,
+  resolveCompareModels,
   runBenchmarkSuite,
   saveBenchmarkReportFiles,
   type BenchmarkEvalMode,
@@ -81,6 +83,7 @@ import {
   ScreenSession,
   truncateAnsi,
   visibleLength,
+  wrapAnsi,
   type NormalizedKey,
 } from "./screen.js";
 import {
@@ -254,6 +257,7 @@ export interface BenchmarkUiSettings {
   useClassifier: boolean;
   concurrency: number;
   saveReport: boolean;
+  compareModels?: string[];
 }
 
 export interface TuiState {
@@ -1338,6 +1342,23 @@ function renderLogsBody(
   ].slice(0, maxLines);
 }
 
+function getModalWidth(kind: TuiModal["kind"], cols: number): number {
+  const maxAvailable = Math.max(46, cols - 4);
+  if (kind === "info") {
+    return maxAvailable;
+  }
+  if (kind === "input") {
+    return Math.max(46, Math.min(maxAvailable, 84));
+  }
+  return Math.max(46, Math.min(maxAvailable, 92));
+}
+
+function getWrappedInfoModalLines(lines: string[], cols: number): string[] {
+  const modalW = getModalWidth("info", cols);
+  const innerW = Math.max(20, modalW - 4);
+  return lines.flatMap((line) => wrapAnsi(line, innerW));
+}
+
 function overlayModal(
   baseLines: string[],
   modal: TuiModal,
@@ -1345,7 +1366,7 @@ function overlayModal(
   rows: number,
   unicode: boolean,
 ): string[] {
-  const modalW = Math.max(46, Math.min(cols - 4, 74));
+  const modalW = getModalWidth(modal.kind, cols);
   const inner: string[] = [];
   const ptr = unicode ? "❯" : ">";
 
@@ -1457,12 +1478,18 @@ function overlayModal(
     );
   } else {
     const cap = Math.max(5, rows - 9);
+    const wrappedLines = getWrappedInfoModalLines(modal.lines, cols);
+    const maxScroll = Math.max(0, wrappedLines.length - cap);
     const scroll = modal.scroll ?? 0;
-    const start = Math.max(0, Math.min(scroll, Math.max(0, modal.lines.length - cap)));
-    inner.push(...modal.lines.slice(start, start + cap));
+    const start = Math.max(0, Math.min(scroll, maxScroll));
+    inner.push(...wrappedLines.slice(start, start + cap));
     inner.push("");
     const exportHint = modal.id !== "help-overlay" ? "   e: export .md/.json" : "";
-    const scrollHint = modal.lines.length > cap ? "   ↑/↓: scroll" : "";
+    const arrows = unicode ? "↑/↓" : "Up/Dn";
+    const scrollHint =
+      wrappedLines.length > cap
+        ? `   ${arrows}/PgUp/PgDn (${start + 1}-${Math.min(wrappedLines.length, start + cap)}/${wrappedLines.length})`
+        : "";
     inner.push(`${ANSI.dim}Enter/Esc: close${exportHint}${scrollHint}${ANSI.reset}`);
   }
 
@@ -1696,32 +1723,6 @@ function parseAuthHeaderFormFields(vals: Record<string, string>): {
     queryParams: Object.keys(qp).length > 0 ? qp : undefined,
     headers: Object.keys(hdrs).length > 0 ? hdrs : undefined,
   };
-}
-
-function parseCandidateString(raw: string): CandidateRef | null {
-  const trimmed = raw.trim();
-  const slash = trimmed.indexOf("/");
-  if (slash <= 0 || slash === trimmed.length - 1) return null;
-  const provider = trimmed.slice(0, slash).trim();
-  const rest = trimmed.slice(slash + 1).trim();
-  const at = rest.lastIndexOf("@");
-  if (at > 0) {
-    const lvl = rest.slice(at + 1).toUpperCase();
-    if (
-      lvl === "MINIMAL" ||
-      lvl === "LOW" ||
-      lvl === "MEDIUM" ||
-      lvl === "HIGH" ||
-      lvl === "XHIGH"
-    ) {
-      return {
-        provider,
-        model: rest.slice(0, at),
-        thinkingLevel: lvl,
-      };
-    }
-  }
-  return { provider, model: rest };
 }
 
 function splitShellArgs(raw: string): string[] {
@@ -2030,6 +2031,14 @@ export async function runControlCenterTui(opts?: {
     draw();
   };
 
+  const formatJobErrorNote = (err?: string): string =>
+    err ? ` err:${err.replace(/\s+/g, " ").trim().slice(0, 200)}` : "";
+
+  const pushJobEvent = (job: BackgroundJobState, text: string, ok?: boolean) => {
+    job.recentEvents.unshift({ text, ok });
+    if (job.recentEvents.length > 40) job.recentEvents.length = 40;
+  };
+
   const buildJobModalLines = (job: BackgroundJobState): string[] => {
     if (job.status === "running") {
       const elapsedSec = Math.max(
@@ -2048,7 +2057,7 @@ export async function runControlCenterTui(opts?: {
         "",
         "Recent Progress:",
         ...(job.recentEvents.length > 0
-          ? job.recentEvents.slice(0, 8).map((e) => `  ${e.text}`)
+          ? job.recentEvents.map((e) => `  ${e.text}`)
           : ["  (waiting for first completion...)"]),
         "",
         "Esc/Enter: close (keeps running in background) | K: cancel job",
@@ -2193,13 +2202,13 @@ export async function runControlCenterTui(opts?: {
               const lat =
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mark = ev.passed ? "✓" : "!";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 28)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `preflight ${ev.candidateKey ?? ""}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} [preflight] ${ev.candidateKey ?? ""}${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} [preflight] ${ev.candidateKey ?? ""}${lat}${errNote}`,
+                ev.passed,
+              );
             } else if (ev.phase === "probe") {
               if (ev.retrying) {
                 if (!ev.error) {
@@ -2216,13 +2225,13 @@ export async function runControlCenterTui(opts?: {
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
               const retryTag = ev.retrying ? "[retry] " : "";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 28)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `${retryTag}${ev.candidateKey ?? ""} · ${ev.probeId ?? ""}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} ${retryTag}${ev.candidateKey ?? ""} ${ev.probeId ?? ""} (${ev.band ?? ""})${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} ${retryTag}${ev.candidateKey ?? ""} ${ev.probeId ?? ""} (${ev.band ?? ""})${lat}${errNote}`,
+                ev.passed,
+              );
             } else if (ev.phase === "classify") {
               job.currentItem = `scoring ${ev.probeId ?? ""} (${ev.band ?? ""})`;
             } else if (ev.phase === "solve") {
@@ -2304,14 +2313,40 @@ export async function runControlCenterTui(opts?: {
 
     const baseTaskEst =
       settings.preset === "fast" ? 8 : settings.preset === "balanced" ? 16 : 32;
+    const explicitCompareRefs = (settings.compareModels ?? [])
+      .map((s) => parseCandidateKey(s))
+      .filter((c): c is CandidateRef => Boolean(c));
+    const resolvedCompareCount =
+      settings.mode === "model-compare"
+        ? Math.max(1, resolveCompareModels(cfg, explicitCompareRefs).length)
+        : 1;
+    const estAbArms = (() => {
+      const t = formatCandidateKey(cfg.tiers.trivial[0]);
+      const s = formatCandidateKey(cfg.tiers.standard[0]);
+      const c = formatCandidateKey(cfg.tiers.complex[0]);
+      const f = formatCandidateKey(cfg.tiers.frontier[0]);
+      const uniq = new Set([t, s, c, f].filter((x) => x && x !== "none"));
+      return 1 + Math.min(3, Math.max(1, uniq.size));
+    })();
+    const totalEst =
+      settings.mode === "model-compare"
+        ? baseTaskEst * resolvedCompareCount
+        : settings.mode === "ab-compare"
+          ? baseTaskEst * estAbArms
+          : baseTaskEst;
     const job: BackgroundJobState = {
       id: `bench-${Date.now()}`,
       kind: "benchmark",
       title: `Benchmark (${settings.preset} | ${settings.mode})`,
       status: "running",
-      phase: settings.mode === "routing-only" ? "routing" : "router-arm",
+      phase:
+        settings.mode === "routing-only"
+          ? "routing"
+          : settings.mode === "model-compare"
+            ? "model-arm"
+            : "router-arm",
       completed: 0,
-      total: settings.mode === "ab-compare" ? baseTaskEst * 3 : baseTaskEst,
+      total: totalEst,
       passed: 0,
       failed: 0,
       errors: 0,
@@ -2340,6 +2375,9 @@ export async function runControlCenterTui(opts?: {
           profileName: settings.profile,
           useClassifier: settings.useClassifier,
           concurrency: settings.concurrency,
+          ...(settings.mode === "model-compare" && explicitCompareRefs.length > 0
+            ? { compareModels: explicitCompareRefs }
+            : {}),
           signal: ac.signal,
           onProgress: (ev: BenchmarkProgressEvent) => {
             if (!running) return;
@@ -2350,13 +2388,13 @@ export async function runControlCenterTui(opts?: {
               const lat =
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mark = ev.passed ? "✓" : "!";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 24)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `preflight ${ev.selectedModel ?? ""}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} [preflight] ${ev.selectedModel ?? ""}${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} [preflight] ${ev.selectedModel ?? ""}${lat}${errNote}`,
+                ev.passed,
+              );
             } else if (ev.phase !== "summarize") {
               if (ev.retrying) {
                 if (!ev.error) {
@@ -2374,13 +2412,13 @@ export async function runControlCenterTui(opts?: {
               const mdl = ev.selectedModel ? ` ${ev.selectedModel}` : "";
               const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
               const retryTag = ev.retrying ? "[retry] " : "";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 24)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `${retryTag}${ev.arm ?? ev.phase} · ${ev.taskId ?? ""}${mdl}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} ${retryTag}[${ev.arm ?? ev.phase}] ${ev.taskId ?? ""} (${ev.band ?? ""})${mdl}${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} ${retryTag}[${ev.arm ?? ev.phase}] ${ev.taskId ?? ""} (${ev.band ?? ""})${mdl}${lat}${errNote}`,
+                ev.passed,
+              );
             } else {
               job.currentItem = "summarizing report...";
             }
@@ -2393,7 +2431,10 @@ export async function runControlCenterTui(opts?: {
         const reportLines = formatBenchmarkReport(report).split(/\r?\n/);
         if (
           settings.saveReport &&
-          (report.arms.decisionRouter || report.routingAudit || report.preflight)
+          (report.arms.decisionRouter ||
+            (report.arms.models && report.arms.models.length > 0) ||
+            report.routingAudit ||
+            report.preflight)
         ) {
           const saved = saveBenchmarkReportFiles(
             report,
@@ -2432,11 +2473,16 @@ export async function runControlCenterTui(opts?: {
         } else {
           job.status = "done";
           const dr = report.arms.decisionRouter;
+          const h2hTop = report.headToHead?.leaderboard[0];
           const audit = report.routingAudit;
-          if (dr) {
+          if (h2hTop && report.headToHead) {
+            const accText =
+              h2hTop.accuracyPct === null ? "n/a" : `${h2hTop.accuracyPct}%`;
+            job.summaryLine = `#1 ${h2hTop.modelKey} (${accText}, med ${h2hTop.p50LatencyMs}ms, $${h2hTop.totalCostUsd.toFixed(4)}) across ${report.headToHead.modelsCompared} models`;
+          } else if (dr) {
             const savedPct = report.comparisons?.costSavingsVsSmartPct;
             const accText = dr.accuracyPct === null ? "n/a" : `${dr.accuracyPct}%`;
-            job.summaryLine = `${dr.passed}/${dr.validTasks} valid (${accText}) | avg ${dr.avgLatencyMs}ms${typeof savedPct === "number" ? ` | ${savedPct}% cost saved` : ""}`;
+            job.summaryLine = `${dr.passed}/${dr.validTasks} valid (${accText}) | med ${dr.p50LatencyMs}ms avg ${dr.avgLatencyMs}ms${typeof savedPct === "number" ? ` | ${savedPct}% cost saved` : ""}`;
           } else if (audit) {
             job.summaryLine = `exact ${audit.exactMatches}/${audit.total} (${audit.exactMatchPct}%) | under=${audit.underRoutedPct}%`;
           } else {
@@ -2500,7 +2546,7 @@ export async function runControlCenterTui(opts?: {
           key: "mode",
           label: "Eval Mode",
           kind: "enum",
-          options: ["router-only", "ab-compare", "routing-only"],
+          options: ["router-only", "ab-compare", "model-compare", "routing-only"],
           value: state.benchmarkSettings.mode,
         },
         {
@@ -3906,6 +3952,7 @@ export async function runControlCenterTui(opts?: {
       const saveReport = vals.saveReport !== "no";
 
       state.benchmarkSettings = {
+        ...state.benchmarkSettings,
         preset,
         mode,
         profile,
@@ -3914,6 +3961,48 @@ export async function runControlCenterTui(opts?: {
         saveReport,
       };
       state.modal = null;
+      if (mode === "model-compare") {
+        let cfg: RouterConfig;
+        try {
+          cfg = validateRawConfig(state.rawConfig, buildEffectiveEnv(state));
+        } catch (err) {
+          setToast("error", err instanceof Error ? err.message : String(err), 6500);
+          draw();
+          return;
+        }
+        const candidates = resolveCompareModels(cfg);
+        const savedSet = new Set(state.benchmarkSettings.compareModels ?? []);
+        const defaultSet = new Set(
+          candidates.slice(0, 4).map((c) => formatCandidateKey(c)),
+        );
+        const items: Array<{ label: string; hint?: string; value: string; checked: boolean }> =
+          candidates.map((c) => {
+            const key = formatCandidateKey(c);
+            const checked = savedSet.size > 0 ? savedSet.has(key) : defaultSet.has(key);
+            return {
+              label: key,
+              hint: cfg.providers[c.provider]?.type ?? "provider",
+              value: key,
+              checked,
+            };
+          });
+        for (const extra of state.benchmarkSettings.compareModels ?? []) {
+          if (!items.some((i) => i.value === extra)) {
+            items.push({ label: extra, hint: "custom", value: extra, checked: true });
+          }
+        }
+        state.modal = {
+          kind: "checklist",
+          id: "benchmark-model-compare-select",
+          title: "Head-to-Head Model Selection",
+          subtitle: "Toggle models to compare (Space), [a] add provider/model, Enter to run:",
+          items,
+          selectedIndex: 0,
+          allowAddCustom: true,
+        };
+        draw();
+        return;
+      }
       startBenchmarkJob(state.benchmarkSettings);
       return;
     }
@@ -4153,6 +4242,24 @@ export async function runControlCenterTui(opts?: {
   ) => {
     state.modal = null;
 
+    if (modal.kind === "checklist" && modal.id === "benchmark-model-compare-select") {
+      const checked = modal.items.filter((i) => i.checked).map((i) => i.value);
+      pausedChecklistModal = null;
+      if (checked.length === 0) {
+        setToast("warn", "Select at least 1 model for head-to-head benchmark.");
+        state.modal = modal;
+        draw();
+        return;
+      }
+      state.benchmarkSettings = {
+        ...state.benchmarkSettings,
+        mode: "model-compare",
+        compareModels: checked,
+      };
+      startBenchmarkJob(state.benchmarkSettings);
+      return;
+    }
+
     if (modal.kind === "checklist" && modal.id === "wizard-model-checklist") {
       const checked = modal.items.filter((i) => i.checked).map((i) => i.value);
       const kind = modal.meta?.kind;
@@ -4184,14 +4291,27 @@ export async function runControlCenterTui(opts?: {
       const targetChecklist = pausedChecklistModal;
       pausedChecklistModal = null;
       if (targetChecklist) {
-        if (customId && !targetChecklist.items.some((i) => i.value === customId)) {
-          targetChecklist.items.push({
-            label: customId,
-            hint: "custom",
-            value: customId,
-            checked: true,
-          });
-          targetChecklist.selectedIndex = targetChecklist.items.length - 1;
+        if (customId) {
+          let entryValue = customId;
+          if (targetChecklist.id === "benchmark-model-compare-select") {
+            const parsed = parseCandidateKey(customId);
+            if (!parsed) {
+              setToast("error", "Invalid format. Expected provider/model[@LEVEL]");
+              state.modal = targetChecklist;
+              draw();
+              return;
+            }
+            entryValue = formatCandidateKey(parsed);
+          }
+          if (!targetChecklist.items.some((i) => i.value === entryValue)) {
+            targetChecklist.items.push({
+              label: entryValue,
+              hint: "custom",
+              value: entryValue,
+              checked: true,
+            });
+            targetChecklist.selectedIndex = targetChecklist.items.length - 1;
+          }
         }
         state.modal = targetChecklist;
       }
@@ -4290,7 +4410,7 @@ export async function runControlCenterTui(opts?: {
         draw();
         return;
       }
-      const parsed = parseCandidateString(chosenValue);
+      const parsed = parseCandidateKey(chosenValue);
       if (parsed) {
         if (!parsed.thinkingLevel && doesCandidateSupportThinking(state.wizard, parsed.provider)) {
           const defaultLevels: ThinkingLevel[] = ["LOW", "LOW", "HIGH", "HIGH"];
@@ -4316,7 +4436,7 @@ export async function runControlCenterTui(opts?: {
     if (modal.id === "wizard-tier-custom" && modal.meta?.slotIdx && chosenValue) {
       const slotIdx = Number(modal.meta.slotIdx);
       const mode = modal.meta.mode === "append" ? "append" : "primary";
-      const parsed = parseCandidateString(chosenValue);
+      const parsed = parseCandidateKey(chosenValue);
       if (!parsed) {
         setToast("error", "Invalid format. Expected provider/model[@LEVEL]");
         draw();
@@ -4655,7 +4775,7 @@ export async function runControlCenterTui(opts?: {
         draw();
         return;
       }
-      const parsed = parseCandidateString(chosenValue);
+      const parsed = parseCandidateKey(chosenValue);
       if (parsed) {
         const cur = getTierCandidateList(state.rawConfig, tierKey);
         const next =
@@ -4672,7 +4792,7 @@ export async function runControlCenterTui(opts?: {
     if (modal.id === "tier-candidate-custom" && modal.meta?.tierKey && chosenValue) {
       const tierKey = modal.meta.tierKey as TierKey;
       const mode = modal.meta.mode ?? "primary";
-      const parsed = parseCandidateString(chosenValue);
+      const parsed = parseCandidateKey(chosenValue);
       if (!parsed) {
         setToast("error", "Invalid format. Expected provider/model[@LEVEL]");
         draw();
@@ -4858,8 +4978,14 @@ export async function runControlCenterTui(opts?: {
           state.modal = {
             kind: "input",
             id: "checklist-add-custom",
-            title: "Add Custom Model ID",
-            subtitle: "Enter exact model identifier to include:",
+            title:
+              modal.id === "benchmark-model-compare-select"
+                ? "Add Candidate Model"
+                : "Add Custom Model ID",
+            subtitle:
+              modal.id === "benchmark-model-compare-select"
+                ? "Format: provider/model or provider/model@HIGH"
+                : "Enter exact model identifier to include:",
             value: "",
           };
           draw();
@@ -4942,13 +5068,43 @@ export async function runControlCenterTui(opts?: {
           draw();
           return;
         }
+        const { cols, rows } = screen.getSize();
+        const safeCols = Math.max(60, cols);
+        const safeRows = Math.max(18, rows);
+        const cap = Math.max(5, safeRows - 9);
+        const maxScroll = Math.max(
+          0,
+          getWrappedInfoModalLines(modal.lines, safeCols).length - cap,
+        );
+        const curScroll = Math.max(0, Math.min(modal.scroll ?? 0, maxScroll));
+        const pageStep = Math.max(1, cap - 2);
         if (key.name === "up" || key.char === "k") {
-          modal.scroll = Math.max(0, (modal.scroll ?? 0) - 1);
+          modal.scroll = Math.max(0, curScroll - 1);
           draw();
           return;
         }
         if (key.name === "down" || key.char === "j") {
-          modal.scroll = (modal.scroll ?? 0) + 1;
+          modal.scroll = Math.min(maxScroll, curScroll + 1);
+          draw();
+          return;
+        }
+        if (key.name === "pageup") {
+          modal.scroll = Math.max(0, curScroll - pageStep);
+          draw();
+          return;
+        }
+        if (key.name === "pagedown") {
+          modal.scroll = Math.min(maxScroll, curScroll + pageStep);
+          draw();
+          return;
+        }
+        if (key.name === "home") {
+          modal.scroll = 0;
+          draw();
+          return;
+        }
+        if (key.name === "end") {
+          modal.scroll = maxScroll;
           draw();
         }
         return;

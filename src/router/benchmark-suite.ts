@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { estimateCostUsd } from "../config/loader.js";
+import {
+  estimateCostUsd,
+  resolveModelPricing,
+  type PricingSource,
+} from "../config/loader.js";
 import type { RouterConfig } from "../config/schema.js";
 import { parseOpenAIRequest } from "../protocols/openai.js";
 import {
@@ -36,7 +40,11 @@ import { runCandidatePreflight, type PreflightSummary } from "./preflight.js";
 import { tierRank } from "./session-store.js";
 
 export type BenchmarkPreset = "fast" | "balanced" | "complete";
-export type BenchmarkEvalMode = "router-only" | "ab-compare" | "routing-only";
+export type BenchmarkEvalMode =
+  | "router-only"
+  | "ab-compare"
+  | "routing-only"
+  | "model-compare";
 export type BenchmarkDomain =
   | "factual"
   | "json"
@@ -60,8 +68,21 @@ export interface BenchmarkTask {
 }
 
 export interface BenchmarkProgressEvent {
-  phase: "preflight" | "routing" | "router-arm" | "light-arm" | "smart-arm" | "summarize";
-  arm?: "decision-router" | "light-only" | "smart-only";
+  phase:
+    | "preflight"
+    | "routing"
+    | "router-arm"
+    | "light-arm"
+    | "medium-arm"
+    | "smart-arm"
+    | "model-arm"
+    | "summarize";
+  arm?:
+    | "decision-router"
+    | "light-only"
+    | "medium-only"
+    | "smart-only"
+    | "model";
   taskId?: string;
   band?: BaseTier;
   completed: number;
@@ -85,13 +106,52 @@ export interface RunBenchmarkSuiteOptions {
   skipPreflight?: boolean;
   maxRecoveryPasses?: number;
   recoveryDelayMs?: number;
+  /** Optional explicit candidate list for `model-compare` head-to-head mode. */
+  compareModels?: CandidateRef[];
   signal?: AbortSignal;
   onProgress?: (ev: BenchmarkProgressEvent) => void;
 }
 
+export interface BenchmarkBandSummary {
+  passed: number;
+  total: number;
+  valid: number;
+  infraErrors: number;
+  taskFailures: number;
+  accuracyPct: number | null;
+  effectiveAccuracyPct: number;
+  avgLatencyMs: number;
+  p50LatencyMs: number;
+  p95LatencyMs: number;
+  totalCostUsd: number;
+  avgCostUsd: number;
+  p50CostUsd: number;
+}
+
+export interface ModelArmBreakdown {
+  model: string;
+  tasks: number;
+  validTasks: number;
+  passed: number;
+  infraErrors: number;
+  accuracyPct: number | null;
+  avgLatencyMs: number;
+  p50LatencyMs: number;
+  totalCostUsd: number;
+  p50CostUsd: number;
+  failovers: number;
+  tokens: {
+    input: number;
+    cachedInput: number;
+    output: number;
+    thinking: number;
+  };
+}
+
 export interface BenchmarkArmSummary {
-  arm: "decision-router" | "light-only" | "smart-only";
+  arm: "decision-router" | "light-only" | "medium-only" | "smart-only" | "model";
   label: string;
+  modelKey?: string;
   total: number;
   completed: number;
   validTasks: number;
@@ -100,36 +160,144 @@ export interface BenchmarkArmSummary {
   taskFailures: number;
   errors: number;
   retries?: number;
+  failovers: number;
   accuracyPct: number | null;
+  effectiveAccuracyPct: number;
   avgLatencyMs: number;
   p50LatencyMs: number;
   p95LatencyMs: number;
+  maxLatencyMs: number;
   estimatedCostUsd: number;
+  avgCostPerTaskUsd: number;
+  p50CostPerTaskUsd: number;
+  costPerPassedTaskUsd: number | null;
+  pricingFallbackCount: number;
+  pricingSources: Record<string, number>;
+  tokens: {
+    input: number;
+    cachedInput: number;
+    output: number;
+    thinking: number;
+  };
+  latencyBreakdownMs: {
+    decisionAvgMs: number;
+    upstreamAvgMs: number;
+    retryOverheadAvgMs: number;
+  };
   selfHandledCount: number;
   escalatedCount: number;
   tierCounts: Record<string, number>;
-  byBand: Record<
-    BaseTier,
-    {
-      passed: number;
-      total: number;
-      valid: number;
-      infraErrors: number;
-      taskFailures: number;
-    }
-  >;
+  byModel: Record<string, ModelArmBreakdown>;
+  byBand: Record<BaseTier, BenchmarkBandSummary>;
+}
+
+export interface ArmPairComparison {
+  baselineArm: string;
+  baselineLabel: string;
+  matchedTasks: number;
+  matchedBands: Record<BaseTier, number>;
+  routerAccPct: number | null;
+  baselineAccPct: number | null;
+  accuracyDeltaPct: number | null;
+  accuracyRetentionPct: number | null;
+  routerWins: number;
+  baselineWins: number;
+  avgSpeedup: number | null;
+  p50Speedup: number | null;
+  costSavingsPct: number | null;
+  routerMatchedCostUsd: number;
+  baselineMatchedCostUsd: number;
+}
+
+export interface TheoreticalRouterSummary {
+  oracle?: {
+    evaluatedTasks: number;
+    passed: number;
+    accuracyPct: number | null;
+    avgLatencyMs: number;
+    p50LatencyMs: number;
+    totalCostUsd: number;
+    avgCostPerTaskUsd: number;
+    p50CostPerTaskUsd: number;
+    modelMix: Record<string, number>;
+    byBand: Record<
+      BaseTier,
+      {
+        passed: number;
+        total: number;
+        p50LatencyMs: number;
+        p50CostUsd: number;
+        totalCostUsd: number;
+      }
+    >;
+    costSavingsCapturePct?: number | null;
+  };
+  idealTier?: {
+    evaluatedTasks: number;
+    passed: number;
+    accuracyPct: number | null;
+    avgLatencyMs: number;
+    p50LatencyMs: number;
+    totalCostUsd: number;
+    avgCostPerTaskUsd: number;
+    p50CostPerTaskUsd: number;
+  };
+  decisionOverhead: {
+    classifierProvider: string;
+    classifierModel: string;
+    classifiedCalls: number;
+    heuristicFallbacks: number;
+    estimatedCostUsd: number;
+    avgDecisionMs: number;
+    p50DecisionMs: number;
+  };
+}
+
+export interface HeadToHeadPairwise {
+  modelA: string;
+  modelB: string;
+  sharedValid: number;
+  aWins: number;
+  bWins: number;
+  bothPass: number;
+  bothFail: number;
+  p50SpeedupAvsB: number | null;
+  costRatioAvsB: number | null;
+}
+
+export interface HeadToHeadSummary {
+  modelsCompared: number;
+  leaderboard: Array<{
+    rank: number;
+    modelKey: string;
+    label: string;
+    accuracyPct: number | null;
+    effectiveAccuracyPct: number;
+    p50LatencyMs: number;
+    avgLatencyMs: number;
+    totalCostUsd: number;
+    avgCostPerTaskUsd: number;
+    p50CostPerTaskUsd: number;
+    costPerPassedTaskUsd: number | null;
+    badges: string[];
+  }>;
+  pairwise: HeadToHeadPairwise[];
 }
 
 export interface RoutingAuditSummary {
   total: number;
   exactMatches: number;
+  initialExactMatches: number;
   exactMatchPct: number;
   underRouted: number;
   underRoutedPct: number;
   overRouted: number;
   avgDecisionMs: number;
+  p50DecisionMs: number;
   p95DecisionMs: number;
   sourceCounts: Record<string, number>;
+  confusionMatrix: Record<BaseTier, Record<string, number>>;
+  classifierLastError?: string;
 }
 
 export interface BenchmarkFailureSample {
@@ -138,9 +306,44 @@ export interface BenchmarkFailureSample {
   taskId: string;
   band: BaseTier;
   model: string;
+  routedTier?: string;
   attempts?: number;
   error?: string;
+  actualSnippet?: string;
   expectedHint: string;
+}
+
+export interface ArmTaskRecord {
+  taskId: string;
+  band: BaseTier;
+  passed: boolean;
+  attempts?: number;
+  failovers?: number;
+  error?: string;
+  actualSnippet?: string;
+  latencyMs: number;
+  upstreamMs: number;
+  retryOverheadMs: number;
+  costUsd: number;
+  pricingSource?: PricingSource;
+  tokens: {
+    input: number;
+    cachedInput: number;
+    output: number;
+    thinking: number;
+  };
+  tier: string;
+  initialTier?: string;
+  model: string;
+  initialModel?: string;
+  selfHandled: boolean;
+  escalated: boolean;
+  expectedHint: string;
+  decisionMs: number;
+  decisionSource: string;
+  initialSource?: string;
+  minRequiredTier: BaseTier;
+  idealTier: BaseTier;
 }
 
 export interface BenchmarkSuiteReport {
@@ -155,23 +358,42 @@ export interface BenchmarkSuiteReport {
   cancelled: boolean;
   infraAbort?: boolean;
   abortedReason?: string;
+  runMeta?: {
+    concurrency: number;
+    classifierProvider: string;
+    classifierTimeoutMs: number;
+    tierModels: Record<BaseTier, string>;
+    warnings: string[];
+  };
   preflight?: PreflightSummary;
   routingAudit?: RoutingAuditSummary;
   arms: {
     decisionRouter?: BenchmarkArmSummary;
     lightOnly?: BenchmarkArmSummary;
+    mediumOnly?: BenchmarkArmSummary;
     smartOnly?: BenchmarkArmSummary;
+    models?: BenchmarkArmSummary[];
   };
   comparisons?: {
     valid: boolean;
     note?: string;
     matchedTasksVsLight?: number;
+    matchedTasksVsMedium?: number;
     matchedTasksVsSmart?: number;
     accuracyDeltaVsLightPct?: number | null;
+    accuracyDeltaVsMediumPct?: number | null;
     accuracyRetentionVsSmartPct?: number | null;
+    speedupVsMedium?: number | null;
     speedupVsSmart?: number | null;
+    costSavingsVsMediumPct?: number | null;
     costSavingsVsSmartPct?: number | null;
+    vsLight?: ArmPairComparison;
+    vsMedium?: ArmPairComparison;
+    vsSmart?: ArmPairComparison;
   };
+  theoreticalRouter?: TheoreticalRouterSummary;
+  headToHead?: HeadToHeadSummary;
+  taskRecords?: Record<string, ArmTaskRecord[]>;
   failures: BenchmarkFailureSample[];
 }
 
@@ -365,29 +587,118 @@ export const BENCHMARK_TASKS: BenchmarkTask[] = [
 const BANDS: BaseTier[] = ["trivial", "standard", "complex", "frontier"];
 
 /**
- * Selects a stratified subset of benchmark tasks for the chosen speed preset:
+ * Selects a stratified round-robin subset of benchmark tasks across all 4 difficulty bands
+ * so quota exhaustion cannot selectively drop only the hardest bands:
  * - `fast`: 8 tasks (2 per band)
  * - `balanced`: 16 tasks (4 per band)
  * - `complete`: all 32 tasks (8 per band)
  */
 export function selectBenchmarkTasks(preset: BenchmarkPreset): BenchmarkTask[] {
   const perBand = preset === "fast" ? 2 : preset === "balanced" ? 4 : 8;
+  const byBand = BANDS.map((band) =>
+    BENCHMARK_TASKS.filter((t) => t.band === band).slice(0, perBand),
+  );
   const out: BenchmarkTask[] = [];
-  for (const band of BANDS) {
-    const group = BENCHMARK_TASKS.filter((t) => t.band === band);
-    out.push(...group.slice(0, perBand));
+  for (let i = 0; i < perBand; i++) {
+    for (const group of byBand) {
+      if (group[i]) out.push(group[i]);
+    }
   }
   return out;
 }
 
-function percentile(values: number[], pct: number): number {
+function percentile(values: number[], pct: number, decimals = 1): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
+  if (pct === 50) {
+    const mid = Math.floor(sorted.length / 2);
+    const val =
+      sorted.length % 2 === 1
+        ? sorted[mid]
+        : (sorted[mid - 1] + sorted[mid]) / 2;
+    return Number(val.toFixed(decimals));
+  }
   const idx = Math.min(
     sorted.length - 1,
     Math.max(0, Math.ceil((pct / 100) * sorted.length) - 1),
   );
-  return Number(sorted[idx].toFixed(1));
+  return Number(sorted[idx].toFixed(decimals));
+}
+
+function isSingleProfileAcpProvider(
+  config: RouterConfig,
+  providerName: string,
+): boolean {
+  const p = config.providers[providerName];
+  if (!p || p.type !== "acp") return false;
+  if (p.acpCommand) return (p.acpProfiles?.length ?? 0) <= 1;
+  return (p.acpProfiles?.length ?? 0) === 1;
+}
+
+/**
+ * Parses `provider/model` or `provider/model@THINKING` into a `CandidateRef`.
+ */
+export function parseCandidateKey(raw: string): CandidateRef | null {
+  const trimmed = raw.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0 || slash === trimmed.length - 1) return null;
+  const provider = trimmed.slice(0, slash).trim();
+  const rest = trimmed.slice(slash + 1).trim();
+  const at = rest.lastIndexOf("@");
+  if (at > 0) {
+    const lvl = rest.slice(at + 1).toUpperCase();
+    if (
+      lvl === "MINIMAL" ||
+      lvl === "LOW" ||
+      lvl === "MEDIUM" ||
+      lvl === "HIGH" ||
+      lvl === "XHIGH"
+    ) {
+      return {
+        provider,
+        model: rest.slice(0, at),
+        thinkingLevel: lvl,
+      };
+    }
+  }
+  return { provider, model: rest };
+}
+
+/**
+ * Resolves deduplicated candidate models for `model-compare` head-to-head benchmarking.
+ * Uses `explicitModels` when provided; otherwise collects unique tier candidates followed by
+ * configured provider models.
+ */
+export function resolveCompareModels(
+  config: RouterConfig,
+  explicitModels?: CandidateRef[],
+): CandidateRef[] {
+  const seen = new Set<string>();
+  const out: CandidateRef[] = [];
+  const pushUnique = (cand: CandidateRef | undefined) => {
+    if (!cand || !config.providers[cand.provider]) return;
+    const key = formatCandidateKey(cand);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(cand);
+  };
+
+  if (explicitModels && explicitModels.length > 0) {
+    for (const cand of explicitModels) pushUnique(cand);
+    return out;
+  }
+
+  for (const band of BANDS) {
+    for (const cand of config.tiers[band]) {
+      pushUnique(cand);
+    }
+  }
+  for (const [providerId, pCfg] of Object.entries(config.providers)) {
+    for (const modelId of Object.keys(pCfg.models)) {
+      pushUnique({ provider: providerId, model: modelId });
+    }
+  }
+  return out;
 }
 
 function effectiveRank(tier: RoutingTier): number {
@@ -429,6 +740,7 @@ async function readResultTextAndUsage(
   let inputTokens = 0;
   let outputTokens = 0;
   let cachedInputTokens = 0;
+  let thinkingTokens = 0;
   for await (const ev of result.stream) {
     if (signal?.aborted) break;
     if (ev.type === "error") {
@@ -450,31 +762,20 @@ async function readResultTextAndUsage(
       if (ev.usage.cachedInputTokens !== undefined) {
         cachedInputTokens = ev.usage.cachedInputTokens;
       }
+      if (ev.usage.thinkingTokens !== undefined) {
+        thinkingTokens = ev.usage.thinkingTokens;
+      }
     }
   }
   return {
     text: chunks.join(""),
-    usage: { inputTokens, outputTokens, cachedInputTokens },
+    usage: {
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      ...(thinkingTokens > 0 ? { thinkingTokens } : {}),
+    },
   };
-}
-
-interface ArmTaskRecord {
-  taskId: string;
-  band: BaseTier;
-  passed: boolean;
-  attempts?: number;
-  error?: string;
-  latencyMs: number;
-  costUsd: number;
-  tier: string;
-  model: string;
-  selfHandled: boolean;
-  escalated: boolean;
-  expectedHint: string;
-  decisionMs: number;
-  decisionSource: string;
-  minRequiredTier: BaseTier;
-  idealTier: BaseTier;
 }
 
 function isPermanentQuotaOrAuthError(message: string | undefined): boolean {
@@ -496,15 +797,9 @@ function shouldRetryBenchmarkError(err: unknown, attempt: number): boolean {
 function compareArmsOnMatchedTasks(
   drRecords: ArmTaskRecord[],
   baseRecords: ArmTaskRecord[],
-): {
-  matchedCount: number;
-  drAcc: number | null;
-  baseAcc: number | null;
-  drAvgLatencyMs: number;
-  baseAvgLatencyMs: number;
-  drCostUsd: number;
-  baseCostUsd: number;
-} {
+  baselineArm: string,
+  baselineLabel: string,
+): ArmPairComparison {
   const baseValidByTask = new Map<string, ArmTaskRecord>();
   for (const r of baseRecords) {
     if (!r.error) {
@@ -513,41 +808,80 @@ function compareArmsOnMatchedTasks(
   }
   const matchedDr: ArmTaskRecord[] = [];
   const matchedBase: ArmTaskRecord[] = [];
+  const matchedBands: Record<BaseTier, number> = {
+    trivial: 0,
+    standard: 0,
+    complex: 0,
+    frontier: 0,
+  };
+  let routerWins = 0;
+  let baselineWins = 0;
   for (const r of drRecords) {
     if (!r.error) {
       const b = baseValidByTask.get(r.taskId);
       if (b) {
         matchedDr.push(r);
         matchedBase.push(b);
+        matchedBands[r.band] += 1;
+        if (r.passed && !b.passed) routerWins += 1;
+        else if (!r.passed && b.passed) baselineWins += 1;
       }
     }
   }
   const count = matchedDr.length;
   if (count === 0) {
     return {
-      matchedCount: 0,
-      drAcc: null,
-      baseAcc: null,
-      drAvgLatencyMs: 0,
-      baseAvgLatencyMs: 0,
-      drCostUsd: 0,
-      baseCostUsd: 0,
+      baselineArm,
+      baselineLabel,
+      matchedTasks: 0,
+      matchedBands,
+      routerAccPct: null,
+      baselineAccPct: null,
+      accuracyDeltaPct: null,
+      accuracyRetentionPct: null,
+      routerWins: 0,
+      baselineWins: 0,
+      avgSpeedup: null,
+      p50Speedup: null,
+      costSavingsPct: null,
+      routerMatchedCostUsd: 0,
+      baselineMatchedCostUsd: 0,
     };
   }
   const drPassed = matchedDr.filter((r) => r.passed).length;
   const basePassed = matchedBase.filter((r) => r.passed).length;
-  const drLat = matchedDr.reduce((a, r) => a + r.latencyMs, 0) / count;
-  const baseLat = matchedBase.reduce((a, r) => a + r.latencyMs, 0) / count;
+  const drAvgLat = matchedDr.reduce((a, r) => a + r.latencyMs, 0) / count;
+  const baseAvgLat = matchedBase.reduce((a, r) => a + r.latencyMs, 0) / count;
+  const drP50Lat = percentile(
+    matchedDr.map((r) => r.latencyMs),
+    50,
+  );
+  const baseP50Lat = percentile(
+    matchedBase.map((r) => r.latencyMs),
+    50,
+  );
   const drCost = matchedDr.reduce((a, r) => a + r.costUsd, 0);
   const baseCost = matchedBase.reduce((a, r) => a + r.costUsd, 0);
   return {
-    matchedCount: count,
-    drAcc: Number(((drPassed / count) * 100).toFixed(1)),
-    baseAcc: Number(((basePassed / count) * 100).toFixed(1)),
-    drAvgLatencyMs: Number(drLat.toFixed(1)),
-    baseAvgLatencyMs: Number(baseLat.toFixed(1)),
-    drCostUsd: Number(drCost.toFixed(6)),
-    baseCostUsd: Number(baseCost.toFixed(6)),
+    baselineArm,
+    baselineLabel,
+    matchedTasks: count,
+    matchedBands,
+    routerAccPct: Number(((drPassed / count) * 100).toFixed(1)),
+    baselineAccPct: Number(((basePassed / count) * 100).toFixed(1)),
+    accuracyDeltaPct: Number((((drPassed - basePassed) / count) * 100).toFixed(1)),
+    accuracyRetentionPct:
+      basePassed > 0 ? Number(((drPassed / basePassed) * 100).toFixed(1)) : null,
+    routerWins,
+    baselineWins,
+    avgSpeedup: drAvgLat > 0 ? Number((baseAvgLat / drAvgLat).toFixed(2)) : null,
+    p50Speedup: drP50Lat > 0 ? Number((baseP50Lat / drP50Lat).toFixed(2)) : null,
+    costSavingsPct:
+      baseCost > 0
+        ? Number((((baseCost - drCost) / baseCost) * 100).toFixed(1))
+        : null,
+    routerMatchedCostUsd: Number(drCost.toFixed(6)),
+    baselineMatchedCostUsd: Number(baseCost.toFixed(6)),
   };
 }
 
@@ -555,8 +889,9 @@ function summarizeArm(
   arm: BenchmarkArmSummary["arm"],
   label: string,
   records: ArmTaskRecord[],
+  modelKey?: string,
 ): BenchmarkArmSummary {
-  const byBand: Record<
+  const bandAccum: Record<
     BaseTier,
     {
       passed: number;
@@ -564,42 +899,118 @@ function summarizeArm(
       valid: number;
       infraErrors: number;
       taskFailures: number;
+      latencies: number[];
+      costs: number[];
+      totalCostUsd: number;
     }
   > = {
-    trivial: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0 },
-    standard: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0 },
-    complex: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0 },
-    frontier: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0 },
+    trivial: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0, latencies: [], costs: [], totalCostUsd: 0 },
+    standard: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0, latencies: [], costs: [], totalCostUsd: 0 },
+    complex: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0, latencies: [], costs: [], totalCostUsd: 0 },
+    frontier: { passed: 0, total: 0, valid: 0, infraErrors: 0, taskFailures: 0, latencies: [], costs: [], totalCostUsd: 0 },
   };
+  const modelAccum = new Map<
+    string,
+    {
+      tasks: number;
+      validTasks: number;
+      passed: number;
+      infraErrors: number;
+      latencies: number[];
+      costs: number[];
+      totalCostUsd: number;
+      failovers: number;
+      tokens: { input: number; cachedInput: number; output: number; thinking: number };
+    }
+  >();
+
   const tierCounts: Record<string, number> = {};
+  const pricingSources: Record<string, number> = {};
   const validLatencies: number[] = [];
   const allLatencies: number[] = [];
+  const validCosts: number[] = [];
+  const allCosts: number[] = [];
   let passed = 0;
   let infraErrors = 0;
   let taskFailures = 0;
   let validTasks = 0;
   let estimatedCostUsd = 0;
+  let pricingFallbackCount = 0;
   let selfHandledCount = 0;
   let escalatedCount = 0;
   let retries = 0;
+  let failovers = 0;
+  let decisionLatSum = 0;
+  let upstreamLatSum = 0;
+  let retryOverheadSum = 0;
+  const tokens = { input: 0, cachedInput: 0, output: 0, thinking: 0 };
 
   for (const r of records) {
-    byBand[r.band].total += 1;
+    const ba = bandAccum[r.band];
+    ba.total += 1;
     allLatencies.push(r.latencyMs);
+    allCosts.push(r.costUsd);
+    ba.totalCostUsd += r.costUsd;
     retries += Math.max(0, (r.attempts ?? 1) - 1);
+    failovers += r.failovers ?? 0;
+
+    let ma = modelAccum.get(r.model);
+    if (!ma) {
+      ma = {
+        tasks: 0,
+        validTasks: 0,
+        passed: 0,
+        infraErrors: 0,
+        latencies: [],
+        costs: [],
+        totalCostUsd: 0,
+        failovers: 0,
+        tokens: { input: 0, cachedInput: 0, output: 0, thinking: 0 },
+      };
+      modelAccum.set(r.model, ma);
+    }
+    ma.tasks += 1;
+    ma.totalCostUsd += r.costUsd;
+    ma.failovers += r.failovers ?? 0;
+    ma.tokens.input += r.tokens.input;
+    ma.tokens.cachedInput += r.tokens.cachedInput;
+    ma.tokens.output += r.tokens.output;
+    ma.tokens.thinking += r.tokens.thinking;
+
+    tokens.input += r.tokens.input;
+    tokens.cachedInput += r.tokens.cachedInput;
+    tokens.output += r.tokens.output;
+    tokens.thinking += r.tokens.thinking;
+
+    if (r.pricingSource) {
+      pricingSources[r.pricingSource] = (pricingSources[r.pricingSource] ?? 0) + 1;
+      if (r.pricingSource === "fallback_default") pricingFallbackCount += 1;
+    }
+
     if (r.error) {
       infraErrors += 1;
-      byBand[r.band].infraErrors += 1;
+      ba.infraErrors += 1;
+      ma.infraErrors += 1;
     } else {
       validTasks += 1;
-      byBand[r.band].valid += 1;
+      ba.valid += 1;
+      ma.validTasks += 1;
       validLatencies.push(r.latencyMs);
+      validCosts.push(r.costUsd);
+      ba.latencies.push(r.latencyMs);
+      ba.costs.push(r.costUsd);
+      ma.latencies.push(r.latencyMs);
+      ma.costs.push(r.costUsd);
+      decisionLatSum += r.decisionMs;
+      upstreamLatSum += r.upstreamMs;
+      retryOverheadSum += r.retryOverheadMs;
       if (r.passed) {
         passed += 1;
-        byBand[r.band].passed += 1;
+        ba.passed += 1;
+        ma.passed += 1;
       } else {
         taskFailures += 1;
-        byBand[r.band].taskFailures += 1;
+        ba.taskFailures += 1;
       }
     }
     if (r.selfHandled) selfHandledCount += 1;
@@ -610,14 +1021,77 @@ function summarizeArm(
 
   const completed = records.length;
   const latPool = validTasks > 0 ? validLatencies : allLatencies;
+  const costPool = validTasks > 0 ? validCosts : allCosts;
   const avgLatencyMs =
     latPool.length > 0
       ? Number((latPool.reduce((a, b) => a + b, 0) / latPool.length).toFixed(1))
       : 0;
+  const maxLatencyMs =
+    latPool.length > 0 ? Number(Math.max(...latPool).toFixed(1)) : 0;
+  const avgCostPerTaskUsd =
+    completed > 0 ? Number((estimatedCostUsd / completed).toFixed(6)) : 0;
+  const denom = Math.max(1, validTasks);
+
+  const byBand = {} as Record<BaseTier, BenchmarkBandSummary>;
+  for (const band of BANDS) {
+    const ba = bandAccum[band];
+    const bLat = ba.latencies;
+    const bCost = ba.costs;
+    byBand[band] = {
+      passed: ba.passed,
+      total: ba.total,
+      valid: ba.valid,
+      infraErrors: ba.infraErrors,
+      taskFailures: ba.taskFailures,
+      accuracyPct:
+        ba.valid > 0 ? Number(((ba.passed / ba.valid) * 100).toFixed(1)) : null,
+      effectiveAccuracyPct:
+        ba.total > 0 ? Number(((ba.passed / ba.total) * 100).toFixed(1)) : 0,
+      avgLatencyMs:
+        bLat.length > 0
+          ? Number((bLat.reduce((a, b) => a + b, 0) / bLat.length).toFixed(1))
+          : 0,
+      p50LatencyMs: percentile(bLat, 50),
+      p95LatencyMs: percentile(bLat, 95),
+      totalCostUsd: Number(ba.totalCostUsd.toFixed(6)),
+      avgCostUsd:
+        ba.total > 0 ? Number((ba.totalCostUsd / ba.total).toFixed(6)) : 0,
+      p50CostUsd: percentile(bCost, 50, 6),
+    };
+  }
+
+  const byModel: Record<string, ModelArmBreakdown> = {};
+  for (const [mKey, ma] of modelAccum.entries()) {
+    byModel[mKey] = {
+      model: mKey,
+      tasks: ma.tasks,
+      validTasks: ma.validTasks,
+      passed: ma.passed,
+      infraErrors: ma.infraErrors,
+      accuracyPct:
+        ma.validTasks > 0
+          ? Number(((ma.passed / ma.validTasks) * 100).toFixed(1))
+          : null,
+      avgLatencyMs:
+        ma.latencies.length > 0
+          ? Number(
+              (ma.latencies.reduce((a, b) => a + b, 0) / ma.latencies.length).toFixed(
+                1,
+              ),
+            )
+          : 0,
+      p50LatencyMs: percentile(ma.latencies, 50),
+      totalCostUsd: Number(ma.totalCostUsd.toFixed(6)),
+      p50CostUsd: percentile(ma.costs, 50, 6),
+      failovers: ma.failovers,
+      tokens: ma.tokens,
+    };
+  }
 
   return {
     arm,
     label,
+    ...(modelKey ? { modelKey } : {}),
     total: completed,
     completed,
     validTasks,
@@ -626,41 +1100,76 @@ function summarizeArm(
     taskFailures,
     errors: infraErrors,
     retries,
+    failovers,
     accuracyPct:
       validTasks > 0 ? Number(((passed / validTasks) * 100).toFixed(1)) : null,
+    effectiveAccuracyPct:
+      completed > 0 ? Number(((passed / completed) * 100).toFixed(1)) : 0,
     avgLatencyMs,
     p50LatencyMs: percentile(latPool, 50),
     p95LatencyMs: percentile(latPool, 95),
+    maxLatencyMs,
     estimatedCostUsd: Number(estimatedCostUsd.toFixed(6)),
+    avgCostPerTaskUsd,
+    p50CostPerTaskUsd: percentile(costPool, 50, 6),
+    costPerPassedTaskUsd:
+      passed > 0 ? Number((estimatedCostUsd / passed).toFixed(6)) : null,
+    pricingFallbackCount,
+    pricingSources,
+    tokens,
+    latencyBreakdownMs: {
+      decisionAvgMs: validTasks > 0 ? Number((decisionLatSum / denom).toFixed(1)) : 0,
+      upstreamAvgMs: validTasks > 0 ? Number((upstreamLatSum / denom).toFixed(1)) : 0,
+      retryOverheadAvgMs:
+        validTasks > 0 ? Number((retryOverheadSum / denom).toFixed(1)) : 0,
+    },
     selfHandledCount,
     escalatedCount,
     tierCounts,
+    byModel,
     byBand,
   };
 }
 
-function summarizeRoutingAudit(records: ArmTaskRecord[]): RoutingAuditSummary {
+function summarizeRoutingAudit(
+  records: ArmTaskRecord[],
+  classifierLastError?: string,
+): RoutingAuditSummary {
   let exactMatches = 0;
+  let initialExactMatches = 0;
   let underRouted = 0;
   let overRouted = 0;
   const decLatencies: number[] = [];
   const sourceCounts: Record<string, number> = {};
+  const confusionMatrix: Record<BaseTier, Record<string, number>> = {
+    trivial: {},
+    standard: {},
+    complex: {},
+    frontier: {},
+  };
 
   for (const r of records) {
-    const tier = r.tier as RoutingTier;
-    const actualRank = effectiveRank(tier);
+    const initialTier = (r.initialTier ?? r.tier) as RoutingTier;
+    const finalTier = r.tier as RoutingTier;
+    const actualRank = effectiveRank(initialTier);
     const minRank = effectiveRank(r.minRequiredTier);
     const idealRank = effectiveRank(r.idealTier);
-    if (tier === r.idealTier) {
+    if (finalTier === r.idealTier) {
       exactMatches += 1;
+    }
+    if (initialTier === r.idealTier) {
+      initialExactMatches += 1;
     }
     if (actualRank < minRank) {
       underRouted += 1;
     } else if (actualRank > idealRank) {
       overRouted += 1;
     }
+    confusionMatrix[r.idealTier][initialTier] =
+      (confusionMatrix[r.idealTier][initialTier] ?? 0) + 1;
     decLatencies.push(r.decisionMs);
-    sourceCounts[r.decisionSource] = (sourceCounts[r.decisionSource] ?? 0) + 1;
+    const src = r.initialSource ?? r.decisionSource;
+    sourceCounts[src] = (sourceCounts[src] ?? 0) + 1;
   }
 
   const total = records.length;
@@ -672,15 +1181,349 @@ function summarizeRoutingAudit(records: ArmTaskRecord[]): RoutingAuditSummary {
   return {
     total,
     exactMatches,
+    initialExactMatches,
     exactMatchPct:
-      total > 0 ? Number(((exactMatches / total) * 100).toFixed(1)) : 0,
+      total > 0 ? Number(((initialExactMatches / total) * 100).toFixed(1)) : 0,
     underRouted,
     underRoutedPct:
       total > 0 ? Number(((underRouted / total) * 100).toFixed(1)) : 0,
     overRouted,
     avgDecisionMs,
-    p95DecisionMs: percentile(decLatencies, 95),
+    p50DecisionMs: percentile(decLatencies, 50, 2),
+    p95DecisionMs: percentile(decLatencies, 95, 2),
     sourceCounts,
+    confusionMatrix,
+    ...(classifierLastError ? { classifierLastError } : {}),
+  };
+}
+
+function buildTheoreticalRouterSummary(opts: {
+  effConfig: RouterConfig;
+  tasks: BenchmarkTask[];
+  routerRecords: ArmTaskRecord[];
+  candidateArms: Array<{ key: string; records: ArmTaskRecord[] }>;
+  lightRecords?: ArmTaskRecord[];
+  mediumRecords?: ArmTaskRecord[];
+  smartRecords?: ArmTaskRecord[];
+}): TheoreticalRouterSummary {
+  const { effConfig, tasks, routerRecords, candidateArms, lightRecords, mediumRecords, smartRecords } =
+    opts;
+
+  // 1. Classifier decision overhead
+  const clfProv = effConfig.decisionModel.provider;
+  const clfModel = effConfig.decisionModel.models[0]?.id ?? clfProv;
+  let classifiedCalls = 0;
+  let heuristicFallbacks = 0;
+  const decLatencies: number[] = [];
+  for (const r of routerRecords) {
+    decLatencies.push(r.decisionMs);
+    const src = r.initialSource ?? r.decisionSource;
+    if (src === "heuristic") heuristicFallbacks += 1;
+    else if (src !== "cache" && src !== "direct") classifiedCalls += 1;
+  }
+  const avgDec =
+    decLatencies.length > 0
+      ? Number((decLatencies.reduce((a, b) => a + b, 0) / decLatencies.length).toFixed(2))
+      : 0;
+  const clfPricing =
+    clfProv === "heuristic"
+      ? { inputPer1M: 0, outputPer1M: 0 }
+      : resolveModelPricing({ ...effConfig, providers: {} }, clfProv, clfModel).pricing;
+  const clfCallUsd =
+    (180 / 1_000_000) * clfPricing.inputPer1M +
+    (35 / 1_000_000) * clfPricing.outputPer1M;
+  const decisionCostUsd = Number((classifiedCalls * clfCallUsd).toFixed(6));
+
+  // 2. Empirical Oracle over available baseline/compared models (zero extra API calls)
+  let oracle: TheoreticalRouterSummary["oracle"];
+  if (candidateArms.length >= 2) {
+    const byArmTask = candidateArms.map((a) => ({
+      key: a.key,
+      map: new Map(a.records.filter((r) => !r.error).map((r) => [r.taskId, r])),
+    }));
+
+    const oracleLatencies: number[] = [];
+    const oracleCosts: number[] = [];
+    let oraclePassed = 0;
+    let oracleEvaluated = 0;
+    const modelMix: Record<string, number> = {};
+    const bandAcc = new Map<
+      BaseTier,
+      { passed: number; total: number; lat: number[]; cost: number[]; totalCost: number }
+    >();
+    for (const b of BANDS) {
+      bandAcc.set(b, { passed: 0, total: 0, lat: [], cost: [], totalCost: 0 });
+    }
+
+    for (const t of tasks) {
+      const candidates: Array<{ key: string; rec: ArmTaskRecord }> = [];
+      for (const arm of byArmTask) {
+        const rec = arm.map.get(t.id);
+        if (rec) candidates.push({ key: arm.key, rec });
+      }
+      if (candidates.length === 0) continue;
+      oracleEvaluated += 1;
+      const passing = candidates.filter((c) => c.rec.passed);
+      const pool = passing.length > 0 ? passing : candidates;
+      pool.sort((a, b) =>
+        a.rec.costUsd !== b.rec.costUsd
+          ? a.rec.costUsd - b.rec.costUsd
+          : a.rec.latencyMs - b.rec.latencyMs,
+      );
+      const chosen = pool[0];
+      const ba = bandAcc.get(t.band)!;
+      ba.total += 1;
+      ba.lat.push(chosen.rec.latencyMs);
+      ba.cost.push(chosen.rec.costUsd);
+      ba.totalCost += chosen.rec.costUsd;
+      oracleLatencies.push(chosen.rec.latencyMs);
+      oracleCosts.push(chosen.rec.costUsd);
+      if (chosen.rec.passed) {
+        oraclePassed += 1;
+        ba.passed += 1;
+      }
+      modelMix[chosen.key] = (modelMix[chosen.key] ?? 0) + 1;
+    }
+
+    if (oracleEvaluated > 0) {
+      const totalCost = oracleCosts.reduce((a, b) => a + b, 0);
+      const avgLat = oracleLatencies.reduce((a, b) => a + b, 0) / oracleEvaluated;
+
+      // Compute Savings Capture % vs Smart on shared tasks where Oracle, Smart, and DR all completed cleanly
+      let costSavingsCapturePct: number | null | undefined;
+      if (smartRecords && smartRecords.length > 0 && routerRecords.length > 0) {
+        const drMap = new Map(routerRecords.filter((r) => !r.error).map((r) => [r.taskId, r]));
+        const smartMap = new Map(smartRecords.filter((r) => !r.error).map((r) => [r.taskId, r]));
+        let drSum = 0;
+        let smartSum = 0;
+        let oracleSum = 0;
+        let matched = 0;
+        for (const t of tasks) {
+          const drR = drMap.get(t.id);
+          const smR = smartMap.get(t.id);
+          if (!drR || !smR) continue;
+          const validPool: ArmTaskRecord[] = [];
+          for (const arm of byArmTask) {
+            const rec = arm.map.get(t.id);
+            if (rec && rec.passed) validPool.push(rec);
+          }
+          const orR =
+            validPool.length > 0
+              ? validPool.sort((a, b) => a.costUsd - b.costUsd)[0]
+              : smR;
+          drSum += drR.costUsd;
+          smartSum += smR.costUsd;
+          oracleSum += orR.costUsd;
+          matched += 1;
+        }
+        const possibleSavings = smartSum - oracleSum;
+        if (matched > 0 && possibleSavings > 1e-9) {
+          costSavingsCapturePct = Number(
+            (((smartSum - drSum) / possibleSavings) * 100).toFixed(1),
+          );
+        } else if (matched > 0) {
+          costSavingsCapturePct = null;
+        }
+      }
+
+      const byBand = {} as NonNullable<TheoreticalRouterSummary["oracle"]>["byBand"];
+      for (const b of BANDS) {
+        const ba = bandAcc.get(b)!;
+        byBand[b] = {
+          passed: ba.passed,
+          total: ba.total,
+          p50LatencyMs: percentile(ba.lat, 50),
+          p50CostUsd: percentile(ba.cost, 50, 6),
+          totalCostUsd: Number(ba.totalCost.toFixed(6)),
+        };
+      }
+
+      oracle = {
+        evaluatedTasks: oracleEvaluated,
+        passed: oraclePassed,
+        accuracyPct: Number(((oraclePassed / oracleEvaluated) * 100).toFixed(1)),
+        avgLatencyMs: Number(avgLat.toFixed(1)),
+        p50LatencyMs: percentile(oracleLatencies, 50),
+        totalCostUsd: Number(totalCost.toFixed(6)),
+        avgCostPerTaskUsd: Number((totalCost / oracleEvaluated).toFixed(6)),
+        p50CostPerTaskUsd: percentile(oracleCosts, 50, 6),
+        modelMix,
+        byBand,
+        ...(costSavingsCapturePct !== undefined ? { costSavingsCapturePct } : {}),
+      };
+    }
+  }
+
+  // 3. Theoretical Ideal-Tier Router (ground-truth idealTier -> Light/Medium/Smart baseline, 0ms decision overhead)
+  let idealTier: TheoreticalRouterSummary["idealTier"];
+  if (lightRecords?.length || mediumRecords?.length || smartRecords?.length) {
+    const lMap = new Map((lightRecords ?? []).filter((r) => !r.error).map((r) => [r.taskId, r]));
+    const mMap = new Map((mediumRecords ?? []).filter((r) => !r.error).map((r) => [r.taskId, r]));
+    const sMap = new Map((smartRecords ?? []).filter((r) => !r.error).map((r) => [r.taskId, r]));
+    const idealLat: number[] = [];
+    const idealCost: number[] = [];
+    let idealPassed = 0;
+    let evaluated = 0;
+
+    for (const t of tasks) {
+      let rec: ArmTaskRecord | undefined;
+      if (t.idealTier === "trivial") rec = lMap.get(t.id) ?? mMap.get(t.id) ?? sMap.get(t.id);
+      else if (t.idealTier === "standard") rec = mMap.get(t.id) ?? lMap.get(t.id) ?? sMap.get(t.id);
+      else if (t.idealTier === "complex") rec = mMap.get(t.id) ?? sMap.get(t.id) ?? lMap.get(t.id);
+      else rec = sMap.get(t.id) ?? mMap.get(t.id) ?? lMap.get(t.id);
+      if (!rec) continue;
+      evaluated += 1;
+      idealLat.push(rec.latencyMs);
+      idealCost.push(rec.costUsd);
+      if (rec.passed) idealPassed += 1;
+    }
+
+    if (evaluated > 0) {
+      const totalCost = idealCost.reduce((a, b) => a + b, 0);
+      idealTier = {
+        evaluatedTasks: evaluated,
+        passed: idealPassed,
+        accuracyPct: Number(((idealPassed / evaluated) * 100).toFixed(1)),
+        avgLatencyMs: Number((idealLat.reduce((a, b) => a + b, 0) / evaluated).toFixed(1)),
+        p50LatencyMs: percentile(idealLat, 50),
+        totalCostUsd: Number(totalCost.toFixed(6)),
+        avgCostPerTaskUsd: Number((totalCost / evaluated).toFixed(6)),
+        p50CostPerTaskUsd: percentile(idealCost, 50, 6),
+      };
+    }
+  }
+
+  return {
+    ...(oracle ? { oracle } : {}),
+    ...(idealTier ? { idealTier } : {}),
+    decisionOverhead: {
+      classifierProvider: clfProv,
+      classifierModel: clfModel,
+      classifiedCalls,
+      heuristicFallbacks,
+      estimatedCostUsd: decisionCostUsd,
+      avgDecisionMs: avgDec,
+      p50DecisionMs: percentile(decLatencies, 50, 2),
+    },
+  };
+}
+
+function buildHeadToHeadSummary(
+  modelArms: Array<{ summary: BenchmarkArmSummary; records: ArmTaskRecord[] }>,
+): HeadToHeadSummary | undefined {
+  if (modelArms.length === 0) return undefined;
+
+  const sorted = [...modelArms].sort((a, b) => {
+    const effA = a.summary.effectiveAccuracyPct;
+    const effB = b.summary.effectiveAccuracyPct;
+    if (effB !== effA) return effB - effA;
+    const accA = a.summary.accuracyPct ?? -1;
+    const accB = b.summary.accuracyPct ?? -1;
+    if (accB !== accA) return accB - accA;
+    if (a.summary.p50LatencyMs !== b.summary.p50LatencyMs) {
+      return a.summary.p50LatencyMs - b.summary.p50LatencyMs;
+    }
+    return a.summary.estimatedCostUsd - b.summary.estimatedCostUsd;
+  });
+
+  const validArms = sorted.filter((m) => m.summary.validTasks > 0);
+  const maxAcc =
+    validArms.length > 0
+      ? Math.max(...validArms.map((m) => m.summary.accuracyPct ?? 0))
+      : null;
+  const minP50Lat =
+    validArms.length > 0
+      ? Math.min(...validArms.map((m) => m.summary.p50LatencyMs))
+      : null;
+  const minCost =
+    validArms.length > 0
+      ? Math.min(...validArms.map((m) => m.summary.estimatedCostUsd))
+      : null;
+  const costPerPassList = validArms
+    .map((m) => m.summary.costPerPassedTaskUsd)
+    .filter((v): v is number => v !== null);
+  const minCostPerPass =
+    costPerPassList.length > 0 ? Math.min(...costPerPassList) : null;
+
+  const leaderboard = sorted.map((item, idx) => {
+    const s = item.summary;
+    const key = s.modelKey ?? s.label;
+    const badges: string[] = [];
+    if (s.validTasks > 0) {
+      if (maxAcc !== null && s.accuracyPct === maxAcc) badges.push("Best Accuracy");
+      if (minP50Lat !== null && s.p50LatencyMs === minP50Lat) badges.push("Fastest (p50)");
+      if (minCost !== null && s.estimatedCostUsd === minCost) badges.push("Cheapest");
+      if (minCostPerPass !== null && s.costPerPassedTaskUsd === minCostPerPass) {
+        badges.push("Best $/Pass");
+      }
+    }
+    return {
+      rank: idx + 1,
+      modelKey: key,
+      label: s.label,
+      accuracyPct: s.accuracyPct,
+      effectiveAccuracyPct: s.effectiveAccuracyPct,
+      p50LatencyMs: s.p50LatencyMs,
+      avgLatencyMs: s.avgLatencyMs,
+      totalCostUsd: s.estimatedCostUsd,
+      avgCostPerTaskUsd: s.avgCostPerTaskUsd,
+      p50CostPerTaskUsd: s.p50CostPerTaskUsd,
+      costPerPassedTaskUsd: s.costPerPassedTaskUsd,
+      badges,
+    };
+  });
+
+  const pairwise: HeadToHeadPairwise[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    for (let j = i + 1; j < sorted.length; j++) {
+      const a = sorted[i];
+      const b = sorted[j];
+      const bMap = new Map(b.records.filter((r) => !r.error).map((r) => [r.taskId, r]));
+      const latA: number[] = [];
+      const latB: number[] = [];
+      let costA = 0;
+      let costB = 0;
+      let sharedValid = 0;
+      let aWins = 0;
+      let bWins = 0;
+      let bothPass = 0;
+      let bothFail = 0;
+
+      for (const ra of a.records) {
+        if (ra.error) continue;
+        const rb = bMap.get(ra.taskId);
+        if (!rb) continue;
+        sharedValid += 1;
+        latA.push(ra.latencyMs);
+        latB.push(rb.latencyMs);
+        costA += ra.costUsd;
+        costB += rb.costUsd;
+        if (ra.passed && !rb.passed) aWins += 1;
+        else if (!ra.passed && rb.passed) bWins += 1;
+        else if (ra.passed && rb.passed) bothPass += 1;
+        else bothFail += 1;
+      }
+
+      const p50A = percentile(latA, 50);
+      const p50B = percentile(latB, 50);
+      pairwise.push({
+        modelA: a.summary.modelKey ?? a.summary.label,
+        modelB: b.summary.modelKey ?? b.summary.label,
+        sharedValid,
+        aWins,
+        bWins,
+        bothPass,
+        bothFail,
+        p50SpeedupAvsB: p50A > 0 && sharedValid > 0 ? Number((p50B / p50A).toFixed(2)) : null,
+        costRatioAvsB: costB > 0 && sharedValid > 0 ? Number((costA / costB).toFixed(2)) : null,
+      });
+    }
+  }
+
+  return {
+    modelsCompared: sorted.length,
+    leaderboard,
+    pairwise,
   };
 }
 
@@ -701,7 +1544,7 @@ function cloneConfigWithClassifierToggle(
 
 /**
  * Runs the built-in stratified DecisionRouter benchmark suite with `fast`, `balanced`,
- * or `complete` presets across `router-only`, `ab-compare`, or `routing-only` modes.
+ * or `complete` presets across `router-only`, `ab-compare`, `model-compare`, or `routing-only` modes.
  * Supports non-blocking `AbortSignal` cancellation and real-time progress callbacks.
  */
 export async function runBenchmarkSuite(
@@ -721,28 +1564,97 @@ export async function runBenchmarkSuite(
           : (Object.keys(effConfig.profiles)[0] ?? "auto");
   const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 2));
   const engine = new DecisionEngine(effConfig);
+  const warnings: string[] = [];
+
+  const tierModels: Record<BaseTier, string> = {
+    trivial: effConfig.tiers.trivial[0] ? formatCandidateKey(effConfig.tiers.trivial[0]) : "-",
+    standard: effConfig.tiers.standard[0] ? formatCandidateKey(effConfig.tiers.standard[0]) : "-",
+    complex: effConfig.tiers.complex[0] ? formatCandidateKey(effConfig.tiers.complex[0]) : "-",
+    frontier: effConfig.tiers.frontier[0] ? formatCandidateKey(effConfig.tiers.frontier[0]) : "-",
+  };
 
   const ladder = resolveTierLadder(effConfig);
   const lightCand: CandidateRef | undefined =
     ladder.standardPair?.lightCand ?? ladder.highPair.lightCand ?? effConfig.tiers.trivial[0];
   const smartCand: CandidateRef | undefined =
     ladder.frontierPair?.smartCand ?? ladder.highPair.smartCand ?? effConfig.tiers.complex[0];
+  const lightKey = lightCand ? formatCandidateKey(lightCand) : "";
+  const smartKey = smartCand ? formatCandidateKey(smartCand) : "";
+  const mediumCand: CandidateRef | undefined = [
+    effConfig.tiers.standard[0],
+    effConfig.tiers.complex[0],
+  ].find((c) => {
+    if (!c || !effConfig.providers[c.provider]) return false;
+    const k = formatCandidateKey(c);
+    return k !== lightKey && k !== smartKey;
+  });
 
   const canRunLight =
     options.mode === "ab-compare" &&
     Boolean(lightCand && effConfig.providers[lightCand.provider]);
+  const canRunMedium =
+    options.mode === "ab-compare" &&
+    Boolean(mediumCand && effConfig.providers[mediumCand.provider]);
   const canRunSmart =
     options.mode === "ab-compare" &&
     Boolean(smartCand && effConfig.providers[smartCand.provider]);
+
+  const compareCandidates =
+    options.mode === "model-compare"
+      ? resolveCompareModels(effConfig, options.compareModels)
+      : [];
+
   const totalUnits =
     options.mode === "routing-only"
       ? tasks.length
-      : tasks.length * (1 + (canRunLight ? 1 : 0) + (canRunSmart ? 1 : 0));
+      : options.mode === "model-compare"
+        ? tasks.length * Math.max(1, compareCandidates.length)
+        : tasks.length *
+          (1 + (canRunLight ? 1 : 0) + (canRunMedium ? 1 : 0) + (canRunSmart ? 1 : 0));
   let globalCompleted = 0;
 
+  if (options.mode === "model-compare" && compareCandidates.length === 0) {
+    return {
+      runId: `bench-${new Date().toISOString().replace(/[:.]/g, "-")}`,
+      timestamp: new Date().toISOString(),
+      preset: options.preset,
+      mode: options.mode,
+      profile: profileName,
+      useClassifier,
+      taskCount: tasks.length,
+      elapsedMs: Number((performance.now() - startedAt).toFixed(1)),
+      cancelled: true,
+      infraAbort: true,
+      abortedReason: "No valid candidate models found for head-to-head comparison",
+      runMeta: {
+        concurrency,
+        classifierProvider: effConfig.decisionModel.provider,
+        classifierTimeoutMs: effConfig.decisionModel.timeoutMs,
+        tierModels,
+        warnings: ["No valid candidate models matched configured providers"],
+      },
+      arms: { models: [] },
+      failures: [],
+    };
+  }
+
+  const singleProfileAcpSerializedProviders = new Set<string>();
+  const singleProfileAcpRouterQueued = new Set<string>();
+  if (
+    concurrency > 1 &&
+    (options.mode === "router-only" || options.mode === "ab-compare")
+  ) {
+    for (const band of BANDS) {
+      const c = effConfig.tiers[band][0];
+      if (c && isSingleProfileAcpProvider(effConfig, c.provider)) {
+        singleProfileAcpRouterQueued.add(c.provider);
+      }
+    }
+  }
+
   const runDirectBaselineArm = async (
-    arm: "light-only" | "smart-only",
-    phase: "light-arm" | "smart-arm",
+    arm: "light-only" | "medium-only" | "smart-only" | "model",
+    phase: "light-arm" | "medium-arm" | "smart-arm" | "model-arm",
     cand: CandidateRef | undefined,
   ): Promise<ArmTaskRecord[]> => {
     if (!cand || !effConfig.providers[cand.provider]) return [];
@@ -750,10 +1662,16 @@ export async function runBenchmarkSuite(
     const adapter = getUpstreamAdapter(providerCfg.type);
     const modelKey = formatCandidateKey(cand);
     const recordsByIndex: Array<ArmTaskRecord | undefined> = new Array(tasks.length);
+    const armConcurrency = isSingleProfileAcpProvider(effConfig, cand.provider)
+      ? 1
+      : concurrency;
+    if (concurrency > 1 && armConcurrency === 1) {
+      singleProfileAcpSerializedProviders.add(cand.provider);
+    }
 
     const executeTask = async (
       task: BenchmarkTask,
-      prevAttempts: number,
+      prevRecord: ArmTaskRecord | undefined,
       isRecovery: boolean,
     ): Promise<ArmTaskRecord | null> => {
       if (options.signal?.aborted) return null;
@@ -764,8 +1682,12 @@ export async function runBenchmarkSuite(
       const t0 = performance.now();
       let passed = false;
       let error: string | undefined;
-      let costUsd = 0;
+      let actualSnippet: string | undefined;
+      let attemptCostUsd = 0;
       let attemptsInCall = 0;
+      let lastAttemptMs = 0;
+      let tokens = { input: 0, cachedInput: 0, output: 0, thinking: 0 };
+      const pricingInfo = resolveModelPricing(effConfig, cand.provider, cand.model);
       const maxRetries = isRecovery ? 1 : Math.max(1, providerCfg.maxRetries ?? 2);
       const baseDelayMs = Math.max(200, providerCfg.retryBaseDelayMs ?? 500);
       const totalBudgetMs =
@@ -778,6 +1700,7 @@ export async function runBenchmarkSuite(
         await retryWithBackoff(
           async (_attempt, remainingBudgetMs) => {
             attemptsInCall += 1;
+            const attemptStart = performance.now();
             const cfg =
               remainingBudgetMs < attemptBaseCfg.timeoutMs
                 ? { ...attemptBaseCfg, timeoutMs: Math.max(200, remainingBudgetMs) }
@@ -790,11 +1713,28 @@ export async function runBenchmarkSuite(
               readResultTextAndUsage(res, options.signal),
               options.signal,
             );
+            lastAttemptMs = Number((performance.now() - attemptStart).toFixed(1));
             passed = task.grade(text);
-            costUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
-              inputTokens: usage.inputTokens || Math.ceil(task.prompt.length / 4),
-              outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
-              cachedInputTokens: usage.cachedInputTokens ?? 0,
+            if (!passed) {
+              const norm = text.replace(/\s+/g, " ").trim();
+              actualSnippet = norm ? norm.slice(0, 80) : "(empty)";
+            } else {
+              actualSnippet = undefined;
+            }
+            const inputTok = usage.inputTokens || Math.ceil(task.prompt.length / 4);
+            const outputTok = usage.outputTokens || Math.ceil(text.length / 4);
+            const cachedTok = usage.cachedInputTokens ?? 0;
+            const thinkingTok = usage.thinkingTokens ?? 0;
+            tokens = {
+              input: inputTok,
+              cachedInput: cachedTok,
+              output: outputTok,
+              thinking: thinkingTok,
+            };
+            attemptCostUsd = estimateCostUsd(effConfig, cand.provider, cand.model, {
+              inputTokens: inputTok,
+              outputTokens: outputTok,
+              cachedInputTokens: cachedTok,
             });
           },
           {
@@ -816,16 +1756,51 @@ export async function runBenchmarkSuite(
         error = err instanceof Error ? err.message : String(err);
       }
       if (options.signal?.aborted) return null;
-      const latencyMs = Number((performance.now() - t0).toFixed(1));
+      const callWallMs = performance.now() - t0;
+      const totalLatencyMs = Number(
+        ((prevRecord?.latencyMs ?? 0) + callWallMs).toFixed(1),
+      );
+      const upstreamMs = error
+        ? 0
+        : lastAttemptMs > 0
+          ? Math.min(totalLatencyMs, lastAttemptMs)
+          : totalLatencyMs;
+      const retryOverheadMs = error
+        ? totalLatencyMs
+        : Math.max(0, Number((totalLatencyMs - upstreamMs).toFixed(1)));
+      const prevTokens = prevRecord?.tokens ?? {
+        input: 0,
+        cachedInput: 0,
+        output: 0,
+        thinking: 0,
+      };
       return {
         taskId: task.id,
         band: task.band,
         passed,
-        attempts: prevAttempts + Math.max(1, attemptsInCall),
+        attempts: (prevRecord?.attempts ?? 0) + Math.max(1, attemptsInCall),
+        failovers: 0,
         ...(error ? { error } : {}),
-        latencyMs,
-        costUsd,
-        tier: arm === "light-only" ? "standard" : "frontier",
+        ...(actualSnippet ? { actualSnippet } : {}),
+        latencyMs: totalLatencyMs,
+        upstreamMs,
+        retryOverheadMs,
+        costUsd: Number(((prevRecord?.costUsd ?? 0) + attemptCostUsd).toFixed(8)),
+        pricingSource: pricingInfo.source,
+        tokens: {
+          input: prevTokens.input + tokens.input,
+          cachedInput: prevTokens.cachedInput + tokens.cachedInput,
+          output: prevTokens.output + tokens.output,
+          thinking: prevTokens.thinking + tokens.thinking,
+        },
+        tier:
+          arm === "light-only"
+            ? "trivial"
+            : arm === "medium-only"
+              ? "standard"
+              : arm === "smart-only"
+                ? "frontier"
+                : modelKey,
         model: modelKey,
         selfHandled: false,
         escalated: false,
@@ -840,9 +1815,9 @@ export async function runBenchmarkSuite(
     const indexedTasks = tasks.map((task, idx) => ({ task, idx }));
     await runWithConcurrency(
       indexedTasks,
-      concurrency,
+      armConcurrency,
       async ({ task, idx }) => {
-        const rec = await executeTask(task, 0, false);
+        const rec = await executeTask(task, undefined, false);
         if (!rec || options.signal?.aborted) return;
         recordsByIndex[idx] = rec;
         globalCompleted += 1;
@@ -888,7 +1863,7 @@ export async function runBenchmarkSuite(
         for (const idx of failedIndices) {
           if (options.signal?.aborted) break;
           const prev = recordsByIndex[idx]!;
-          const updated = await executeTask(tasks[idx], prev.attempts ?? 1, true);
+          const updated = await executeTask(tasks[idx], prev, true);
           if (!updated || options.signal?.aborted) break;
           recordsByIndex[idx] = updated;
           options.onProgress?.({
@@ -926,17 +1901,28 @@ export async function runBenchmarkSuite(
   let routingRecords: ArmTaskRecord[] = [];
   let routerRecords: ArmTaskRecord[] = [];
   let lightRecords: ArmTaskRecord[] = [];
+  let mediumRecords: ArmTaskRecord[] = [];
   let smartRecords: ArmTaskRecord[] = [];
+  const modelArmResults: Array<{
+    cand: CandidateRef;
+    summary: BenchmarkArmSummary;
+    records: ArmTaskRecord[];
+  }> = [];
   let preflight: PreflightSummary | undefined;
 
   if (options.mode !== "routing-only" && !options.skipPreflight) {
     const preflightCands: CandidateRef[] = [];
-    for (const band of BANDS) {
-      const first = effConfig.tiers[band][0];
-      if (first) preflightCands.push(first);
+    if (options.mode === "model-compare") {
+      preflightCands.push(...compareCandidates);
+    } else {
+      for (const band of BANDS) {
+        const first = effConfig.tiers[band][0];
+        if (first) preflightCands.push(first);
+      }
+      if (canRunLight && lightCand) preflightCands.push(lightCand);
+      if (canRunMedium && mediumCand) preflightCands.push(mediumCand);
+      if (canRunSmart && smartCand) preflightCands.push(smartCand);
     }
-    if (canRunLight && lightCand) preflightCands.push(lightCand);
-    if (canRunSmart && smartCand) preflightCands.push(smartCand);
 
     if (preflightCands.length > 0 && !options.signal?.aborted) {
       preflight = await runCandidatePreflight({
@@ -978,6 +1964,13 @@ export async function runBenchmarkSuite(
           cancelled: true,
           infraAbort: true,
           abortedReason,
+          runMeta: {
+            concurrency,
+            classifierProvider: effConfig.decisionModel.provider,
+            classifierTimeoutMs: effConfig.decisionModel.timeoutMs,
+            tierModels,
+            warnings: [abortedReason],
+          },
           preflight,
           arms: {},
           failures: preflight.results.map((r) => ({
@@ -1017,7 +2010,8 @@ export async function runBenchmarkSuite(
           source = plan.decision.source;
           selfHandled = plan.decision.selfHandled;
           decisionMs = plan.decision.decisionMs;
-          passed = effectiveRank(plan.decision.tier) >= effectiveRank(task.minRequiredTier);
+          passed =
+            effectiveRank(plan.decision.tier) >= effectiveRank(task.minRequiredTier);
         } catch (err) {
           if (isAbortError(err)) return;
           error = err instanceof Error ? err.message : String(err);
@@ -1030,14 +2024,20 @@ export async function runBenchmarkSuite(
           passed,
           ...(error ? { error } : {}),
           latencyMs,
+          upstreamMs: 0,
+          retryOverheadMs: 0,
           costUsd: 0,
+          tokens: { input: 0, cachedInput: 0, output: 0, thinking: 0 },
           tier,
+          initialTier: tier,
           model,
+          initialModel: model,
           selfHandled,
           escalated: false,
           expectedHint: task.expectedHint,
           decisionMs: decisionMs || latencyMs,
           decisionSource: source,
+          initialSource: source,
           minRequiredTier: task.minRequiredTier,
           idealTier: task.idealTier,
         });
@@ -1057,13 +2057,26 @@ export async function runBenchmarkSuite(
       },
       options.signal,
     );
+  } else if (options.mode === "model-compare") {
+    for (const cand of compareCandidates) {
+      if (options.signal?.aborted) break;
+      const modelKey = formatCandidateKey(cand);
+      const recs = await runDirectBaselineArm("model", "model-arm", cand);
+      if (recs.length > 0) {
+        modelArmResults.push({
+          cand,
+          summary: summarizeArm("model", modelKey, recs, modelKey),
+          records: recs,
+        });
+      }
+    }
   } else {
     // 1. Run DecisionRouter full execution arm
     const routerRecordsByIndex: Array<ArmTaskRecord | undefined> = new Array(tasks.length);
 
     const executeRouterTask = async (
       task: BenchmarkTask,
-      prevAttempts: number,
+      prevRecord: ArmTaskRecord | undefined,
       isRecovery: boolean,
     ): Promise<ArmTaskRecord | null> => {
       if (options.signal?.aborted) return null;
@@ -1071,13 +2084,21 @@ export async function runBenchmarkSuite(
       const t0 = performance.now();
       let passed = false;
       let error: string | undefined;
-      let costUsd = 0;
-      let tier = "standard";
-      let model = "unknown";
-      let source = "heuristic";
+      let actualSnippet: string | undefined;
+      let attemptCostUsd = 0;
+      let tier = prevRecord?.tier ?? "standard";
+      let initialTier = prevRecord?.initialTier;
+      let model = prevRecord?.model ?? "unknown";
+      let initialModel = prevRecord?.initialModel;
+      let source = prevRecord?.decisionSource ?? "heuristic";
+      let initialSource = prevRecord?.initialSource;
       let selfHandled = false;
       let escalated = false;
       let decisionMs = 0;
+      let lastUpstreamMs = 0;
+      let failovers = 0;
+      let pricingSource: PricingSource | undefined;
+      let tokens = { input: 0, cachedInput: 0, output: 0, thinking: 0 };
       let attemptsInCall = 0;
       const maxOuterAttempts = isRecovery ? 1 : 2;
 
@@ -1088,10 +2109,16 @@ export async function runBenchmarkSuite(
           tier = plan.decision.tier;
           model = `${plan.decision.selectedProvider}/${plan.decision.selectedModel}${plan.decision.thinkingLevel ? `@${plan.decision.thinkingLevel}` : ""}`;
           source = plan.decision.source;
+          if (!initialTier) {
+            initialTier = tier;
+            initialModel = model;
+            initialSource = source;
+          }
           selfHandled = plan.decision.selfHandled;
           escalated = plan.decision.escalated;
           decisionMs = plan.decision.decisionMs;
 
+          const execStart = performance.now();
           const exec = await raceWithAbort(
             engine.executePlan(req, plan),
             options.signal,
@@ -1100,21 +2127,45 @@ export async function runBenchmarkSuite(
             readResultTextAndUsage(exec.result, options.signal),
             options.signal,
           );
+          lastUpstreamMs = Number((performance.now() - execStart).toFixed(1));
           passed = task.grade(text);
+          if (!passed) {
+            const norm = text.replace(/\s+/g, " ").trim();
+            actualSnippet = norm ? norm.slice(0, 80) : "(empty)";
+          } else {
+            actualSnippet = undefined;
+          }
           tier = exec.decision.tier;
           model = `${exec.decision.selectedProvider}/${exec.decision.selectedModel}${exec.decision.thinkingLevel ? `@${exec.decision.thinkingLevel}` : ""}`;
           source = exec.decision.source;
           selfHandled = exec.decision.selfHandled;
           escalated = exec.decision.escalated;
           decisionMs = exec.decision.decisionMs;
-          costUsd = estimateCostUsd(
+          failovers = exec.decision.failovers ?? 0;
+
+          const inputTok = usage.inputTokens || exec.decision.estimatedInputTokens;
+          const outputTok = usage.outputTokens || Math.ceil(text.length / 4);
+          const cachedTok = usage.cachedInputTokens ?? 0;
+          const thinkingTok = usage.thinkingTokens ?? 0;
+          tokens = {
+            input: inputTok,
+            cachedInput: cachedTok,
+            output: outputTok,
+            thinking: thinkingTok,
+          };
+          pricingSource = resolveModelPricing(
+            effConfig,
+            exec.decision.selectedProvider,
+            exec.decision.selectedModel,
+          ).source;
+          attemptCostUsd = estimateCostUsd(
             effConfig,
             exec.decision.selectedProvider,
             exec.decision.selectedModel,
             {
-              inputTokens: usage.inputTokens || exec.decision.estimatedInputTokens,
-              outputTokens: usage.outputTokens || Math.ceil(text.length / 4),
-              cachedInputTokens: usage.cachedInputTokens ?? 0,
+              inputTokens: inputTok,
+              outputTokens: outputTok,
+              cachedInputTokens: cachedTok,
             },
           );
           error = undefined;
@@ -1148,22 +2199,53 @@ export async function runBenchmarkSuite(
       }
 
       if (options.signal?.aborted) return null;
-      const latencyMs = Number((performance.now() - t0).toFixed(1));
+      const callWallMs = performance.now() - t0;
+      const totalLatencyMs = Number(
+        ((prevRecord?.latencyMs ?? 0) + callWallMs).toFixed(1),
+      );
+      const upstreamMs = error
+        ? 0
+        : lastUpstreamMs > 0
+          ? Math.min(totalLatencyMs, lastUpstreamMs)
+          : Math.max(0, totalLatencyMs - decisionMs);
+      const retryOverheadMs = error
+        ? Math.max(0, Number((totalLatencyMs - decisionMs).toFixed(1)))
+        : Math.max(0, Number((totalLatencyMs - decisionMs - upstreamMs).toFixed(1)));
+      const prevTokens = prevRecord?.tokens ?? {
+        input: 0,
+        cachedInput: 0,
+        output: 0,
+        thinking: 0,
+      };
       return {
         taskId: task.id,
         band: task.band,
         passed,
-        attempts: prevAttempts + Math.max(1, attemptsInCall),
+        attempts: (prevRecord?.attempts ?? 0) + Math.max(1, attemptsInCall),
+        failovers: (prevRecord?.failovers ?? 0) + failovers,
         ...(error ? { error } : {}),
-        latencyMs,
-        costUsd,
+        ...(actualSnippet ? { actualSnippet } : {}),
+        latencyMs: totalLatencyMs,
+        upstreamMs,
+        retryOverheadMs,
+        costUsd: Number(((prevRecord?.costUsd ?? 0) + attemptCostUsd).toFixed(8)),
+        ...(pricingSource ? { pricingSource } : {}),
+        tokens: {
+          input: prevTokens.input + tokens.input,
+          cachedInput: prevTokens.cachedInput + tokens.cachedInput,
+          output: prevTokens.output + tokens.output,
+          thinking: prevTokens.thinking + tokens.thinking,
+        },
         tier,
+        initialTier: initialTier ?? tier,
         model,
+        initialModel: initialModel ?? model,
         selfHandled,
         escalated,
         expectedHint: task.expectedHint,
         decisionMs,
         decisionSource: source,
+        initialSource: initialSource ?? source,
         minRequiredTier: task.minRequiredTier,
         idealTier: task.idealTier,
       };
@@ -1174,7 +2256,7 @@ export async function runBenchmarkSuite(
       indexedTasks,
       concurrency,
       async ({ task, idx }) => {
-        const rec = await executeRouterTask(task, 0, false);
+        const rec = await executeRouterTask(task, undefined, false);
         if (!rec || options.signal?.aborted) return;
         routerRecordsByIndex[idx] = rec;
         globalCompleted += 1;
@@ -1236,7 +2318,7 @@ export async function runBenchmarkSuite(
           if (options.signal?.aborted) break;
           const prev = routerRecordsByIndex[idx]!;
           if (permanentStoppedModels.has(prev.model)) continue;
-          const updated = await executeRouterTask(tasks[idx], prev.attempts ?? 1, true);
+          const updated = await executeRouterTask(tasks[idx], prev, true);
           if (!updated || options.signal?.aborted) break;
           routerRecordsByIndex[idx] = updated;
           options.onProgress?.({
@@ -1273,6 +2355,9 @@ export async function runBenchmarkSuite(
     if (canRunLight && !options.signal?.aborted) {
       lightRecords = await runDirectBaselineArm("light-only", "light-arm", lightCand);
     }
+    if (canRunMedium && !options.signal?.aborted) {
+      mediumRecords = await runDirectBaselineArm("medium-only", "medium-arm", mediumCand);
+    }
     if (canRunSmart && !options.signal?.aborted) {
       smartRecords = await runDirectBaselineArm("smart-only", "smart-arm", smartCand);
     }
@@ -1293,74 +2378,87 @@ export async function runBenchmarkSuite(
       : undefined;
   const lightSummary =
     lightRecords.length > 0
-      ? summarizeArm("light-only", `Light (${formatCandidateKey(lightCand)})`, lightRecords)
+      ? summarizeArm(
+          "light-only",
+          `Light (${lightKey})`,
+          lightRecords,
+          lightKey,
+        )
+      : undefined;
+  const mediumSummary =
+    mediumRecords.length > 0 && mediumCand
+      ? summarizeArm(
+          "medium-only",
+          `Medium (${formatCandidateKey(mediumCand)})`,
+          mediumRecords,
+          formatCandidateKey(mediumCand),
+        )
       : undefined;
   const smartSummary =
     smartRecords.length > 0
-      ? summarizeArm("smart-only", `Smart (${formatCandidateKey(smartCand)})`, smartRecords)
+      ? summarizeArm(
+          "smart-only",
+          `Smart (${smartKey})`,
+          smartRecords,
+          smartKey,
+        )
       : undefined;
+  const modelSummaries =
+    modelArmResults.length > 0 ? modelArmResults.map((m) => m.summary) : undefined;
 
+  const classifierLastError = engine.classifier.getLastError()?.message;
   const auditSource = options.mode === "routing-only" ? routingRecords : routerRecords;
   const routingAudit =
-    auditSource.length > 0 ? summarizeRoutingAudit(auditSource) : undefined;
+    auditSource.length > 0
+      ? summarizeRoutingAudit(auditSource, classifierLastError)
+      : undefined;
 
   let comparisons: BenchmarkSuiteReport["comparisons"];
-  if (decisionRouterSummary && (lightSummary || smartSummary)) {
-    const matchedLight = lightSummary
-      ? compareArmsOnMatchedTasks(routerRecords, lightRecords)
+  if (decisionRouterSummary && (lightSummary || mediumSummary || smartSummary)) {
+    const vsLight = lightSummary
+      ? compareArmsOnMatchedTasks(
+          routerRecords,
+          lightRecords,
+          "light-only",
+          lightSummary.label,
+        )
       : undefined;
-    const matchedSmart = smartSummary
-      ? compareArmsOnMatchedTasks(routerRecords, smartRecords)
+    const vsMedium = mediumSummary
+      ? compareArmsOnMatchedTasks(
+          routerRecords,
+          mediumRecords,
+          "medium-only",
+          mediumSummary.label,
+        )
+      : undefined;
+    const vsSmart = smartSummary
+      ? compareArmsOnMatchedTasks(
+          routerRecords,
+          smartRecords,
+          "smart-only",
+          smartSummary.label,
+        )
       : undefined;
 
-    const matchedTasksVsLight = matchedLight?.matchedCount;
-    const matchedTasksVsSmart = matchedSmart?.matchedCount;
+    const matchedTasksVsLight = vsLight?.matchedTasks;
+    const matchedTasksVsMedium = vsMedium?.matchedTasks;
+    const matchedTasksVsSmart = vsSmart?.matchedTasks;
 
-    const accuracyDeltaVsLightPct =
-      matchedLight !== undefined
-        ? matchedLight.matchedCount > 0 &&
-          matchedLight.drAcc !== null &&
-          matchedLight.baseAcc !== null
-          ? Number((matchedLight.drAcc - matchedLight.baseAcc).toFixed(1))
-          : null
-        : undefined;
-
-    const accuracyRetentionVsSmartPct =
-      matchedSmart !== undefined
-        ? matchedSmart.matchedCount > 0 &&
-          matchedSmart.drAcc !== null &&
-          matchedSmart.baseAcc !== null &&
-          matchedSmart.baseAcc > 0
-          ? Number(((matchedSmart.drAcc / matchedSmart.baseAcc) * 100).toFixed(1))
-          : null
-        : undefined;
-
-    const speedupVsSmart =
-      matchedSmart !== undefined
-        ? matchedSmart.matchedCount > 0 && matchedSmart.drAvgLatencyMs > 0
-          ? Number(
-              (matchedSmart.baseAvgLatencyMs / matchedSmart.drAvgLatencyMs).toFixed(2),
-            )
-          : null
-        : undefined;
-
-    const costSavingsVsSmartPct =
-      matchedSmart !== undefined
-        ? matchedSmart.matchedCount > 0 && matchedSmart.baseCostUsd > 0
-          ? Number(
-              (
-                ((matchedSmart.baseCostUsd - matchedSmart.drCostUsd) /
-                  matchedSmart.baseCostUsd) *
-                100
-              ).toFixed(1),
-            )
-          : null
-        : undefined;
+    const accuracyDeltaVsLightPct = vsLight ? vsLight.accuracyDeltaPct : undefined;
+    const accuracyDeltaVsMediumPct = vsMedium ? vsMedium.accuracyDeltaPct : undefined;
+    const accuracyRetentionVsSmartPct = vsSmart ? vsSmart.accuracyRetentionPct : undefined;
+    const speedupVsMedium = vsMedium ? vsMedium.avgSpeedup : undefined;
+    const speedupVsSmart = vsSmart ? vsSmart.avgSpeedup : undefined;
+    const costSavingsVsMediumPct = vsMedium ? vsMedium.costSavingsPct : undefined;
+    const costSavingsVsSmartPct = vsSmart ? vsSmart.costSavingsPct : undefined;
 
     const valid = [
       accuracyDeltaVsLightPct,
+      accuracyDeltaVsMediumPct,
       accuracyRetentionVsSmartPct,
+      speedupVsMedium,
       speedupVsSmart,
+      costSavingsVsMediumPct,
       costSavingsVsSmartPct,
     ].some((v) => v !== undefined && v !== null);
 
@@ -1370,12 +2468,18 @@ export async function runBenchmarkSuite(
     } else if (
       decisionRouterSummary.infraErrors > 0 ||
       (lightSummary?.infraErrors ?? 0) > 0 ||
+      (mediumSummary?.infraErrors ?? 0) > 0 ||
       (smartSummary?.infraErrors ?? 0) > 0
     ) {
       const noteParts: string[] = [];
       if (lightSummary && lightSummary.infraErrors > 0) {
         noteParts.push(
           `vs Light on ${matchedTasksVsLight ?? 0}/${tasks.length} shared valid tasks (${lightSummary.infraErrors} Light infra errors excluded)`,
+        );
+      }
+      if (mediumSummary && mediumSummary.infraErrors > 0) {
+        noteParts.push(
+          `vs Medium on ${matchedTasksVsMedium ?? 0}/${tasks.length} shared valid tasks (${mediumSummary.infraErrors} Medium infra errors excluded)`,
         );
       }
       if (smartSummary && smartSummary.infraErrors > 0) {
@@ -1397,23 +2501,91 @@ export async function runBenchmarkSuite(
       valid,
       ...(note ? { note } : {}),
       ...(matchedTasksVsLight !== undefined ? { matchedTasksVsLight } : {}),
+      ...(matchedTasksVsMedium !== undefined ? { matchedTasksVsMedium } : {}),
       ...(matchedTasksVsSmart !== undefined ? { matchedTasksVsSmart } : {}),
-      ...(accuracyDeltaVsLightPct !== undefined
-        ? { accuracyDeltaVsLightPct }
-        : {}),
-      ...(accuracyRetentionVsSmartPct !== undefined
-        ? { accuracyRetentionVsSmartPct }
-        : {}),
+      ...(accuracyDeltaVsLightPct !== undefined ? { accuracyDeltaVsLightPct } : {}),
+      ...(accuracyDeltaVsMediumPct !== undefined ? { accuracyDeltaVsMediumPct } : {}),
+      ...(accuracyRetentionVsSmartPct !== undefined ? { accuracyRetentionVsSmartPct } : {}),
+      ...(speedupVsMedium !== undefined ? { speedupVsMedium } : {}),
       ...(speedupVsSmart !== undefined ? { speedupVsSmart } : {}),
+      ...(costSavingsVsMediumPct !== undefined ? { costSavingsVsMediumPct } : {}),
       ...(costSavingsVsSmartPct !== undefined ? { costSavingsVsSmartPct } : {}),
+      ...(vsLight ? { vsLight } : {}),
+      ...(vsMedium ? { vsMedium } : {}),
+      ...(vsSmart ? { vsSmart } : {}),
     };
   }
+
+  const candidateArmsForOracle: Array<{ key: string; records: ArmTaskRecord[] }> =
+    options.mode === "model-compare"
+      ? modelArmResults.map((m) => ({
+          key: m.summary.modelKey ?? m.summary.label,
+          records: m.records,
+        }))
+      : [
+          ...(lightSummary ? [{ key: lightKey, records: lightRecords }] : []),
+          ...(mediumSummary && mediumCand
+            ? [{ key: formatCandidateKey(mediumCand), records: mediumRecords }]
+            : []),
+          ...(smartSummary ? [{ key: smartKey, records: smartRecords }] : []),
+        ];
+
+  const theoreticalRouter =
+    options.mode === "routing-only"
+      ? undefined
+      : buildTheoreticalRouterSummary({
+          effConfig,
+          tasks,
+          routerRecords,
+          candidateArms: candidateArmsForOracle,
+          lightRecords: lightRecords.length > 0 ? lightRecords : undefined,
+          mediumRecords: mediumRecords.length > 0 ? mediumRecords : undefined,
+          smartRecords: smartRecords.length > 0 ? smartRecords : undefined,
+        });
+
+  const headToHead =
+    options.mode === "model-compare" && modelArmResults.length > 0
+      ? buildHeadToHeadSummary(modelArmResults)
+      : undefined;
 
   const armSummaries = [
     decisionRouterSummary,
     lightSummary,
+    mediumSummary,
     smartSummary,
+    ...(modelSummaries ?? []),
   ].filter((x): x is BenchmarkArmSummary => Boolean(x));
+
+  if (
+    routingAudit &&
+    useClassifier &&
+    effConfig.decisionModel.provider !== "heuristic" &&
+    (routingAudit.sourceCounts.heuristic ?? 0) > 0
+  ) {
+    warnings.push(
+      `Classifier fell back to heuristic on ${routingAudit.sourceCounts.heuristic}/${routingAudit.total} tasks${classifierLastError ? ` (${classifierLastError})` : ""}`,
+    );
+  }
+  const totalPricingFallback = armSummaries.reduce(
+    (sum, a) => sum + a.pricingFallbackCount,
+    0,
+  );
+  if (totalPricingFallback > 0) {
+    warnings.push(
+      `Default fallback pricing ($1.00/$4.00 per 1M) applied to ${totalPricingFallback} task call(s); configure per-model inputPer1M/outputPer1M for exact USD.`,
+    );
+  }
+  if (singleProfileAcpRouterQueued.size > 0) {
+    warnings.push(
+      `Single-profile ACP provider(s) (${[...singleProfileAcpRouterQueued].join(", ")}) ran in DecisionRouter with concurrency=${concurrency}; ACP lock queueing increases per-task latency.`,
+    );
+  }
+  if (singleProfileAcpSerializedProviders.size > 0) {
+    warnings.push(
+      `Single-profile ACP baseline(s) (${[...singleProfileAcpSerializedProviders].join(", ")}) serialized to concurrency=1 to measure true unqueued model latency.`,
+    );
+  }
+
   const allInfraFailed =
     armSummaries.length > 0 &&
     armSummaries.every((a) => a.validTasks === 0 && a.infraErrors > 0);
@@ -1431,8 +2603,10 @@ export async function runBenchmarkSuite(
           taskId: r.taskId,
           band: r.band,
           model: r.model,
+          ...(r.initialTier || r.tier ? { routedTier: r.initialTier ?? r.tier } : {}),
           ...(r.attempts ? { attempts: r.attempts } : {}),
           ...(r.error ? { error: r.error } : {}),
+          ...(r.actualSnippet ? { actualSnippet: r.actualSnippet } : {}),
           expectedHint: r.expectedHint,
         });
       }
@@ -1441,7 +2615,21 @@ export async function runBenchmarkSuite(
   collectFailures("routing", routingRecords);
   collectFailures("decision-router", routerRecords);
   collectFailures("light-only", lightRecords);
+  collectFailures("medium-only", mediumRecords);
   collectFailures("smart-only", smartRecords);
+  for (const m of modelArmResults) {
+    collectFailures(m.summary.modelKey ?? m.summary.label, m.records);
+  }
+
+  const taskRecords: Record<string, ArmTaskRecord[]> = {};
+  if (routingRecords.length > 0) taskRecords.routing = routingRecords;
+  if (routerRecords.length > 0) taskRecords["decision-router"] = routerRecords;
+  if (lightRecords.length > 0) taskRecords["light-only"] = lightRecords;
+  if (mediumRecords.length > 0) taskRecords["medium-only"] = mediumRecords;
+  if (smartRecords.length > 0) taskRecords["smart-only"] = smartRecords;
+  for (const m of modelArmResults) {
+    taskRecords[m.summary.modelKey ?? m.summary.label] = m.records;
+  }
 
   const runId = `bench-${new Date().toISOString().replace(/[:.]/g, "-")}`;
   return {
@@ -1456,20 +2644,42 @@ export async function runBenchmarkSuite(
     cancelled,
     ...(allInfraFailed ? { infraAbort: true } : {}),
     ...(abortedReason ? { abortedReason } : {}),
+    runMeta: {
+      concurrency,
+      classifierProvider: effConfig.decisionModel.provider,
+      classifierTimeoutMs: effConfig.decisionModel.timeoutMs,
+      tierModels,
+      warnings,
+    },
     ...(preflight ? { preflight } : {}),
     ...(routingAudit ? { routingAudit } : {}),
     arms: {
       ...(decisionRouterSummary ? { decisionRouter: decisionRouterSummary } : {}),
       ...(lightSummary ? { lightOnly: lightSummary } : {}),
+      ...(mediumSummary ? { mediumOnly: mediumSummary } : {}),
       ...(smartSummary ? { smartOnly: smartSummary } : {}),
+      ...(modelSummaries ? { models: modelSummaries } : {}),
     },
     ...(comparisons ? { comparisons } : {}),
+    ...(theoreticalRouter ? { theoreticalRouter } : {}),
+    ...(headToHead ? { headToHead } : {}),
+    ...(Object.keys(taskRecords).length > 0 ? { taskRecords } : {}),
     failures,
   };
 }
 
 function fmtAcc(acc: number | null): string {
   return acc === null ? "n/a (no valid runs)" : `${acc}%`;
+}
+
+function collectReportArms(report: BenchmarkSuiteReport): BenchmarkArmSummary[] {
+  return [
+    report.arms.decisionRouter,
+    report.arms.lightOnly,
+    report.arms.mediumOnly,
+    report.arms.smartOnly,
+    ...(report.arms.models ?? []),
+  ].filter((x): x is BenchmarkArmSummary => Boolean(x));
 }
 
 /**
@@ -1485,6 +2695,12 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
   } else if (report.cancelled) {
     lines.push("[CANCELLED — partial results shown]");
   }
+  if (report.runMeta && report.runMeta.warnings.length > 0) {
+    lines.push("", "Warnings:");
+    for (const w of report.runMeta.warnings) {
+      lines.push(`  ! ${w}`);
+    }
+  }
 
   if (report.preflight) {
     const p = report.preflight;
@@ -1493,7 +2709,7 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
       `Preflight Health Check: ${p.reachable}/${p.checked} reachable`,
       ...p.results.map(
         (r) =>
-          `  - ${r.candidateKey}: ${r.ok ? "OK" : "FAIL"} (${r.latencyMs}ms)${r.error ? ` | ${r.error.slice(0, 80)}` : ""}`,
+          `  - ${r.candidateKey}: ${r.ok ? "OK" : "FAIL"} (${r.latencyMs}ms)${r.error ? ` | ${r.error.replace(/\s+/g, " ").trim().slice(0, 200)}` : ""}`,
       ),
     );
   }
@@ -1502,32 +2718,64 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
     const a = report.routingAudit;
     lines.push(
       "",
-      `Routing Audit: exact=${a.exactMatches}/${a.total} (${a.exactMatchPct}%) | under-routed=${a.underRouted} (${a.underRoutedPct}%) | over-routed=${a.overRouted}`,
-      `Decision Latency: avg=${a.avgDecisionMs}ms | p95=${a.p95DecisionMs}ms | sources=${JSON.stringify(a.sourceCounts)}`,
+      `Routing Audit: exact=${a.initialExactMatches}/${a.total} (${a.exactMatchPct}%) | under-routed=${a.underRouted} (${a.underRoutedPct}%) | over-routed=${a.overRouted}`,
+      `Decision Latency: med=${a.p50DecisionMs}ms avg=${a.avgDecisionMs}ms p95=${a.p95DecisionMs}ms | sources=${JSON.stringify(a.sourceCounts)}`,
     );
+    if (a.classifierLastError) {
+      lines.push(`  Classifier Last Error: ${a.classifierLastError}`);
+    }
   }
 
-  const armList = [
-    report.arms.decisionRouter,
-    report.arms.lightOnly,
-    report.arms.smartOnly,
-  ].filter((x): x is BenchmarkArmSummary => Boolean(x));
+  const armList = collectReportArms(report);
 
   if (armList.length > 0) {
     lines.push("", "Execution Arms:");
     for (const arm of armList) {
-      const bandStr = BANDS.map(
-        (b) => `${b}=${arm.byBand[b].passed}/${arm.byBand[b].valid}`,
-      ).join(" ");
+      const bandStr = BANDS.map((b) => {
+        const bs = arm.byBand[b];
+        return `${b}=${bs.passed}/${bs.valid}(med=${bs.p50LatencyMs}ms,$${bs.p50CostUsd.toFixed(5)})`;
+      }).join(" ");
       const validSpan =
         arm.infraErrors > 0
           ? `${arm.passed}/${arm.validTasks} valid of ${arm.total}`
           : `${arm.passed}/${arm.validTasks} valid`;
+      const effNote =
+        arm.infraErrors > 0 ? `, eff=${arm.effectiveAccuracyPct}%` : "";
       const retryNote = (arm.retries ?? 0) > 0 ? ` | retries=${arm.retries}` : "";
+      const failoverNote = arm.failovers > 0 ? ` failovers=${arm.failovers}` : "";
       lines.push(
-        `  - ${arm.label}: ${validSpan} (${fmtAcc(arm.accuracyPct)}) | avg=${arm.avgLatencyMs}ms p95=${arm.p95LatencyMs}ms | $${arm.estimatedCostUsd.toFixed(4)}${retryNote} | infraErr=${arm.infraErrors} taskFail=${arm.taskFailures}`,
-        `      Bands: ${bandStr}${arm.arm === "decision-router" ? ` | self=${arm.selfHandledCount} esc=${arm.escalatedCount}` : ""}`,
+        `  - ${arm.label}: ${validSpan} (${fmtAcc(arm.accuracyPct)}${effNote}) | med=${arm.p50LatencyMs}ms avg=${arm.avgLatencyMs}ms p95=${arm.p95LatencyMs}ms | total=$${arm.estimatedCostUsd.toFixed(5)} (med=$${arm.p50CostPerTaskUsd.toFixed(5)}/task, avg=$${arm.avgCostPerTaskUsd.toFixed(5)}/task)${retryNote}${failoverNote} | infraErr=${arm.infraErrors} taskFail=${arm.taskFailures}`,
+        `      Latency Split: dec=${arm.latencyBreakdownMs.decisionAvgMs}ms upstream=${arm.latencyBreakdownMs.upstreamAvgMs}ms retryOverhead=${arm.latencyBreakdownMs.retryOverheadAvgMs}ms | Tokens: in=${arm.tokens.input} out=${arm.tokens.output}`,
+        `      Bands (pass/valid medLat medCost): ${bandStr}${arm.arm === "decision-router" ? ` | self=${arm.selfHandledCount} esc=${arm.escalatedCount}` : ""}`,
       );
+      if (arm.arm === "decision-router" && Object.keys(arm.byModel).length > 0) {
+        const mix = Object.values(arm.byModel)
+          .sort((x, y) => y.tasks - x.tasks)
+          .map(
+            (m) =>
+              `${m.model}:${m.tasks}(${fmtAcc(m.accuracyPct)},med=${m.p50LatencyMs}ms,$${m.totalCostUsd.toFixed(5)})`,
+          )
+          .join(", ");
+        lines.push(`      Model Mix: ${mix}`);
+      }
+    }
+  }
+
+  if (report.headToHead && report.headToHead.leaderboard.length > 0) {
+    lines.push("", `Head-to-Head Leaderboard (${report.headToHead.modelsCompared} models):`);
+    for (const row of report.headToHead.leaderboard) {
+      const badgeStr = row.badges.length > 0 ? ` [${row.badges.join(", ")}]` : "";
+      lines.push(
+        `  #${row.rank} ${row.modelKey}: acc=${fmtAcc(row.accuracyPct)} (eff=${row.effectiveAccuracyPct}%) | med=${row.p50LatencyMs}ms avg=${row.avgLatencyMs}ms | cost=$${row.totalCostUsd.toFixed(5)} (med=$${row.p50CostPerTaskUsd.toFixed(5)}/task)${badgeStr}`,
+      );
+    }
+    if (report.headToHead.pairwise.length > 0) {
+      lines.push("  Pairwise Head-to-Head:");
+      for (const pw of report.headToHead.pairwise) {
+        lines.push(
+          `    - ${pw.modelA} vs ${pw.modelB} (shared=${pw.sharedValid}): ${pw.aWins}W / ${pw.bWins}L (bothPass=${pw.bothPass}, bothFail=${pw.bothFail})${pw.p50SpeedupAvsB !== null ? ` | p50Speed=${pw.p50SpeedupAvsB}x` : ""}${pw.costRatioAvsB !== null ? ` | costRatio=${pw.costRatioAvsB}x` : ""}`,
+        );
+      }
     }
   }
 
@@ -1537,28 +2785,53 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
       val === null || val === undefined
         ? "n/a"
         : `${plus && val >= 0 ? "+" : ""}${val}${suffix}`;
-    const parts: string[] = [];
-    if (c.accuracyDeltaVsLightPct !== undefined) {
-      parts.push(`vs Light: ${fmtCmp(c.accuracyDeltaVsLightPct, "% acc", true)}`);
-    }
-    if (c.accuracyRetentionVsSmartPct !== undefined) {
-      parts.push(`Smart Retention: ${fmtCmp(c.accuracyRetentionVsSmartPct, "%")}`);
-    }
-    if (c.speedupVsSmart !== undefined) {
-      parts.push(`Speedup: ${fmtCmp(c.speedupVsSmart, "x")}`);
-    }
-    if (c.costSavingsVsSmartPct !== undefined) {
-      parts.push(`Cost Saved: ${fmtCmp(c.costSavingsVsSmartPct, "%")}`);
-    }
-    if (parts.length > 0 || c.note) {
-      lines.push(
-        "",
-        `Comparisons: ${c.valid ? parts.join(" | ") : c.note ?? "n/a (no valid runs)"}`,
-      );
-      if (c.valid && c.note) {
+    const fmtPairLine = (name: string, p: ArmPairComparison) =>
+      `  - vs ${name} (${p.matchedTasks} matched): accDelta=${fmtCmp(p.accuracyDeltaPct, "%", true)} | W/L=${p.routerWins}/${p.baselineWins} | medSpeedup=${fmtCmp(p.p50Speedup, "x")} avgSpeedup=${fmtCmp(p.avgSpeedup, "x")} | costSaved=${fmtCmp(p.costSavingsPct, "%")}`;
+
+    if (!c.valid) {
+      lines.push("", `Comparisons: ${c.note ?? "n/a (no valid runs)"}`);
+    } else {
+      lines.push("", "Comparisons (Matched Valid Tasks):");
+      if (c.vsLight) lines.push(fmtPairLine("Light", c.vsLight));
+      if (c.vsMedium) lines.push(fmtPairLine("Medium", c.vsMedium));
+      if (c.vsSmart) {
+        lines.push(
+          `${fmtPairLine("Smart", c.vsSmart)} | retention=${fmtCmp(c.vsSmart.accuracyRetentionPct, "%")}`,
+        );
+      }
+      if (c.note) {
         lines.push(`  Note: ${c.note}`);
       }
     }
+  }
+
+  if (report.theoreticalRouter) {
+    const tr = report.theoreticalRouter;
+    lines.push("", "Theoretical Router & Overhead:");
+    if (tr.oracle) {
+      const o = tr.oracle;
+      const capStr =
+        o.costSavingsCapturePct !== undefined && o.costSavingsCapturePct !== null
+          ? ` | Savings Capture=${o.costSavingsCapturePct}%`
+          : "";
+      const bandStr = BANDS.map(
+        (b) => `${b}=${o.byBand[b].passed}/${o.byBand[b].total}(med=${o.byBand[b].p50LatencyMs}ms,$${o.byBand[b].p50CostUsd.toFixed(5)})`,
+      ).join(" ");
+      lines.push(
+        `  - Empirical Oracle (cheapest passing): ${o.passed}/${o.evaluatedTasks} (${fmtAcc(o.accuracyPct)}) | med=${o.p50LatencyMs}ms avg=${o.avgLatencyMs}ms | total=$${o.totalCostUsd.toFixed(5)} (med=$${o.p50CostPerTaskUsd.toFixed(5)}/task)${capStr}`,
+        `      Oracle Bands: ${bandStr} | Mix: ${JSON.stringify(o.modelMix)}`,
+      );
+    }
+    if (tr.idealTier) {
+      const id = tr.idealTier;
+      lines.push(
+        `  - Ideal-Tier Router (0ms overhead): ${id.passed}/${id.evaluatedTasks} (${fmtAcc(id.accuracyPct)}) | med=${id.p50LatencyMs}ms avg=${id.avgLatencyMs}ms | total=$${id.totalCostUsd.toFixed(5)} (med=$${id.p50CostPerTaskUsd.toFixed(5)}/task)`,
+      );
+    }
+    const d = tr.decisionOverhead;
+    lines.push(
+      `  - Classifier Overhead (${d.classifierProvider}/${d.classifierModel}): classified=${d.classifiedCalls} heuristicFallback=${d.heuristicFallbacks} | med=${d.p50DecisionMs}ms avg=${d.avgDecisionMs}ms | estCost=$${d.estimatedCostUsd.toFixed(5)}`,
+    );
   }
 
   const infraList = report.failures.filter((f) => f.kind === "infra");
@@ -1569,7 +2842,7 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
     for (const f of infraList.slice(0, 8)) {
       const attNote = (f.attempts ?? 1) > 1 ? ` (attempts=${f.attempts})` : "";
       lines.push(
-        `  - [${f.arm}] ${f.taskId} (${f.model})${attNote}: ${f.error?.slice(0, 90) ?? "upstream error"}`,
+        `  - [${f.arm}] ${f.taskId} (${f.model})${attNote}: ${f.error ? f.error.replace(/\s+/g, " ").trim().slice(0, 200) : "upstream error"}`,
       );
     }
     if (infraList.length > 8) {
@@ -1581,7 +2854,7 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
     lines.push("", `Task Accuracy Failures (${taskFailList.length}):`);
     for (const f of taskFailList.slice(0, 12)) {
       lines.push(
-        `  - [${f.arm}] ${f.taskId} (${f.band}, ${f.model}): expected=${f.expectedHint}`,
+        `  - [${f.arm}] ${f.taskId} (${f.band}, ${f.model}): expected=${f.expectedHint}${f.actualSnippet ? ` | got="${f.actualSnippet}"` : ""}`,
       );
     }
     if (taskFailList.length > 12) {
@@ -1602,12 +2875,20 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
     `- **Run ID:** \`${report.runId}\``,
     `- **Timestamp:** ${report.timestamp}`,
     `- **Profile:** \`${report.profile}\` | **Classifier:** \`${report.useClassifier ? "configured" : "heuristic"}\``,
-    `- **Tasks:** ${report.taskCount} | **Elapsed:** ${(report.elapsedMs / 1000).toFixed(2)}s | **Cancelled:** ${report.cancelled}`,
+    `- **Tasks:** ${report.taskCount} | **Concurrency:** ${report.runMeta?.concurrency ?? "-"} | **Elapsed:** ${(report.elapsedMs / 1000).toFixed(2)}s | **Cancelled:** ${report.cancelled}`,
     ...(report.abortedReason
       ? [`- **Status / Abort Reason:** \`${report.abortedReason}\``]
       : []),
     "",
   ];
+
+  if (report.runMeta && report.runMeta.warnings.length > 0) {
+    md.push("## Warnings", "");
+    for (const w of report.runMeta.warnings) {
+      md.push(`- **Warning:** ${w}`);
+    }
+    md.push("");
+  }
 
   if (report.preflight) {
     md.push("## Preflight Health Check", "");
@@ -1621,26 +2902,79 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
     md.push("");
   }
 
-  const armList = [
-    report.arms.decisionRouter,
-    report.arms.lightOnly,
-    report.arms.smartOnly,
-  ].filter((x): x is BenchmarkArmSummary => Boolean(x));
+  const armList = collectReportArms(report);
 
   if (armList.length > 0) {
     md.push("## Execution Arms", "");
     md.push(
-      "| Arm | Passed (Valid) | Accuracy | Avg Latency | p95 Latency | Est Cost | Retries | Infra Errors | Task Failures |",
+      "| Arm | Passed (Valid) | Cond Acc | Eff Acc | Med (p50) Lat | Avg Lat | p95 Lat | Total Cost | Med Cost/Task | Avg Cost/Task | Retries | Infra Errors | Task Failures |",
     );
-    md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+    md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (const a of armList) {
       const validSpan =
         a.infraErrors > 0 ? `${a.passed}/${a.validTasks} (of ${a.total})` : `${a.passed}/${a.validTasks}`;
       md.push(
-        `| ${a.label} | ${validSpan} | ${fmtAcc(a.accuracyPct)} | ${a.avgLatencyMs} ms | ${a.p95LatencyMs} ms | $${a.estimatedCostUsd.toFixed(5)} | ${a.retries ?? 0} | ${a.infraErrors} | ${a.taskFailures} |`,
+        `| ${a.label} | ${validSpan} | ${fmtAcc(a.accuracyPct)} | ${a.effectiveAccuracyPct}% | ${a.p50LatencyMs} ms | ${a.avgLatencyMs} ms | ${a.p95LatencyMs} ms | $${a.estimatedCostUsd.toFixed(5)} | $${a.p50CostPerTaskUsd.toFixed(5)} | $${a.avgCostPerTaskUsd.toFixed(5)} | ${a.retries ?? 0} | ${a.infraErrors} | ${a.taskFailures} |`,
       );
     }
     md.push("");
+
+    md.push("## Per-Band Breakdown (Difficulty Tiers)", "");
+    md.push(
+      "| Band | Arm | Passed/Valid (Total) | Acc | Med (p50) Lat | Avg Lat | Med Cost/Task | Total Cost |",
+    );
+    md.push("|---|---|---:|---:|---:|---:|---:|---:|");
+    for (const band of BANDS) {
+      for (const a of armList) {
+        const bs = a.byBand[band];
+        md.push(
+          `| ${band} | ${a.label} | ${bs.passed}/${bs.valid} (${bs.total}) | ${fmtAcc(bs.accuracyPct)} | ${bs.p50LatencyMs} ms | ${bs.avgLatencyMs} ms | $${bs.p50CostUsd.toFixed(5)} | $${bs.totalCostUsd.toFixed(5)} |`,
+        );
+      }
+    }
+    md.push("");
+
+    const dr = report.arms.decisionRouter;
+    if (dr && Object.keys(dr.byModel).length > 0) {
+      md.push("## DecisionRouter Per-Model Breakdown", "");
+      md.push(
+        "| Model | Routed Tasks | Passed/Valid | Acc | Med (p50) Lat | Avg Lat | Tokens (in/out) | Total Cost | Med Cost/Task | Failovers |",
+      );
+      md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+      for (const m of Object.values(dr.byModel).sort((x, y) => y.tasks - x.tasks)) {
+        md.push(
+          `| \`${m.model}\` | ${m.tasks} | ${m.passed}/${m.validTasks} | ${fmtAcc(m.accuracyPct)} | ${m.p50LatencyMs} ms | ${m.avgLatencyMs} ms | ${m.tokens.input}/${m.tokens.output} | $${m.totalCostUsd.toFixed(5)} | $${m.p50CostUsd.toFixed(5)} | ${m.failovers} |`,
+        );
+      }
+      md.push("");
+    }
+  }
+
+  if (report.headToHead && report.headToHead.leaderboard.length > 0) {
+    md.push("## Head-to-Head Leaderboard", "");
+    md.push(
+      "| Rank | Model | Cond Acc | Eff Acc | Med (p50) Lat | Avg Lat | Total Cost | Med Cost/Task | Cost/Passed | Badges |",
+    );
+    md.push("|---:|---|---:|---:|---:|---:|---:|---:|---:|---|");
+    for (const r of report.headToHead.leaderboard) {
+      md.push(
+        `| #${r.rank} | \`${r.modelKey}\` | ${fmtAcc(r.accuracyPct)} | ${r.effectiveAccuracyPct}% | ${r.p50LatencyMs} ms | ${r.avgLatencyMs} ms | $${r.totalCostUsd.toFixed(5)} | $${r.p50CostPerTaskUsd.toFixed(5)} | ${r.costPerPassedTaskUsd !== null ? `$${r.costPerPassedTaskUsd.toFixed(5)}` : "n/a"} | ${r.badges.join(", ") || "-"} |`,
+      );
+    }
+    md.push("");
+    if (report.headToHead.pairwise.length > 0) {
+      md.push("### Pairwise Model Comparison", "");
+      md.push(
+        "| Model A | Model B | Shared Valid | A Wins | B Wins | Both Pass | Both Fail | p50 Speedup (A vs B) | Cost Ratio (A/B) |",
+      );
+      md.push("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+      for (const pw of report.headToHead.pairwise) {
+        md.push(
+          `| \`${pw.modelA}\` | \`${pw.modelB}\` | ${pw.sharedValid} | ${pw.aWins} | ${pw.bWins} | ${pw.bothPass} | ${pw.bothFail} | ${pw.p50SpeedupAvsB !== null ? `${pw.p50SpeedupAvsB}x` : "n/a"} | ${pw.costRatioAvsB !== null ? `${pw.costRatioAvsB}x` : "n/a"} |`,
+        );
+      }
+      md.push("");
+    }
   }
 
   if (report.comparisons) {
@@ -1651,29 +2985,49 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
     if (!c.valid) {
       md.push(`- ${c.note ?? "n/a (no valid runs)"}`, "");
     } else {
-      if (c.accuracyDeltaVsLightPct !== undefined) {
+      const pairs = [c.vsLight, c.vsMedium, c.vsSmart].filter(
+        (p): p is ArmPairComparison => Boolean(p),
+      );
+      if (pairs.length > 0) {
         md.push(
-          `- **Accuracy vs Light:** ${cell(c.accuracyDeltaVsLightPct, "%")}`,
+          "| Baseline | Matched (T/S/C/F) | Router Acc | Baseline Acc | Acc Delta | Retention | W/L | Med (p50) Speedup | Avg Speedup | Cost Savings |",
         );
-      }
-      if (c.accuracyRetentionVsSmartPct !== undefined) {
-        md.push(
-          `- **Smart Accuracy Retention:** ${cell(c.accuracyRetentionVsSmartPct, "%")}`,
-        );
-      }
-      if (c.speedupVsSmart !== undefined) {
-        md.push(`- **Speedup vs Smart:** ${cell(c.speedupVsSmart, "x")}`);
-      }
-      if (c.costSavingsVsSmartPct !== undefined) {
-        md.push(
-          `- **Cost Savings vs Smart:** ${cell(c.costSavingsVsSmartPct, "%")}`,
-        );
+        md.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        for (const p of pairs) {
+          const bandMix = `${p.matchedBands.trivial}/${p.matchedBands.standard}/${p.matchedBands.complex}/${p.matchedBands.frontier}`;
+          md.push(
+            `| ${p.baselineLabel} | ${p.matchedTasks} (${bandMix}) | ${fmtAcc(p.routerAccPct)} | ${fmtAcc(p.baselineAccPct)} | ${cell(p.accuracyDeltaPct, "%")} | ${cell(p.accuracyRetentionPct, "%")} | ${p.routerWins}/${p.baselineWins} | ${cell(p.p50Speedup, "x")} | ${cell(p.avgSpeedup, "x")} | ${cell(p.costSavingsPct, "%")} |`,
+          );
+        }
+        md.push("");
       }
       if (c.note) {
-        md.push(`- **Note:** ${c.note}`);
+        md.push(`- **Note:** ${c.note}`, "");
       }
-      md.push("");
     }
+  }
+
+  if (report.theoreticalRouter) {
+    const tr = report.theoreticalRouter;
+    md.push("## Theoretical Router & Decision Overhead", "");
+    if (tr.oracle) {
+      const o = tr.oracle;
+      md.push(
+        `- **Empirical Oracle Router (cheapest passing model per task):** ${o.passed}/${o.evaluatedTasks} (**${fmtAcc(o.accuracyPct)}**) | Med Lat **${o.p50LatencyMs} ms** (Avg ${o.avgLatencyMs} ms) | Total Cost **$${o.totalCostUsd.toFixed(5)}** (Med **$${o.p50CostPerTaskUsd.toFixed(5)}**/task)${o.costSavingsCapturePct !== undefined && o.costSavingsCapturePct !== null ? ` | **Savings Capture vs Smart:** ${o.costSavingsCapturePct}%` : ""}`,
+        `- **Oracle Model Mix:** \`${JSON.stringify(o.modelMix)}\``,
+      );
+    }
+    if (tr.idealTier) {
+      const id = tr.idealTier;
+      md.push(
+        `- **Ideal-Tier Router (ground-truth band -> tier baseline, 0ms overhead):** ${id.passed}/${id.evaluatedTasks} (**${fmtAcc(id.accuracyPct)}**) | Med Lat **${id.p50LatencyMs} ms** (Avg ${id.avgLatencyMs} ms) | Total Cost **$${id.totalCostUsd.toFixed(5)}** (Med **$${id.p50CostPerTaskUsd.toFixed(5)}**/task)`,
+      );
+    }
+    const d = tr.decisionOverhead;
+    md.push(
+      `- **Classifier Overhead (\`${d.classifierProvider}/${d.classifierModel}\`):** Classified=${d.classifiedCalls}, HeuristicFallbacks=${d.heuristicFallbacks} | Med **${d.p50DecisionMs} ms** (Avg ${d.avgDecisionMs} ms) | Est Classifier Cost **$${d.estimatedCostUsd.toFixed(5)}**`,
+      "",
+    );
   }
 
   if (report.routingAudit) {
@@ -1681,10 +3035,20 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
     md.push(
       "## Routing Audit",
       "",
-      `- Exact tier matches: **${r.exactMatches}/${r.total} (${r.exactMatchPct}%)**`,
+      `- Initial exact tier matches: **${r.initialExactMatches}/${r.total} (${r.exactMatchPct}%)** (final post-escalation matches: ${r.exactMatches}/${r.total})`,
       `- Under-routed: **${r.underRouted} (${r.underRoutedPct}%)** | Over-routed: **${r.overRouted}**`,
-      `- Decision latency: **${r.avgDecisionMs} ms avg** (p95 ${r.p95DecisionMs} ms)`,
+      `- Decision latency: **${r.p50DecisionMs} ms med** (${r.avgDecisionMs} ms avg, p95 ${r.p95DecisionMs} ms)`,
       `- Sources: \`${JSON.stringify(r.sourceCounts)}\``,
+      ...(r.classifierLastError ? [`- Classifier last error: \`${r.classifierLastError}\``] : []),
+      "",
+      "### Tier Confusion Matrix (`ideal -> initial routed`)",
+      "",
+      "| Ideal \\ Routed | self | trivial | standard | complex | frontier | specialist |",
+      "|---|---:|---:|---:|---:|---:|---:|",
+      ...BANDS.map((b) => {
+        const row = r.confusionMatrix[b];
+        return `| ${b} | ${row.self ?? 0} | ${row.trivial ?? 0} | ${row.standard ?? 0} | ${row.complex ?? 0} | ${row.frontier ?? 0} | ${row.specialist ?? 0} |`;
+      }),
       "",
     );
   }
@@ -1694,21 +3058,23 @@ export function formatBenchmarkMarkdown(report: BenchmarkSuiteReport): string {
 
   if (infraList.length > 0) {
     md.push("## Infrastructure Errors", "");
-    md.push("| Arm | Task | Model | Error |");
-    md.push("|---|---|---|---|");
+    md.push("| Arm | Task | Model | Attempts | Error |");
+    md.push("|---|---|---|---:|---|");
     for (const f of infraList) {
-      md.push(`| ${f.arm} | ${f.taskId} | ${f.model} | ${f.error ?? "-"} |`);
+      md.push(
+        `| ${f.arm} | ${f.taskId} | ${f.model} | ${f.attempts ?? 1} | ${f.error ?? "-"} |`,
+      );
     }
     md.push("");
   }
 
   if (taskFailList.length > 0) {
     md.push("## Task Accuracy Failures", "");
-    md.push("| Arm | Task | Band | Model | Expected |");
-    md.push("|---|---|---|---|---|");
+    md.push("| Arm | Task | Band | Model | Routed Tier | Expected | Actual Output |");
+    md.push("|---|---|---|---|---|---|---|");
     for (const f of taskFailList) {
       md.push(
-        `| ${f.arm} | ${f.taskId} | ${f.band} | ${f.model} | \`${f.expectedHint}\` |`,
+        `| ${f.arm} | ${f.taskId} | ${f.band} | ${f.model} | ${f.routedTier ?? "-"} | \`${f.expectedHint}\` | \`${f.actualSnippet ?? "-"}\` |`,
       );
     }
     md.push("");

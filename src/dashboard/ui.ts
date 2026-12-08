@@ -117,7 +117,7 @@ export function renderDashboardHtml(): string {
       background: var(--panel);
       border: 1px solid var(--accent);
       border-radius: 12px;
-      width: min(920px, 100%);
+      width: min(1400px, 96vw);
       max-height: 86vh;
       display: flex;
       flex-direction: column;
