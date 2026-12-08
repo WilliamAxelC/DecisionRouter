@@ -1074,7 +1074,7 @@ export function formatActiveCalibrationReport(
           `Preflight Health Check: ${report.preflight.reachable}/${report.preflight.checked} reachable`,
           ...report.preflight.results.map(
             (r) =>
-              `  - ${r.candidateKey}: ${r.ok ? "OK" : "FAIL"} (${r.latencyMs}ms)${r.error ? ` | ${r.error.slice(0, 80)}` : ""}`,
+              `  - ${r.candidateKey}: ${r.ok ? "OK" : "FAIL"} (${r.latencyMs}ms)${r.error ? ` | ${r.error.replace(/\s+/g, " ").trim().slice(0, 200)}` : ""}`,
           ),
         ]
       : []),
@@ -1089,7 +1089,7 @@ export function formatActiveCalibrationReport(
       .map((b) => `${b}=${m.byBand[b].passed}/${m.byBand[b].total}`)
       .join(" ");
     lines.push(
-      `  - ${m.candidateKey} [${m.roles.join(", ")}]: ${m.preflightFailed ? "PREFLIGHT FAIL (n/a)" : `${m.passed}/${validDenom} valid (${accStr})`} | ${m.avgLatencyMs}ms avg${m.errors > 0 ? ` | infraErr=${m.errors}` : ""}${m.lastError ? ` | err=${m.lastError.slice(0, 70)}` : ""} | ${bandStr}`,
+      `  - ${m.candidateKey} [${m.roles.join(", ")}]: ${m.preflightFailed ? "PREFLIGHT FAIL (n/a)" : `${m.passed}/${validDenom} valid (${accStr})`} | ${m.avgLatencyMs}ms avg${m.errors > 0 ? ` | infraErr=${m.errors}` : ""}${m.lastError ? ` | err=${m.lastError.replace(/\s+/g, " ").trim().slice(0, 200)}` : ""} | ${bandStr}`,
     );
   }
 

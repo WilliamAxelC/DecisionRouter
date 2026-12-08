@@ -1493,7 +1493,7 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
       `Preflight Health Check: ${p.reachable}/${p.checked} reachable`,
       ...p.results.map(
         (r) =>
-          `  - ${r.candidateKey}: ${r.ok ? "OK" : "FAIL"} (${r.latencyMs}ms)${r.error ? ` | ${r.error.slice(0, 80)}` : ""}`,
+          `  - ${r.candidateKey}: ${r.ok ? "OK" : "FAIL"} (${r.latencyMs}ms)${r.error ? ` | ${r.error.replace(/\s+/g, " ").trim().slice(0, 200)}` : ""}`,
       ),
     );
   }
@@ -1569,7 +1569,7 @@ export function formatBenchmarkReport(report: BenchmarkSuiteReport): string {
     for (const f of infraList.slice(0, 8)) {
       const attNote = (f.attempts ?? 1) > 1 ? ` (attempts=${f.attempts})` : "";
       lines.push(
-        `  - [${f.arm}] ${f.taskId} (${f.model})${attNote}: ${f.error?.slice(0, 90) ?? "upstream error"}`,
+        `  - [${f.arm}] ${f.taskId} (${f.model})${attNote}: ${f.error ? f.error.replace(/\s+/g, " ").trim().slice(0, 200) : "upstream error"}`,
       );
     }
     if (infraList.length > 8) {

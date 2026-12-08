@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Added `decision-router probe-acp [preset|command|--all]` (`--args`, `--working-dir`, `--secret-dir`, `--cwd`, `--runtime-provider openai-env`, `--timeout`, `--json`) and surfaced QwenPaw `active_model` / `--runtime-provider openai-env` guidance in the TUI `[p]` probe note when handshake succeeds with `0` models.
 
 ### Changed
+- **Wide Details & Report Modals (`src/tui/{app,screen}.ts`, `src/dashboard/ui.ts`, `src/router/{benchmark-suite,calibration-suite}.ts`)**:
+  - Expanded TUI `info` details/report popups from the fixed 74-column cap to nearly full terminal width (`cols - 4`, plus wider `84`/`92`-col caps for input/select/form/checklist modals), added ANSI-safe word/token line wrapping (`wrapAnsi`) so long log and error lines wrap instead of truncating, added `PageUp`/`PageDown`/`Home`/`End` navigation with live scroll-position indicator (`(start-end/total)`), widened live progress error snippets (`200` chars / `40` retained events), widened benchmark & calibration report error snippets (`200` chars), and widened the web dashboard `/_router` `.modal-box` width (`min(1400px, 96vw)`).
 - Removed vendor-specific ACP agent presets from `main` while keeping generic `qwenpaw` / `copaw` ACP support.
 
 ### Fixed

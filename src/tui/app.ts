@@ -81,6 +81,7 @@ import {
   ScreenSession,
   truncateAnsi,
   visibleLength,
+  wrapAnsi,
   type NormalizedKey,
 } from "./screen.js";
 import {
@@ -1337,6 +1338,23 @@ function renderLogsBody(
   ].slice(0, maxLines);
 }
 
+function getModalWidth(kind: TuiModal["kind"], cols: number): number {
+  const maxAvailable = Math.max(46, cols - 4);
+  if (kind === "info") {
+    return maxAvailable;
+  }
+  if (kind === "input") {
+    return Math.max(46, Math.min(maxAvailable, 84));
+  }
+  return Math.max(46, Math.min(maxAvailable, 92));
+}
+
+function getWrappedInfoModalLines(lines: string[], cols: number): string[] {
+  const modalW = getModalWidth("info", cols);
+  const innerW = Math.max(20, modalW - 4);
+  return lines.flatMap((line) => wrapAnsi(line, innerW));
+}
+
 function overlayModal(
   baseLines: string[],
   modal: TuiModal,
@@ -1344,7 +1362,7 @@ function overlayModal(
   rows: number,
   unicode: boolean,
 ): string[] {
-  const modalW = Math.max(46, Math.min(cols - 4, 74));
+  const modalW = getModalWidth(modal.kind, cols);
   const inner: string[] = [];
   const ptr = unicode ? "❯" : ">";
 
@@ -1456,12 +1474,18 @@ function overlayModal(
     );
   } else {
     const cap = Math.max(5, rows - 9);
+    const wrappedLines = getWrappedInfoModalLines(modal.lines, cols);
+    const maxScroll = Math.max(0, wrappedLines.length - cap);
     const scroll = modal.scroll ?? 0;
-    const start = Math.max(0, Math.min(scroll, Math.max(0, modal.lines.length - cap)));
-    inner.push(...modal.lines.slice(start, start + cap));
+    const start = Math.max(0, Math.min(scroll, maxScroll));
+    inner.push(...wrappedLines.slice(start, start + cap));
     inner.push("");
     const exportHint = modal.id !== "help-overlay" ? "   e: export .md/.json" : "";
-    const scrollHint = modal.lines.length > cap ? "   ↑/↓: scroll" : "";
+    const arrows = unicode ? "↑/↓" : "Up/Dn";
+    const scrollHint =
+      wrappedLines.length > cap
+        ? `   ${arrows}/PgUp/PgDn (${start + 1}-${Math.min(wrappedLines.length, start + cap)}/${wrappedLines.length})`
+        : "";
     inner.push(`${ANSI.dim}Enter/Esc: close${exportHint}${scrollHint}${ANSI.reset}`);
   }
 
@@ -2029,6 +2053,14 @@ export async function runControlCenterTui(opts?: {
     draw();
   };
 
+  const formatJobErrorNote = (err?: string): string =>
+    err ? ` err:${err.replace(/\s+/g, " ").trim().slice(0, 200)}` : "";
+
+  const pushJobEvent = (job: BackgroundJobState, text: string, ok?: boolean) => {
+    job.recentEvents.unshift({ text, ok });
+    if (job.recentEvents.length > 40) job.recentEvents.length = 40;
+  };
+
   const buildJobModalLines = (job: BackgroundJobState): string[] => {
     if (job.status === "running") {
       const elapsedSec = Math.max(
@@ -2047,7 +2079,7 @@ export async function runControlCenterTui(opts?: {
         "",
         "Recent Progress:",
         ...(job.recentEvents.length > 0
-          ? job.recentEvents.slice(0, 8).map((e) => `  ${e.text}`)
+          ? job.recentEvents.map((e) => `  ${e.text}`)
           : ["  (waiting for first completion...)"]),
         "",
         "Esc/Enter: close (keeps running in background) | K: cancel job",
@@ -2192,13 +2224,13 @@ export async function runControlCenterTui(opts?: {
               const lat =
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mark = ev.passed ? "✓" : "!";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 28)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `preflight ${ev.candidateKey ?? ""}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} [preflight] ${ev.candidateKey ?? ""}${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} [preflight] ${ev.candidateKey ?? ""}${lat}${errNote}`,
+                ev.passed,
+              );
             } else if (ev.phase === "probe") {
               if (ev.retrying) {
                 if (!ev.error) {
@@ -2215,13 +2247,13 @@ export async function runControlCenterTui(opts?: {
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
               const retryTag = ev.retrying ? "[retry] " : "";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 28)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `${retryTag}${ev.candidateKey ?? ""} · ${ev.probeId ?? ""}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} ${retryTag}${ev.candidateKey ?? ""} ${ev.probeId ?? ""} (${ev.band ?? ""})${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} ${retryTag}${ev.candidateKey ?? ""} ${ev.probeId ?? ""} (${ev.band ?? ""})${lat}${errNote}`,
+                ev.passed,
+              );
             } else if (ev.phase === "classify") {
               job.currentItem = `scoring ${ev.probeId ?? ""} (${ev.band ?? ""})`;
             } else if (ev.phase === "solve") {
@@ -2349,13 +2381,13 @@ export async function runControlCenterTui(opts?: {
               const lat =
                 ev.latencyMs !== undefined ? ` ${Math.round(ev.latencyMs)}ms` : "";
               const mark = ev.passed ? "✓" : "!";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 24)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `preflight ${ev.selectedModel ?? ""}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} [preflight] ${ev.selectedModel ?? ""}${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} [preflight] ${ev.selectedModel ?? ""}${lat}${errNote}`,
+                ev.passed,
+              );
             } else if (ev.phase !== "summarize") {
               if (ev.retrying) {
                 if (!ev.error) {
@@ -2373,13 +2405,13 @@ export async function runControlCenterTui(opts?: {
               const mdl = ev.selectedModel ? ` ${ev.selectedModel}` : "";
               const mark = ev.passed ? "✓" : ev.error ? "!" : "✗";
               const retryTag = ev.retrying ? "[retry] " : "";
-              const errNote = ev.error ? ` err:${ev.error.slice(0, 24)}` : "";
+              const errNote = formatJobErrorNote(ev.error);
               job.currentItem = `${retryTag}${ev.arm ?? ev.phase} · ${ev.taskId ?? ""}${mdl}${lat}`;
-              job.recentEvents.unshift({
-                text: `${mark} ${retryTag}[${ev.arm ?? ev.phase}] ${ev.taskId ?? ""} (${ev.band ?? ""})${mdl}${lat}${errNote}`,
-                ok: ev.passed,
-              });
-              if (job.recentEvents.length > 12) job.recentEvents.length = 12;
+              pushJobEvent(
+                job,
+                `${mark} ${retryTag}[${ev.arm ?? ev.phase}] ${ev.taskId ?? ""} (${ev.band ?? ""})${mdl}${lat}${errNote}`,
+                ev.passed,
+              );
             } else {
               job.currentItem = "summarizing report...";
             }
@@ -4941,13 +4973,43 @@ export async function runControlCenterTui(opts?: {
           draw();
           return;
         }
+        const { cols, rows } = screen.getSize();
+        const safeCols = Math.max(60, cols);
+        const safeRows = Math.max(18, rows);
+        const cap = Math.max(5, safeRows - 9);
+        const maxScroll = Math.max(
+          0,
+          getWrappedInfoModalLines(modal.lines, safeCols).length - cap,
+        );
+        const curScroll = Math.max(0, Math.min(modal.scroll ?? 0, maxScroll));
+        const pageStep = Math.max(1, cap - 2);
         if (key.name === "up" || key.char === "k") {
-          modal.scroll = Math.max(0, (modal.scroll ?? 0) - 1);
+          modal.scroll = Math.max(0, curScroll - 1);
           draw();
           return;
         }
         if (key.name === "down" || key.char === "j") {
-          modal.scroll = (modal.scroll ?? 0) + 1;
+          modal.scroll = Math.min(maxScroll, curScroll + 1);
+          draw();
+          return;
+        }
+        if (key.name === "pageup") {
+          modal.scroll = Math.max(0, curScroll - pageStep);
+          draw();
+          return;
+        }
+        if (key.name === "pagedown") {
+          modal.scroll = Math.min(maxScroll, curScroll + pageStep);
+          draw();
+          return;
+        }
+        if (key.name === "home") {
+          modal.scroll = 0;
+          draw();
+          return;
+        }
+        if (key.name === "end") {
+          modal.scroll = maxScroll;
           draw();
         }
         return;

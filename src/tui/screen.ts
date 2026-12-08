@@ -184,6 +184,151 @@ export function truncateAnsi(
 }
 
 /**
+ * Word- and token-wraps an ANSI-styled string so every output line fits
+ * `<= maxWidth` visible display columns while preserving active SGR styles.
+ */
+export function wrapAnsi(text: string, maxWidth: number): string[] {
+  if (maxWidth <= 0) return [""];
+
+  const segments = text.split(/\r?\n/);
+  const result: string[] = [];
+
+  type WrapToken =
+    | { type: "ansi"; raw: string; isSgr: boolean; isReset: boolean }
+    | { type: "glyph"; ch: string; width: number; isSpace: boolean };
+
+  for (const seg of segments) {
+    if (visibleLength(seg) <= maxWidth) {
+      result.push(seg);
+      continue;
+    }
+
+    const tokens: WrapToken[] = [];
+    let i = 0;
+    while (i < seg.length) {
+      if (seg[i] === "\x1b") {
+        const rest = seg.slice(i);
+        const csi = CSI_PREFIX_RE.exec(rest);
+        if (csi) {
+          const seq = csi[0];
+          const isSgr = seq.endsWith("m");
+          const params = seq.slice(2, -1);
+          const isReset =
+            isSgr && (params === "" || params === "0" || params.split(";").includes("0"));
+          tokens.push({ type: "ansi", raw: seq, isSgr, isReset });
+          i += seq.length;
+          continue;
+        }
+        const ss3 = SS3_PREFIX_RE.exec(rest);
+        if (ss3) {
+          tokens.push({ type: "ansi", raw: ss3[0], isSgr: false, isReset: false });
+          i += ss3[0].length;
+          continue;
+        }
+      }
+
+      const cp = seg.codePointAt(i);
+      if (cp === undefined) break;
+      const ch = String.fromCodePoint(cp);
+      const width = charDisplayWidth(cp);
+      tokens.push({ type: "glyph", ch, width, isSpace: ch === " " || ch === "\t" });
+      i += ch.length;
+    }
+
+    const segLines: string[] = [];
+    let activeSgr: string[] = [];
+    let cur = "";
+    let curVis = 0;
+    let hasAnsiInCur = false;
+    let hadNonSpace = false;
+    let lastSpace: {
+      curAtSpace: string;
+      hasAnsiAtSpace: boolean;
+      resumeIdx: number;
+      sgrAtSpace: string[];
+    } | null = null;
+
+    let ti = 0;
+    while (ti < tokens.length) {
+      const tok = tokens[ti];
+      if (tok.type === "ansi") {
+        cur += tok.raw;
+        hasAnsiInCur = true;
+        if (tok.isReset) {
+          activeSgr = [];
+        } else if (tok.isSgr) {
+          activeSgr.push(tok.raw);
+        }
+        ti += 1;
+        continue;
+      }
+
+      if (curVis > 0 && curVis + tok.width > maxWidth) {
+        if (tok.isSpace) {
+          segLines.push(
+            cur + (hasAnsiInCur && activeSgr.length > 0 ? ANSI.reset : ""),
+          );
+          cur = activeSgr.join("");
+          curVis = 0;
+          hasAnsiInCur = cur.length > 0;
+          hadNonSpace = false;
+          lastSpace = null;
+          ti += 1;
+          continue;
+        }
+        if (lastSpace) {
+          segLines.push(
+            lastSpace.curAtSpace +
+              (lastSpace.hasAnsiAtSpace && lastSpace.sgrAtSpace.length > 0
+                ? ANSI.reset
+                : ""),
+          );
+          activeSgr = [...lastSpace.sgrAtSpace];
+          cur = activeSgr.join("");
+          curVis = 0;
+          hasAnsiInCur = cur.length > 0;
+          hadNonSpace = false;
+          ti = lastSpace.resumeIdx;
+          lastSpace = null;
+          continue;
+        }
+        segLines.push(
+          cur + (hasAnsiInCur && activeSgr.length > 0 ? ANSI.reset : ""),
+        );
+        cur = activeSgr.join("");
+        curVis = 0;
+        hasAnsiInCur = cur.length > 0;
+        hadNonSpace = false;
+        lastSpace = null;
+        continue;
+      }
+
+      if (tok.isSpace && hadNonSpace) {
+        lastSpace = {
+          curAtSpace: cur,
+          hasAnsiAtSpace: hasAnsiInCur,
+          resumeIdx: ti + 1,
+          sgrAtSpace: [...activeSgr],
+        };
+      } else if (!tok.isSpace) {
+        hadNonSpace = true;
+      }
+
+      cur += tok.ch;
+      curVis += tok.width;
+      ti += 1;
+    }
+
+    if (curVis > 0 || segLines.length === 0) {
+      segLines.push(cur + (hasAnsiInCur && activeSgr.length > 0 ? ANSI.reset : ""));
+    }
+    result.push(...segLines);
+  }
+
+  return result;
+}
+
+/**
  * Truncates or pads an ANSI-styled string to an exact visible width.
  */
 export function padAnsi(

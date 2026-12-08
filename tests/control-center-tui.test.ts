@@ -27,6 +27,7 @@ import {
   stripAnsi,
   truncateAnsi,
   visibleLength,
+  wrapAnsi,
 } from "../src/tui/screen.js";
 import { buildConfigFromWizardAnswers, writeSetupConfig } from "../src/tui/setup.js";
 import {
@@ -125,8 +126,33 @@ describe("Terminal screen utilities & cross-platform key parser", () => {
     expect(visibleLength("中A")).toBe(3);
     expect(visibleLength("e\u0301")).toBe(1);
     const trunc = truncateAnsi("\x1b[36mHello世界\x1b[0m", 7);
+    expect(trunc).toBeTruthy();
     expect(visibleLength(trunc)).toBeLessThanOrEqual(7);
     expect(stripAnsi(trunc)).toBe("Hello…");
+  });
+
+  it("wraps long plain and ANSI-styled lines without dropping tokens or overflowing width", () => {
+    expect(wrapAnsi("short line", 40)).toEqual(["short line"]);
+
+    const wrappedPlain = wrapAnsi(
+      "alpha beta gamma delta-super-long-token-without-spaces-1234567890",
+      18,
+    );
+    expect(wrappedPlain.length).toBeGreaterThan(2);
+    for (const line of wrappedPlain) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(18);
+    }
+    expect(stripAnsi(wrappedPlain.join(" "))).toContain("1234567890");
+
+    const styled = `\x1b[31mError from gateway: upstream_token_quota_exceeded_request_id_abcdef123456\x1b[0m`;
+    const wrappedStyled = wrapAnsi(styled, 24);
+    expect(wrappedStyled.length).toBeGreaterThan(2);
+    for (const line of wrappedStyled) {
+      expect(visibleLength(line)).toBeLessThanOrEqual(24);
+      expect(line.endsWith("\x1b[0m")).toBe(true);
+    }
+    expect(wrappedStyled[1].startsWith("\x1b[31m")).toBe(true);
+    expect(wrappedStyled.map(stripAnsi).join("")).toContain("request_id_abcdef123456");
   });
 });
 
@@ -920,5 +946,57 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
       "custom-gw:DeepSeek-V4-Flash",
     ]);
     expect(filtered).not.toContain("openai:o3");
+  });
+
+  it("expands info details modal nearly full terminal width and wraps long log lines cleanly", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-tui-wide-modal-"));
+    tempDirs.push(dir);
+    const cfgPath = path.join(dir, "config.yaml");
+    const { yaml } = buildConfigFromWizardAnswers({
+      preset: "gemini-free",
+      acpProfiles: [],
+      defaultProfile: "auto:quality",
+      autoCalibrate: false,
+      cascadeVerifyEnabled: true,
+      allowSelfAnswer: true,
+      host: "127.0.0.1",
+      port: 4000,
+    });
+    writeSetupConfig(cfgPath, yaml);
+
+    const state = createInitialTuiState({ configPath: cfgPath, unicode: true });
+    const longLogLine =
+      "  ! [retry][light-only] frn-08 (frontier) gw/model-fast 412ms err:HTTP 503 service temporarily overloaded at node-east-04 (req-id=req_tail_marker_9981)";
+    state.modal = {
+      kind: "info",
+      id: "job-progress",
+      title: "Live Progress — Benchmark",
+      lines: [
+        "Overview: 12/32 completed",
+        longLogLine,
+      ],
+      scroll: 0,
+      exportSlug: "benchmark-report",
+    };
+
+    // Wide terminal (170 cols): info modal expands to cols - 4 (166 cols) and renders the full log line untruncated
+    const wideFrame = renderTuiFrame(state, 170, 36);
+    expect(wideFrame.length).toBeLessThanOrEqual(36);
+    for (const line of wideFrame) expect(visibleLength(line)).toBeLessThanOrEqual(170);
+    const widePlain = wideFrame.map(stripAnsi);
+    const boxTop = widePlain.find((l) => l.includes("Live Progress — Benchmark"));
+    expect(boxTop).toBeDefined();
+    expect(boxTop!.lastIndexOf("╮") - boxTop!.indexOf("╭") + 1).toBe(166);
+    expect(widePlain.some((l) => l.includes(longLogLine.trim()))).toBe(true);
+    expect(widePlain.join("\n")).toContain("req_tail_marker_9981");
+
+    // Compact terminal (80x24): long log line wraps cleanly so tail marker remains visible inside <= 80 cols
+    const narrowFrame = renderTuiFrame(state, 80, 24);
+    expect(narrowFrame.length).toBeLessThanOrEqual(24);
+    for (const line of narrowFrame) expect(visibleLength(line)).toBeLessThanOrEqual(80);
+    const narrowPlain = narrowFrame.map(stripAnsi).join("\n");
+    expect(narrowPlain).toContain("frn-08");
+    expect(narrowPlain).toContain("req_tail_marker_9981");
+    expect(narrowPlain).toContain("e: export .md/.json");
   });
 });
