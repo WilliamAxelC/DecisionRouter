@@ -1411,7 +1411,7 @@ export function buildConfigFromWizardDraft(
             vision: t2,
             long_context: t2,
             coding,
-            reasoning: t3,
+            reasoning: [],
           },
         }
       : {
@@ -1423,7 +1423,7 @@ export function buildConfigFromWizardDraft(
             vision: t2,
             long_context: t2,
             coding,
-            reasoning: t3,
+            reasoning: [],
           },
         };
 

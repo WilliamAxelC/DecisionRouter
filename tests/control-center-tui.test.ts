@@ -400,6 +400,7 @@ describe("5-step ACP / API / 3-Tier / Classifier Setup Wizard", () => {
     });
     expect(apiBuilt.config.decisionModel.provider).toBe("anthropic");
     expect(apiBuilt.preflight.ok).toBe(true);
+    expect(apiBuilt.config.tiers.specialists.reasoning).toEqual([]);
 
     // 4. Legacy `providers.acp` preserves `usesProfiles` & `templateId: "agy"`, and custom Flash model persists
     const legacyAcpWiz = createSetupWizardState({

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **`hard` 16-Task Benchmark Preset (`src/router/benchmark-suite.ts`, `src/cli.ts`, `src/tui/app.ts`, `src/index.ts`)**:
+  - Added `HARD_BENCHMARK_TASKS` (4 harder `complex` + 4 harder `frontier` tasks covering Python late-binding/mutable-default traps, SQL 3VL `LEFT JOIN` filtering, LFU/LRU eviction, CRT, restricted permutations, state-space shortest path with coupon, modular exponentiation, and Grundy subtraction games) selectable via `--preset hard` in CLI or `hard` in the TUI `[b]` Benchmark modal (`4` trivial + `4` standard + `4` hard complex + `4` hard frontier).
+
+### Changed
+- **Strict Coding/Reasoning Specialist Overrides & Audit Scoring (`src/router/engine.ts`, `src/router/gemini-classifier.ts`, `src/router/benchmark-suite.ts`, `src/tui/setup-wizard.ts`, `config.example.yaml`)**:
+  - Raised `coding` / `math_reasoning` domain probe promotion threshold from `0.65` to `0.80`, skipped promoting to `specialist` when `tiers.specialists.<kind>[0]` resolves to the exact same model/thinking level as the chosen tier's primary candidate, stopped Setup Wizard from auto-duplicating `tier3` into `specialists.reasoning`, commented out optional `coding`/`reasoning` specialists in `config.example.yaml` (keeping `vision` and `long_context` capability specialists), and updated `RoutingAuditSummary` so high-tier `specialist` overrides are not miscounted as `underRouted`.
+
 ### Fixed
 - **IPv4-First DNS for VPNs, Current Gemini Classifier Defaults & Benchmark/Calibration Grading (`src/cli.ts`, `src/index.ts`, `src/config/schema.ts`, `src/config/editor.ts`, `src/tui/{setup,setup-wizard,app}.ts`, `src/router/{calibration-suite,benchmark-suite}.ts`, `config.example.yaml`)**:
   - Set `dns.setDefaultResultOrder("ipv4first")` at CLI and server startup so Node `fetch()` does not stall on IPv6 `AAAA` lookups over IPv4-only VPN tunnels.

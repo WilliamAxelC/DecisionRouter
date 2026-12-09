@@ -25,6 +25,7 @@ export {
 } from "./router/auto-calibrator.js";
 export {
   BENCHMARK_TASKS,
+  HARD_BENCHMARK_TASKS,
   formatBenchmarkMarkdown,
   formatBenchmarkReport,
   parseCandidateKey,

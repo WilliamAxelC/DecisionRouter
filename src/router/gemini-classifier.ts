@@ -553,11 +553,11 @@ export class GeminiDecisionClassifier {
     const domainConf =
       domainAns?.confidence !== undefined ? Number(domainAns.confidence) : undefined;
     let domain: SpecialistKind | undefined;
-    if (domainAns?.choice === "coding" && (domainConf ?? 0) >= 0.65) {
+    if (domainAns?.choice === "coding" && (domainConf ?? 0) >= 0.8) {
       domain = "coding";
     } else if (
       domainAns?.choice === "math_reasoning" &&
-      (domainConf ?? 0) >= 0.65
+      (domainConf ?? 0) >= 0.8
     ) {
       domain = "reasoning";
     }

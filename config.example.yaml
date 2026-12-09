@@ -313,20 +313,15 @@ tiers:
         model: "gemini-3.8-flash"
       - provider: "openai"
         model: "gpt-4.1"
-    coding:
-      - provider: "anthropic"
-        model: "claude-sonnet-4-6"
-      - provider: "openai"
-        model: "gpt-4.1"
-      - provider: "gemini"
-        model: "gemini-3.8-flash"
-    reasoning:
-      - provider: "openai"
-        model: "o4-mini"
-      - provider: "gemini"
-        model: "gemini-3.8-flash"
-      - provider: "anthropic"
-        model: "claude-opus-4-6"
+    # Optional cross-vendor overrides (empty by default so the calibrated tier ladder handles coding/reasoning)
+    # coding:
+    #   - provider: "anthropic"
+    #     model: "claude-sonnet-4-6"
+    #   - provider: "openai"
+    #     model: "gpt-4.1"
+    # reasoning:
+    #   - provider: "openai"
+    #     model: "o4-mini"
 
 profiles:
   auto:

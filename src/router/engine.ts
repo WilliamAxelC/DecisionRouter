@@ -744,7 +744,19 @@ export class DecisionEngine {
           profile.maxTier !== "standard" &&
           this.config.tiers.specialists[specialist].length > 0
         ) {
-          chosenTier = "specialist";
+          const specPrimary = this.config.tiers.specialists[specialist][0];
+          const tierPrimary = this.config.tiers[chosenTier][0];
+          const isDistinctOverride =
+            !tierPrimary ||
+            specPrimary.provider !== tierPrimary.provider ||
+            specPrimary.model !== tierPrimary.model ||
+            (specPrimary.thinkingLevel ?? undefined) !==
+              (tierPrimary.thinkingLevel ?? undefined);
+          if (isDistinctOverride) {
+            chosenTier = "specialist";
+          } else {
+            specialist = undefined;
+          }
         } else {
           specialist = undefined;
         }

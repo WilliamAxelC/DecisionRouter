@@ -907,13 +907,14 @@ describe("DecisionRouter v2 multi-probe, smart escalation, inertia & cascade ret
         frontier: [{ provider: "acp", model: "gemini-4-neon", thinkingLevel: "HIGH" }],
         specialists: {
           coding: [{ provider: "acp", model: "claude-opus-5-5", thinkingLevel: "HIGH" }],
+          reasoning: [{ provider: "acp", model: "gemini-4-neon", thinkingLevel: "HIGH" }],
         },
       },
     });
 
     const engine = new DecisionEngine(config);
 
-    // High-risk coding request promotes to tiers.specialists.coding
+    // High-risk coding request promotes to tiers.specialists.coding (distinct from complex/frontier)
     const codingPlan = await engine.decide(
       parseOpenAIRequest({
         model: "auto",
@@ -925,7 +926,34 @@ describe("DecisionRouter v2 multi-probe, smart escalation, inertia & cascade ret
     expect(codingPlan.decision.selectedProvider).toBe("acp");
     expect(codingPlan.decision.selectedModel).toBe("claude-opus-5-5");
 
+    // Moderate domainConfidence (0.70 < 0.80) keeps calibrated tier instead of hijacking to specialist
+    domainConfidence = 0.7;
+    const modConfPlan = await engine.decide(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: "Write a clean parser helper function in TypeScript" }],
+      }),
+    );
+    expect(modConfPlan.decision.tier).toBe("complex");
+    expect(modConfPlan.decision.specialist).toBeUndefined();
+
+    // When specialist primary is identical to the chosen tier's primary, keep frontier/complex (no redundant relabeling)
+    domainChoice = "math_reasoning";
+    domainConfidence = 0.92;
+    riskOverride = 0.9;
+    const redundantReasonPlan = await engine.decide(
+      parseOpenAIRequest({
+        model: "auto",
+        messages: [{ role: "user", content: "Prove convergence of distributed consensus protocol" }],
+      }),
+    );
+    expect(redundantReasonPlan.decision.tier).toBe("frontier");
+    expect(redundantReasonPlan.decision.specialist).toBeUndefined();
+    expect(redundantReasonPlan.decision.selectedModel).toBe("gemini-4-neon");
+
     // Low-risk coding question stays on standard/trivial light tier (no over-routing)
+    domainChoice = "coding";
+    domainConfidence = 0.9;
     riskOverride = 0.1;
     const trivialCodingPlan = await engine.decide(
       parseOpenAIRequest({
