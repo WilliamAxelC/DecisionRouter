@@ -1,7 +1,14 @@
 #!/usr/bin/env node
+import dns from "node:dns";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {
+  // ignore on runtimes without ipv4first support
+}
 import { loadConfig } from "./config/loader.js";
 import { parseOpenAIRequest } from "./protocols/openai.js";
 import {

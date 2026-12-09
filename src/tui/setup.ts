@@ -1124,13 +1124,13 @@ export function buildConfigFromWizardAnswers(answers: SetupWizardAnswers): {
     classifierMode === "gemini-flash"
       ? [
           {
-            id: "gemini-2.5-flash-lite",
+            id: "gemini-3.5-flash-lite",
             api: "generateContent" as const,
             rpm: 15,
             rpd: 1000,
           },
           {
-            id: "gemini-2.5-flash",
+            id: "gemini-3.5-flash",
             api: "generateContent" as const,
             rpm: 10,
             rpd: 250,

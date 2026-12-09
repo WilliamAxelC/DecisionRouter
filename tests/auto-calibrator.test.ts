@@ -9,8 +9,11 @@ import {
 } from "../src/router/auto-calibrator.js";
 import {
   CALIBRATION_PROBES,
+  extractFinalInteger,
   formatActiveCalibrationReport,
+  parseJsonValue,
   runActiveCalibration,
+  stripAcpAnnotations,
 } from "../src/router/calibration-suite.js";
 import { DecisionEngine } from "../src/router/engine.js";
 import { createApp } from "../src/server.js";
@@ -1294,5 +1297,24 @@ describe("AutoCalibrator cold-start priors, online updates, and engine integrati
     expect(txt).toContain("Theoretical Gemini API Comparison");
     expect(md).toContain("## Decision Model Latency");
     expect(md).toContain("Theoretical Gemini API Comparison");
+  });
+
+  it("strips complete and truncated ⟦ ... ⟧ ACP annotations before integer and JSON grading", () => {
+    expect(
+      stripAcpAnnotations(
+        "8 ⟦ 计数题 n∈1..200 且 n≡1(mod 7) 且不被 2,3,5 整除｜完成：答案 8，即 1, 29, 43, 71, 113, 127, 16",
+      ),
+    ).toBe("8");
+    expect(
+      extractFinalInteger(
+        "8 ⟦ 计数题 n∈1..200 且 n≡1(mod 7) 且不被 2,3,5 整除｜完成：答案 8，即 1, 29, 43, 71, 113, 127, 16",
+      ),
+    ).toBe(8);
+    expect(
+      parseJsonValue(
+        '{"host": "router.local", "port": 4000} ⟦ URL host port 提取｜完成：返回 {"host":"router.',
+      ),
+    ).toEqual({ host: "router.local", port: 4000 });
+    expect(stripAcpAnnotations("FINAL: ok ⟦ done ⟧")).toBe("FINAL: ok");
   });
 });

@@ -1251,4 +1251,75 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
     expect(fastOverhead?.geminiApiProjection?.decisionDeltaP50Ms).toBeLessThan(0);
     expect(fastOverhead?.geminiApiProjection?.note).toContain("already");
   });
+
+  it("strips ACP ⟦ ... ⟧ annotations, sets tier-aware max_tokens (2048/4096), and defaults decisionModel to gemini-decision-1", async () => {
+    const defaultCfg = RouterConfigSchema.parse({});
+    expect(defaultCfg.decisionModel.timeoutMs).toBe(4000);
+    expect(defaultCfg.decisionModel.models[0]).toMatchObject({
+      id: "gemini-decision-1",
+      api: "decisions",
+    });
+    expect(defaultCfg.decisionModel.models[1]?.id).toBe("gemini-3.5-flash-lite");
+
+    const seenMaxTokens: Array<{ prompt: string; maxTokens: number }> = [];
+    const byPrompt = new Map(BENCHMARK_TASKS.map((t) => [t.prompt, t]));
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model?: string;
+          max_tokens?: number;
+          messages?: Array<{ content?: string }>;
+        };
+        const prompt = String(body.messages?.[body.messages.length - 1]?.content ?? "");
+        const task = byPrompt.get(prompt);
+        seenMaxTokens.push({ prompt, maxTokens: Number(body.max_tokens ?? 0) });
+        const content = task
+          ? `${task.expectedHint} ⟦ task summary with extra number 999 and {"truncated":`
+          : "OK";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "acp-annot",
+            model: body.model ?? "m",
+            choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 20, completion_tokens: 10 },
+          }),
+        );
+      });
+    });
+    serversToClose.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+
+    const cfg = RouterConfigSchema.parse({
+      providers: {
+        mock: { type: "openai", baseUrl, apiKey: "k", models: { m: {} } },
+      },
+      tiers: {
+        trivial: [{ provider: "mock", model: "m" }],
+        standard: [{ provider: "mock", model: "m" }],
+        complex: [{ provider: "mock", model: "m" }],
+        frontier: [{ provider: "mock", model: "m" }],
+      },
+    });
+
+    const report = await runBenchmarkSuite({
+      config: cfg,
+      preset: "fast",
+      mode: "router-only",
+      useClassifier: false,
+      skipPreflight: true,
+      concurrency: 4,
+    });
+    expect(report.arms.decisionRouter?.accuracyPct).toBe(100);
+
+    const fastTasks = selectBenchmarkTasks("fast");
+    for (const t of fastTasks) {
+      const rec = seenMaxTokens.find((s) => s.prompt === t.prompt);
+      const expectedMax = t.band === "complex" || t.band === "frontier" ? 4096 : 2048;
+      expect(rec?.maxTokens).toBe(expectedMax);
+    }
+  });
 });

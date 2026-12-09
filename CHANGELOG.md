@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- **IPv4-First DNS for VPNs, Current Gemini Classifier Defaults & Benchmark/Calibration Grading (`src/cli.ts`, `src/index.ts`, `src/config/schema.ts`, `src/config/editor.ts`, `src/tui/{setup,setup-wizard,app}.ts`, `src/router/{calibration-suite,benchmark-suite}.ts`, `config.example.yaml`)**:
+  - Set `dns.setDefaultResultOrder("ipv4first")` at CLI and server startup so Node `fetch()` does not stall on IPv6 `AAAA` lookups over IPv4-only VPN tunnels.
+  - Defaulted `DecisionModelConfigSchema` (`timeoutMs: 4000`, `models[0]: gemini-decision-1` Decisions API with `gemini-3.5-flash-lite` fallback) and replaced retired `gemini-2.5-*` defaults across setup, TUI classifier pickers, `updateClassifierSettings`, and `config.example.yaml` with `gemini-3.5-flash-lite` / `gemini-3.5-flash` / `gemini-3.8-flash`.
+  - Added `stripAcpAnnotations` to strip complete or truncated `⟦ ... ⟧` ACP session annotations before integer/JSON/probe grading, raised benchmark/calibration `maxTokens` (`2048` for `trivial`/`standard`, `4096` for `complex`/`frontier`) so reasoning models do not truncate to `(empty)`, and auto-serialized `DecisionRouter` benchmark execution to `concurrency=1` when single-profile ACP providers are in the active tiers.
+
 ### Added
 - **Decision Model Latency & Theoretical Gemini API Projection (`src/router/classifier-metrics.ts`, `src/router/benchmark-suite.ts`, `src/router/calibration-suite.ts`, `src/utils/report-export.ts`, `src/index.ts`)**:
   - Added dedicated decision-model latency telemetry (`endpointKind`: `local`/`custom-api`/`gemini`/`heuristic`, `classifiedAvgMs`/`classifiedP50Ms`/`classifiedP95Ms`/`classifiedMinMs`/`classifiedMaxMs`, `decisionLatencySharePct`, and `classifierLatency` on active calibration reports, including `routing-only` benchmarks).

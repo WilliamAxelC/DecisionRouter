@@ -1,4 +1,11 @@
+import dns from "node:dns";
 import { serve } from "@hono/node-server";
+
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {
+  // ignore on runtimes without ipv4first support
+}
 import { loadConfig } from "./config/loader.js";
 import type { RouterConfig } from "./config/schema.js";
 import { AcpAdapter } from "./providers/acp-adapter.js";
@@ -45,6 +52,7 @@ export {
   CALIBRATION_PROBES,
   formatActiveCalibrationReport,
   runActiveCalibration,
+  stripAcpAnnotations,
   type ActiveCalibrationReport,
   type CalibrationProgressEvent,
   type RunActiveCalibrationOptions,
