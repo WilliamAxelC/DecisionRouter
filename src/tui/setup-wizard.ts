@@ -168,7 +168,7 @@ export const ACP_AGENT_TEMPLATES: AcpAgentTemplate[] = [
     defaultCommand: "gemini",
     defaultArgs: ["--experimental-acp"],
     thinkingSuffix: false,
-    defaultModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    defaultModels: ["gemini-3.5-flash", "gemini-3.5-flash-lite"],
   },
   {
     id: "goose",
@@ -906,7 +906,7 @@ export function createSetupWizardState(opts: {
       classifierKind = "gemini-decisions";
     } else {
       classifierKind = "gemini-flash";
-      classifierModelId = String(dmModels[0]?.id ?? "gemini-2.5-flash-lite");
+      classifierModelId = String(dmModels[0]?.id ?? "gemini-3.5-flash-lite");
     }
 
     const profiles = asObj(raw.profiles);
@@ -1459,11 +1459,11 @@ export function buildConfigFromWizardDraft(
       ],
     };
   } else if (draft.classifierKind === "gemini-flash") {
-    const primaryFlash = draft.classifierModelId || "gemini-2.5-flash-lite";
+    const primaryFlash = draft.classifierModelId || "gemini-3.5-flash-lite";
     const secondaryFlash =
-      primaryFlash === "gemini-2.5-flash-lite"
-        ? "gemini-2.5-flash"
-        : "gemini-2.5-flash-lite";
+      primaryFlash === "gemini-3.5-flash-lite"
+        ? "gemini-3.5-flash"
+        : "gemini-3.5-flash-lite";
     decisionModel = {
       provider: "gemini",
       baseUrl: "https://generativelanguage.googleapis.com/v1beta",
@@ -2198,7 +2198,7 @@ export function renderSetupWizardBody(
         model:
           draft.classifierKind === "gemini-flash" && draft.classifierModelId
             ? draft.classifierModelId
-            : "gemini-2.5-flash-lite",
+            : "gemini-3.5-flash-lite",
         badge: gemSet
           ? `${ANSI.green}${okChar} GEMINI key${ANSI.reset}`
           : `${ANSI.yellow}! key miss${ANSI.reset}`,

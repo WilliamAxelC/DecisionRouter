@@ -3289,19 +3289,14 @@ export async function runControlCenterTui(opts?: {
             value: "gemini-decisions|gemini-decision-1",
           },
           {
-            label: "gemini-2.5-flash-lite",
-            hint: "ultra-fast Flash Lite JSON classifier",
-            value: "gemini-flash|gemini-2.5-flash-lite",
-          },
-          {
-            label: "gemini-2.5-flash",
-            hint: "balanced Gemini Flash classifier",
-            value: "gemini-flash|gemini-2.5-flash",
-          },
-          {
             label: "gemini-3.5-flash-lite",
-            hint: "latest Flash Lite JSON classifier",
+            hint: "ultra-fast Flash Lite JSON classifier",
             value: "gemini-flash|gemini-3.5-flash-lite",
+          },
+          {
+            label: "gemini-3.5-flash",
+            hint: "balanced Gemini Flash classifier",
+            value: "gemini-flash|gemini-3.5-flash",
           },
         ],
         selectedIndex: 0,
@@ -6052,7 +6047,7 @@ export async function runControlCenterTui(opts?: {
           if (row.id === "dm.mode") {
             options = [
               { label: "gemini-decisions", hint: "Decisions API + inline self-answer", value: "gemini-decisions" },
-              { label: "gemini-flash", hint: "gemini-2.5-flash-lite / flash", value: "gemini-flash" },
+              { label: "gemini-flash", hint: "gemini-3.5-flash-lite / flash", value: "gemini-flash" },
               { label: "custom-api", hint: "Custom OpenAI / Anthropic / Gemini URL & model", value: "custom-api" },
               { label: "heuristic-only", hint: "Zero external classifier calls", value: "heuristic-only" },
             ];

@@ -158,6 +158,14 @@ describe("Raw YAML config editor", () => {
     const raw2 = updateServerSettings(raw, { port: 4445 });
     const saved2 = saveRawConfig(cfgPath, raw2);
     expect(saved2.backupPath).toBe(`${cfgPath}.bak`);
+
+    // gemini-flash classifier mode uses current 3.5-flash-lite / 3.5-flash models (not retired 2.5)
+    const flashRaw = updateClassifierSettings(raw2, { mode: "gemini-flash" });
+    const flashDm = flashRaw.decisionModel as { models?: Array<{ id?: string }> };
+    expect(flashDm.models?.map((m) => m.id)).toEqual([
+      "gemini-3.5-flash-lite",
+      "gemini-3.5-flash",
+    ]);
     expect(fs.readFileSync(saved2.backupPath!, "utf8")).toContain("port: 4444");
 
     // Validation errors on out-of-range settings

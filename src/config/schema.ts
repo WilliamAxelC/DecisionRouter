@@ -81,7 +81,7 @@ export const DecisionModelConfigSchema = z.object({
   authPrefix: z.string().optional(),
   headers: z.record(z.string()).default({}),
   queryParams: z.record(z.string()).default({}),
-  timeoutMs: z.number().int().positive().default(600),
+  timeoutMs: z.number().int().positive().default(4000),
   maxContextChars: z.number().int().positive().default(1800),
   cacheTtlSec: z.number().int().nonnegative().default(60),
   allowSelfAnswer: z.boolean().default(true),
@@ -90,8 +90,8 @@ export const DecisionModelConfigSchema = z.object({
   models: z
     .array(DecisionModelEntrySchema)
     .default([
-      { id: "gemini-2.5-flash-lite", rpm: 15, rpd: 1000 },
-      { id: "gemini-2.5-flash", rpm: 10, rpd: 250 },
+      { id: "gemini-decision-1", api: "decisions", rpm: 200, tpm: 50_000, rpd: 10_000 },
+      { id: "gemini-3.5-flash-lite", api: "generateContent", rpm: 15, rpd: 1000 },
     ]),
 });
 

@@ -210,8 +210,8 @@ export function updateClassifierSettings(
     dm.provider = "gemini";
     dm.baseUrl = "https://generativelanguage.googleapis.com/v1beta";
     dm.models = [
-      { id: "gemini-2.5-flash-lite", api: "generateContent", rpm: 15, rpd: 1000 },
-      { id: "gemini-2.5-flash", api: "generateContent", rpm: 10, rpd: 250 },
+      { id: "gemini-3.5-flash-lite", api: "generateContent", rpm: 15, rpd: 1000 },
+      { id: "gemini-3.5-flash", api: "generateContent", rpm: 10, rpd: 250 },
     ];
     const keys = Array.isArray(dm.apiKeys) ? dm.apiKeys : [];
     if (keys.length === 0) {

@@ -128,14 +128,22 @@ export interface RunActiveCalibrationOptions {
   onProgress?: (ev: CalibrationProgressEvent) => void;
 }
 
+/**
+ * Strips trailing or inline ACP session summary blocks (`⟦ ... ⟧`, including truncated tails)
+ * appended by agent runtimes so deterministic graders only inspect the model's actual answer.
+ */
+export function stripAcpAnnotations(text: string): string {
+  return text.replace(/\s*⟦[\s\S]*?(?:⟧|$)/g, "").trim();
+}
+
 function stripCodeFences(text: string): string {
-  const trimmed = text.trim();
+  const trimmed = stripAcpAnnotations(text);
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   return (fenced ? fenced[1] : trimmed).trim();
 }
 
 export function extractFinalInteger(text: string): number | null {
-  const trimmed = text.trim();
+  const trimmed = stripAcpAnnotations(text);
   if (!trimmed) return null;
   if (/^-?\d+$/.test(trimmed)) {
     return Number(trimmed);
@@ -503,7 +511,8 @@ function buildProbeRequest(
     ...(probe.responseFormat ? { responseFormat: probe.responseFormat } : {}),
     ...(cand?.thinkingLevel ? { thinkingLevel: cand.thinkingLevel } : {}),
     temperature: 0,
-    maxTokens: 1024,
+    maxTokens:
+      probe.band === "complex" || probe.band === "frontier" ? 4096 : 2048,
     stream: false,
     headers: {},
   };
@@ -742,7 +751,7 @@ export async function runActiveCalibration(
             options.signal,
           );
           const text = await raceWithAbort(extractResultText(result), options.signal);
-          passed = job.probe.grade(text);
+          passed = job.probe.grade(stripAcpAnnotations(text));
         },
         {
           maxRetries,

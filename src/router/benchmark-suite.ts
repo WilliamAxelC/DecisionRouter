@@ -34,6 +34,7 @@ import {
   parseJsonValue,
   raceWithAbort,
   runWithConcurrency,
+  stripAcpAnnotations,
 } from "./calibration-suite.js";
 import { DecisionEngine } from "./engine.js";
 import {
@@ -732,7 +733,8 @@ function buildCanonicalBenchmarkReq(
       model: modelName,
       messages: [{ role: "user", content: task.prompt }],
       temperature: 0,
-      max_tokens: 1024,
+      max_tokens:
+        task.band === "complex" || task.band === "frontier" ? 4096 : 2048,
       ...(task.responseFormat ? { response_format: task.responseFormat } : {}),
     },
     { "x-router-session": `bench-suite-${task.id}-${modelName}` },
@@ -1825,9 +1827,10 @@ export async function runBenchmarkSuite(
               options.signal,
             );
             lastAttemptMs = Number((performance.now() - attemptStart).toFixed(1));
-            passed = task.grade(text);
+            const cleanText = stripAcpAnnotations(text);
+            passed = task.grade(cleanText);
             if (!passed) {
-              const norm = text.replace(/\s+/g, " ").trim();
+              const norm = (cleanText || text).replace(/\s+/g, " ").trim();
               actualSnippet = norm ? norm.slice(0, 80) : "(empty)";
             } else {
               actualSnippet = undefined;
@@ -2278,9 +2281,10 @@ export async function runBenchmarkSuite(
             options.signal,
           );
           lastUpstreamMs = Number((performance.now() - execStart).toFixed(1));
-          passed = task.grade(text);
+          const cleanText = stripAcpAnnotations(text);
+          passed = task.grade(cleanText);
           if (!passed) {
-            const norm = text.replace(/\s+/g, " ").trim();
+            const norm = (cleanText || text).replace(/\s+/g, " ").trim();
             actualSnippet = norm ? norm.slice(0, 80) : "(empty)";
           } else {
             actualSnippet = undefined;
@@ -2402,9 +2406,11 @@ export async function runBenchmarkSuite(
     };
 
     const indexedTasks = tasks.map((task, idx) => ({ task, idx }));
+    const routerArmConcurrency =
+      singleProfileAcpRouterQueued.size > 0 ? 1 : concurrency;
     await runWithConcurrency(
       indexedTasks,
-      concurrency,
+      routerArmConcurrency,
       async ({ task, idx }) => {
         const rec = await executeRouterTask(task, undefined, false);
         if (!rec || options.signal?.aborted) return;
@@ -2774,7 +2780,7 @@ export async function runBenchmarkSuite(
   }
   if (singleProfileAcpRouterQueued.size > 0) {
     warnings.push(
-      `Single-profile ACP provider(s) (${[...singleProfileAcpRouterQueued].join(", ")}) ran in DecisionRouter with concurrency=${concurrency}; ACP lock queueing increases per-task latency.`,
+      `Single-profile ACP provider(s) (${[...singleProfileAcpRouterQueued].join(", ")}) detected in DecisionRouter tiers; serialized DecisionRouter arm to concurrency=1 to measure true unqueued routing latency.`,
     );
   }
   if (singleProfileAcpSerializedProviders.size > 0) {

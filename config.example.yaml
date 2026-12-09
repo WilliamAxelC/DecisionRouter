@@ -12,7 +12,7 @@ server:
 decisionModel:
   provider: "gemini"
   baseUrl: "https://generativelanguage.googleapis.com/v1beta"
-  timeoutMs: 600
+  timeoutMs: 4000
   maxContextChars: 1800
   cacheTtlSec: 60
   # Allow the free decision model to answer pure decision/triage/classification tasks directly (tier: "self")
@@ -23,20 +23,16 @@ decisionModel:
     - "${GEMINI_API_KEY:-}"
     - "${GEMINI_API_KEY_2:-}"
   models:
-    # Option A: Google's specialized zero-output-token Decisions API model (recommended if enabled on your key)
-    # - id: "gemini-decision-1"
-    #   api: "decisions"
-    #   rpm: 200
-    #   tpm: 50000
-    #   rpd: 10000
-    - id: "gemini-2.5-flash-lite"
+    # Option A: Google's specialized zero-output-token Decisions API model (recommended default)
+    - id: "gemini-decision-1"
+      api: "decisions"
+      rpm: 200
+      tpm: 50000
+      rpd: 10000
+    - id: "gemini-3.5-flash-lite"
       api: "generateContent"
       rpm: 15
       rpd: 1000
-    - id: "gemini-2.5-flash"
-      api: "generateContent"
-      rpm: 10
-      rpd: 250
 
 providers:
   anthropic:
@@ -103,37 +99,30 @@ providers:
     apiKey: "${GEMINI_API_KEY:-}"
     timeoutMs: 60000
     models:
-      gemini-2.5-flash-lite:
+      gemini-3.5-flash-lite:
         contextWindow: 1000000
         supportsVision: true
         supportsTools: true
         inputPer1M: 0.1
         cachedInputPer1M: 0.025
         outputPer1M: 0.4
-      gemini-2.5-flash:
+      gemini-3.5-flash:
         contextWindow: 1000000
         supportsVision: true
         supportsTools: true
         inputPer1M: 0.3
         cachedInputPer1M: 0.075
         outputPer1M: 2.5
-      gemini-2.5-pro:
-        contextWindow: 1000000
+      gemini-3.8-flash:
+        contextWindow: 1048576
         supportsVision: true
         supportsTools: true
-        inputPer1M: 1.25
-        cachedInputPer1M: 0.31
-        outputPer1M: 10.0
-      # gemini-3.8-flash:
-      #   contextWindow: 1048576
-      #   supportsVision: true
-      #   supportsTools: true
-      #   rpm: 5
-      #   tpm: 250000
-      #   rpd: 20
-      #   inputPer1M: 0.3
-      #   cachedInputPer1M: 0.075
-      #   outputPer1M: 2.5
+        rpm: 5
+        tpm: 250000
+        rpd: 20
+        inputPer1M: 0.3
+        cachedInputPer1M: 0.075
+        outputPer1M: 2.5
       # gemini-4-hydrogen:
       #   contextWindow: 1048576
       #   supportsVision: true
@@ -259,7 +248,7 @@ tiers:
   # ("MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH"), e.g. routing LOW -> XHIGH on one model.
   trivial:
     - provider: "gemini"
-      model: "gemini-2.5-flash-lite"
+      model: "gemini-3.5-flash-lite"
     - provider: "openai"
       model: "gpt-4.1-mini"
     - provider: "anthropic"
@@ -269,7 +258,7 @@ tiers:
 
   standard:
     - provider: "gemini"
-      model: "gemini-2.5-flash"
+      model: "gemini-3.5-flash"
     - provider: "anthropic"
       model: "claude-haiku-4-5"
     - provider: "openai"
@@ -281,7 +270,7 @@ tiers:
     - provider: "openai"
       model: "gpt-4.1"
     - provider: "gemini"
-      model: "gemini-2.5-pro"
+      model: "gemini-3.8-flash"
 
   frontier:
     - provider: "anthropic"
@@ -289,19 +278,19 @@ tiers:
     - provider: "anthropic"
       model: "claude-sonnet-4-6"
     - provider: "gemini"
-      model: "gemini-2.5-pro"
+      model: "gemini-3.8-flash"
 
   specialists:
     vision:
       - provider: "gemini"
-        model: "gemini-2.5-flash"
+        model: "gemini-3.5-flash"
       - provider: "anthropic"
         model: "claude-sonnet-4-6"
       - provider: "openai"
         model: "gpt-4.1"
     long_context:
       - provider: "gemini"
-        model: "gemini-2.5-pro"
+        model: "gemini-3.8-flash"
       - provider: "openai"
         model: "gpt-4.1"
     coding:
@@ -310,12 +299,12 @@ tiers:
       - provider: "openai"
         model: "gpt-4.1"
       - provider: "gemini"
-        model: "gemini-2.5-pro"
+        model: "gemini-3.8-flash"
     reasoning:
       - provider: "openai"
         model: "o4-mini"
       - provider: "gemini"
-        model: "gemini-2.5-pro"
+        model: "gemini-3.8-flash"
       - provider: "anthropic"
         model: "claude-opus-4-6"
 
