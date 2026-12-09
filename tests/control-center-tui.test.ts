@@ -14,7 +14,11 @@ import { RouterConfigSchema } from "../src/config/schema.js";
 import {
   buildEffectiveEnv,
   collectCandidateOptions,
+  collectProviderTestCandidates,
+  collectTierTestCandidates,
   createInitialTuiState,
+  formatModelTestBadge,
+  formatModelTestReportLines,
   renderTuiFrame,
   type BackgroundJobState,
   type TuiTab,
@@ -1129,5 +1133,113 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
     expect(values).toContain("kimi/kimi-k2");
     expect(values).not.toContain("kimi/kimi-k2@LOW");
     expect(values).toContain("explicitThink/reasoner-x@LOW");
+  });
+
+  it("collects per-tier/provider test candidates, formats model test badges & reports, and renders Models page test hints within bounds", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-model-tests-"));
+    tempDirs.push(dir);
+    const state = createInitialTuiState({
+      configPath: path.join(dir, "config.yaml"),
+      initialTab: "models",
+      unicode: true,
+    });
+    state.rawConfig = {
+      providers: {
+        openai: {
+          type: "openai",
+          baseUrl: "http://127.0.0.1:1/v1",
+          apiKey: "k",
+          models: {
+            "fast-m": {},
+            "smart-m": {},
+          },
+        },
+        gemini: {
+          type: "gemini",
+          baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+          apiKey: "g",
+          models: {
+            "gemini-3.5-flash": {},
+          },
+        },
+      },
+      tiers: {
+        trivial: [{ provider: "openai", model: "fast-m" }],
+        standard: [
+          { provider: "openai", model: "fast-m" },
+          { provider: "gemini", model: "gemini-3.5-flash" },
+        ],
+        complex: [{ provider: "openai", model: "smart-m" }],
+        frontier: [{ provider: "openai", model: "smart-m" }],
+      },
+    };
+
+    expect(collectTierTestCandidates(state.rawConfig, "standard")).toEqual([
+      { provider: "openai", model: "fast-m" },
+      { provider: "gemini", model: "gemini-3.5-flash" },
+    ]);
+    expect(collectTierTestCandidates(state.rawConfig)).toEqual([
+      { provider: "openai", model: "fast-m" },
+      { provider: "gemini", model: "gemini-3.5-flash" },
+      { provider: "openai", model: "smart-m" },
+    ]);
+    expect(collectProviderTestCandidates(state.rawConfig, "openai")).toEqual([
+      { provider: "openai", model: "fast-m" },
+      { provider: "openai", model: "smart-m" },
+    ]);
+    expect(collectProviderTestCandidates(state.rawConfig)).toHaveLength(3);
+
+    const okRes = {
+      candidateKey: "openai/fast-m",
+      provider: "openai",
+      model: "fast-m",
+      ok: true,
+      attempts: 1,
+      latencyMs: 312.4,
+    };
+    const failRes = {
+      candidateKey: "openai/smart-m",
+      provider: "openai",
+      model: "smart-m",
+      ok: false,
+      attempts: 2,
+      latencyMs: 910,
+      error: "HTTP 503 upstream overloaded",
+    };
+    state.modelTestResults = {
+      "openai/fast-m": okRes,
+      "openai/smart-m": failRes,
+    };
+
+    expect(stripAnsi(formatModelTestBadge(okRes, true))).toBe("✓ 312ms");
+    expect(stripAnsi(formatModelTestBadge(failRes, true))).toBe("✗ FAIL");
+
+    const reportLines = formatModelTestReportLines("Test openai Models", [okRes, failRes]);
+    expect(reportLines[0]).toBe("Test openai Models — 1/2 OK");
+    expect(reportLines.join("\n")).toContain("✓ OK   openai/fast-m (312ms)");
+    expect(reportLines.join("\n")).toContain("✗ FAIL openai/smart-m (910ms) (2 attempts) | HTTP 503 upstream overloaded");
+
+    for (const subView of ["tiers", "providers"] as const) {
+      state.modelsSubView = subView;
+      for (const { cols, rows } of [
+        { cols: 80, rows: 24 },
+        { cols: 120, rows: 36 },
+      ]) {
+        const frame = renderTuiFrame(state, cols, rows);
+        expect(frame.length).toBeLessThanOrEqual(rows);
+        for (const line of frame) {
+          expect(visibleLength(line)).toBeLessThanOrEqual(cols);
+        }
+        const txt = frame.map(stripAnsi).join("\n");
+        if (subView === "tiers") {
+          expect(txt).toContain("p: test | T: test all");
+          expect(txt).toContain("312ms");
+          expect(txt).toContain("FAIL");
+        } else {
+          expect(txt).toContain("t: test model | T: test all");
+          expect(txt).toContain("1/2");
+        }
+      }
+    }
   });
 });
