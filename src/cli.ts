@@ -121,7 +121,7 @@ Usage:
   decision-router logs [--config path] [--lines 50] [--follow|-f]
   decision-router setup [--config config.yaml] [--non-interactive] [--preset hybrid-3tier|local-cloud|multi-api|acp-3tier|gemini-free|custom]
   decision-router calibrate [--config path] [--profile auto|all] [--concurrency 2] [--sequential] [--no-classifier] [--skip-preflight] [--dry-run] [--reset] [--json]
-  decision-router benchmark [--config path] [--preset fast|balanced|complete] [--mode router-only|ab-compare|model-compare|routing-only] [--models p/m1,p/m2] [--profile auto] [--concurrency 2] [--sequential] [--no-classifier] [--skip-preflight] [--save|--no-save] [--json]
+  decision-router benchmark [--config path] [--preset fast|balanced|complete|hard] [--mode router-only|ab-compare|model-compare|routing-only] [--models p/m1,p/m2] [--profile auto] [--concurrency 2] [--sequential] [--no-classifier] [--skip-preflight] [--save|--no-save] [--json]
   decision-router probe-acp [preset|command|--all] [--args "..."] [--working-dir path] [--secret-dir path] [--cwd path] [--runtime-provider openai-env] [--timeout ms] [--json]
   decision-router export [--config path] [--format bundle|json|md|csv] [--hours 24] [--limit 200] [--out path] [--json]
   decision-router stats [--hours 24] [--db path] [--config path]
@@ -370,8 +370,15 @@ async function main() {
 
   if (command === "benchmark") {
     const rawPreset = (flags.preset ?? "fast").trim();
-    if (rawPreset !== "fast" && rawPreset !== "balanced" && rawPreset !== "complete") {
-      console.error(`Error: invalid --preset '${rawPreset}'. Expected fast, balanced, or complete.`);
+    if (
+      rawPreset !== "fast" &&
+      rawPreset !== "balanced" &&
+      rawPreset !== "complete" &&
+      rawPreset !== "hard"
+    ) {
+      console.error(
+        `Error: invalid --preset '${rawPreset}'. Expected fast, balanced, complete, or hard.`,
+      );
       process.exit(1);
     }
     const rawMode = (flags.mode ?? "router-only").trim();

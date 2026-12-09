@@ -2317,7 +2317,11 @@ export async function runControlCenterTui(opts?: {
     }
 
     const baseTaskEst =
-      settings.preset === "fast" ? 8 : settings.preset === "balanced" ? 16 : 32;
+      settings.preset === "fast"
+        ? 8
+        : settings.preset === "complete"
+          ? 32
+          : 16;
     const explicitCompareRefs = (settings.compareModels ?? [])
       .map((s) => parseCandidateKey(s))
       .filter((c): c is CandidateRef => Boolean(c));
@@ -2537,14 +2541,14 @@ export async function runControlCenterTui(opts?: {
       kind: "form",
       id: "benchmark-config-form",
       title: "Benchmark Suite Configuration",
-      subtitle: "fast=8 tasks | balanced=16 tasks | complete=32 tasks (non-blocking)",
+      subtitle: "fast=8 | balanced=16 | complete=32 | hard=16 (hard complex/frontier)",
       submitLabel: "Run",
       fields: [
         {
           key: "preset",
           label: "Preset",
           kind: "enum",
-          options: ["fast", "balanced", "complete"],
+          options: ["fast", "balanced", "complete", "hard"],
           value: state.benchmarkSettings.preset,
         },
         {

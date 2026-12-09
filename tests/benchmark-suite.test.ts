@@ -8,6 +8,7 @@ import { parseOpenAIRequest } from "../src/protocols/openai.js";
 import { DecisionEngine } from "../src/router/engine.js";
 import {
   BENCHMARK_TASKS,
+  HARD_BENCHMARK_TASKS,
   formatBenchmarkMarkdown,
   formatBenchmarkReport,
   runBenchmarkSuite,
@@ -1321,5 +1322,79 @@ describe("Stratified DecisionRouter Benchmark Suite", () => {
       const expectedMax = t.band === "complex" || t.band === "frontier" ? 4096 : 2048;
       expect(rec?.maxTokens).toBe(expectedMax);
     }
+  });
+
+  it("provides the 'hard' 16-task preset with verified graders and avoids penalizing frontier -> specialist as under-routed", async () => {
+    expect(HARD_BENCHMARK_TASKS).toHaveLength(8);
+    expect(HARD_BENCHMARK_TASKS.filter((t) => t.band === "complex")).toHaveLength(4);
+    expect(HARD_BENCHMARK_TASKS.filter((t) => t.band === "frontier")).toHaveLength(4);
+    for (const t of HARD_BENCHMARK_TASKS) {
+      expect(t.grade(t.expectedHint)).toBe(true);
+      const wrong = String(Number(t.expectedHint) + 1);
+      expect(t.grade(wrong)).toBe(false);
+    }
+
+    const hardSelected = selectBenchmarkTasks("hard");
+    expect(hardSelected).toHaveLength(16);
+    for (const band of ["trivial", "standard", "complex", "frontier"] as const) {
+      expect(hardSelected.filter((t) => t.band === band)).toHaveLength(4);
+    }
+    const hardIds = new Set(hardSelected.map((t) => t.id));
+    for (const t of HARD_BENCHMARK_TASKS) {
+      expect(hardIds.has(t.id)).toBe(true);
+    }
+
+    // Classifier routing all high-risk coding/math tasks to a frontier-grade coding specialist must NOT count as under-routed
+    const clfServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          answers: {
+            error_risk: { noul: 0.9, type: "noul" },
+            needs_reasoning: { noul: 0.9, type: "noul" },
+            difficulty: { score: 3.8, type: "score" },
+            domain: { choice: "coding", confidence: 0.95, type: "choice" },
+          },
+        }),
+      );
+    });
+    serversToClose.push(clfServer);
+    await new Promise<void>((resolve) => clfServer.listen(0, "127.0.0.1", () => resolve()));
+    const clfUrl = `http://127.0.0.1:${(clfServer.address() as { port: number }).port}/v1beta`;
+
+    const cfg = RouterConfigSchema.parse({
+      decisionModel: {
+        provider: "gemini",
+        baseUrl: clfUrl,
+        apiKeys: ["k"],
+        timeoutMs: 2_000,
+        cacheTtlSec: 0,
+        models: [{ id: "gemini-decision-1", api: "decisions", rpm: 200, rpd: 10000 }],
+      },
+      providers: {
+        mock: { type: "openai", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", models: {} },
+      },
+      tiers: {
+        trivial: [{ provider: "mock", model: "light" }],
+        standard: [{ provider: "mock", model: "mid" }],
+        complex: [{ provider: "mock", model: "mid" }],
+        frontier: [{ provider: "mock", model: "smart" }],
+        specialists: {
+          coding: [{ provider: "mock", model: "frontier-coder" }],
+        },
+      },
+    });
+
+    const auditReport = await runBenchmarkSuite({
+      config: cfg,
+      preset: "hard",
+      mode: "routing-only",
+      useClassifier: true,
+      concurrency: 4,
+    });
+    expect(auditReport.taskCount).toBe(16);
+    expect(auditReport.routingAudit?.underRouted).toBe(0);
+    expect(auditReport.routingAudit?.confusionMatrix.frontier.specialist).toBe(4);
+    expect(auditReport.routingAudit?.confusionMatrix.complex.specialist).toBe(4);
   });
 });

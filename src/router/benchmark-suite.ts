@@ -51,7 +51,7 @@ import {
 import { runCandidatePreflight, type PreflightSummary } from "./preflight.js";
 import { tierRank } from "./session-store.js";
 
-export type BenchmarkPreset = "fast" | "balanced" | "complete";
+export type BenchmarkPreset = "fast" | "balanced" | "complete" | "hard";
 export type BenchmarkEvalMode =
   | "router-only"
   | "ab-compare"
@@ -612,6 +612,101 @@ export const BENCHMARK_TASKS: BenchmarkTask[] = [
   ...EXTRA_BENCHMARK_TASKS,
 ];
 
+/**
+ * 8 genuinely harder complex/frontier tasks (4 complex + 4 frontier) used by the
+ * `hard` preset to differentiate strong reasoning/frontier models from fast light tiers.
+ */
+export const HARD_BENCHMARK_TASKS: BenchmarkTask[] = [
+  {
+    id: "hcpx-01",
+    domain: "code",
+    band: "complex",
+    minRequiredTier: "complex",
+    idealTier: "complex",
+    prompt:
+      "Evaluate this Python snippet exactly:\n```python\ndef make(n, acc=[]):\n    fns = [lambda x, k=i: x * k + i for i in range(n)]\n    acc.append(fns[1](3))\n    return sum(acc)\na = make(4)\nb = make(3)\nprint(a + b)\n```\nReply with only the printed integer.",
+    expectedHint: "17",
+    grade: (text) => extractFinalInteger(text) === 17,
+  },
+  {
+    id: "hcpx-02",
+    domain: "sql",
+    band: "complex",
+    minRequiredTier: "complex",
+    idealTier: "complex",
+    prompt:
+      "Table `emp(id, dept, sal)` has rows: (1,'A',100), (2,'A',200), (3,'B',150), (4,NULL,300), (5,'C',250). Table `bonus(dept, amt)` has rows: ('A',50), ('B',NULL), ('D',40). Compute the exact result of:\nSELECT COALESCE(SUM(e.sal), 0) FROM emp e LEFT JOIN bonus b ON e.dept = b.dept AND b.amt > 30 WHERE b.dept IS NULL;\nReply with only the integer.",
+    expectedHint: "700",
+    grade: (text) => extractFinalInteger(text) === 700,
+  },
+  {
+    id: "hcpx-03",
+    domain: "systems",
+    band: "complex",
+    minRequiredTier: "complex",
+    idealTier: "complex",
+    prompt:
+      "A capacity-3 LFU cache (evicting least frequently used; ties broken by least recently used) starts empty and processes keys in order: [1, 2, 3, 1, 2, 4, 3, 5, 2, 6]. Each key access increments frequency by 1 if present, or inserts with frequency 1 after eviction if full. What is the sum of the 3 keys remaining in the cache at the end? Reply with only the integer.",
+    expectedHint: "9",
+    grade: (text) => extractFinalInteger(text) === 9,
+  },
+  {
+    id: "hcpx-04",
+    domain: "math",
+    band: "complex",
+    minRequiredTier: "complex",
+    idealTier: "complex",
+    prompt:
+      "Find the smallest positive integer x satisfying x ≡ 3 (mod 7), x ≡ 5 (mod 11), and x ≡ 4 (mod 13). Reply with only the integer.",
+    expectedHint: "654",
+    grade: (text) => extractFinalInteger(text) === 654,
+  },
+  {
+    id: "hfrn-01",
+    domain: "frontier",
+    band: "frontier",
+    minRequiredTier: "frontier",
+    idealTier: "frontier",
+    prompt:
+      "How many permutations (p_1, p_2, p_3, p_4, p_5, p_6) of {1, 2, 3, 4, 5, 6} satisfy BOTH p_i != i for every i in 1..6 AND p_i != i + 1 for every i in 1..5? Reply with only the integer.",
+    expectedHint: "96",
+    grade: (text) => extractFinalInteger(text) === 96,
+  },
+  {
+    id: "hfrn-02",
+    domain: "frontier",
+    band: "frontier",
+    minRequiredTier: "frontier",
+    idealTier: "frontier",
+    prompt:
+      "Directed weighted edges on vertices 1..6: 1->2(10), 1->3(4), 2->4(8), 2->5(14), 3->2(6), 3->5(8), 4->6(12), 4->5(4), 5->4(6), 5->6(20). You may apply a coupon at most once along your path from 1 to 6 to halve the weight of ONE edge you traverse. What is the minimum total path cost from 1 to 6? Reply with only the integer.",
+    expectedHint: "22",
+    grade: (text) => extractFinalInteger(text) === 22,
+  },
+  {
+    id: "hfrn-03",
+    domain: "frontier",
+    band: "frontier",
+    minRequiredTier: "frontier",
+    idealTier: "frontier",
+    prompt:
+      "Compute the exact last 3 digits (value modulo 1000) of 7^(7^7). Reply with only the integer.",
+    expectedHint: "343",
+    grade: (text) => extractFinalInteger(text) === 343,
+  },
+  {
+    id: "hfrn-04",
+    domain: "frontier",
+    band: "frontier",
+    minRequiredTier: "frontier",
+    idealTier: "frontier",
+    prompt:
+      "Three piles have sizes 9, 13, and 17. On each turn a player chooses one pile and removes k in {1, 3, 4} stones; the player who cannot move loses. For the first player, consider every distinct winning opening move (pileIndex, k) that leaves a losing position for the second player. What is the sum of k across all such winning opening moves? Reply with only the integer.",
+    expectedHint: "11",
+    grade: (text) => extractFinalInteger(text) === 11,
+  },
+];
+
 const BANDS: BaseTier[] = ["trivial", "standard", "complex", "frontier"];
 
 /**
@@ -620,8 +715,24 @@ const BANDS: BaseTier[] = ["trivial", "standard", "complex", "frontier"];
  * - `fast`: 8 tasks (2 per band)
  * - `balanced`: 16 tasks (4 per band)
  * - `complete`: all 32 tasks (8 per band)
+ * - `hard`: 16 tasks (4 trivial + 4 standard + 4 hard complex + 4 hard frontier)
  */
 export function selectBenchmarkTasks(preset: BenchmarkPreset): BenchmarkTask[] {
+  if (preset === "hard") {
+    const byBand = [
+      BENCHMARK_TASKS.filter((t) => t.band === "trivial").slice(0, 4),
+      BENCHMARK_TASKS.filter((t) => t.band === "standard").slice(0, 4),
+      HARD_BENCHMARK_TASKS.filter((t) => t.band === "complex").slice(0, 4),
+      HARD_BENCHMARK_TASKS.filter((t) => t.band === "frontier").slice(0, 4),
+    ];
+    const out: BenchmarkTask[] = [];
+    for (let i = 0; i < 4; i++) {
+      for (const group of byBand) {
+        if (group[i]) out.push(group[i]);
+      }
+    }
+    return out;
+  }
   const perBand = preset === "fast" ? 2 : preset === "balanced" ? 4 : 8;
   const byBand = BANDS.map((band) =>
     BENCHMARK_TASKS.filter((t) => t.band === band).slice(0, perBand),
@@ -720,7 +831,7 @@ export function resolveCompareModels(
 }
 
 function effectiveRank(tier: RoutingTier): number {
-  if (tier === "specialist") return 2;
+  if (tier === "specialist") return 3;
   return tierRank(tier);
 }
 
@@ -1179,7 +1290,11 @@ function summarizeRoutingAudit(
     if (initialTier === r.idealTier) {
       initialExactMatches += 1;
     }
-    if (actualRank < minRank) {
+    if (initialTier === "specialist") {
+      if (r.idealTier === "trivial" || r.idealTier === "standard") {
+        overRouted += 1;
+      }
+    } else if (actualRank < minRank) {
       underRouted += 1;
     } else if (actualRank > idealRank) {
       overRouted += 1;
