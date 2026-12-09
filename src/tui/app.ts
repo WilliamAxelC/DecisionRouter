@@ -1640,7 +1640,7 @@ export function renderTuiFrame(
   return frame.slice(0, safeRows).map((l) => truncateAnsi(l, safeCols));
 }
 
-function collectCandidateOptions(state: TuiState): Array<{
+export function collectCandidateOptions(state: TuiState): Array<{
   label: string;
   hint?: string;
   value: string;
@@ -1651,11 +1651,16 @@ function collectCandidateOptions(state: TuiState): Array<{
 
   for (const [pid, pVal] of Object.entries(providersMap)) {
     const pObj = asObj(pVal);
+    const supportsThinkingSuffix =
+      pObj.type === "acp" &&
+      (typeof pObj.acpThinkingSuffix === "boolean"
+        ? pObj.acpThinkingSuffix
+        : !pObj.acpCommand);
     for (const model of Object.keys(asObj(pObj.models))) {
       const ref: CandidateRef = {
         provider: pid,
         model,
-        ...(pObj.type === "acp" ? { thinkingLevel: "LOW" as ThinkingLevel } : {}),
+        ...(supportsThinkingSuffix ? { thinkingLevel: "LOW" as ThinkingLevel } : {}),
       };
       const key = formatCandidateKey(ref);
       if (!seen.has(key)) {

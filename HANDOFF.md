@@ -3,7 +3,7 @@
 ## Last updated
 - Date: 2026-12-08
 - Agent/model: Antigravity
-- Branch @ commit: `main` (`hard` 16-task benchmark preset, strict coding/reasoning specialist overrides & audit scoring, IPv4-first DNS startup, `gemini-decision-1` + `gemini-3.5-flash` defaults, ACP `⟦ ... ⟧` grader stripping + tier-aware `maxTokens` + ACP `router-arm` serialization, decision-model latency & theoretical Gemini API projection, parallel cross-tier calibration/benchmark/preflight lanes, cross-tier fallback chain & failover/error logging, multi-model head-to-head `model-compare` mode, Light/Medium/Smart `ab-compare`, per-band median latency & cost, theoretical/oracle router cost, classifier timeout cooldowns, pricing provenance, full-width wrapping TUI details/report modals, and unified bounded retries)
+- Branch @ commit: `main` (ACP `@LOW` tier picker fix, `hard` 16-task benchmark preset, strict coding/reasoning specialist overrides & audit scoring, IPv4-first DNS startup, `gemini-decision-1` + `gemini-3.5-flash` defaults, ACP `⟦ ... ⟧` grader stripping + tier-aware `maxTokens` + ACP `router-arm` serialization, decision-model latency & theoretical Gemini API projection, parallel cross-tier calibration/benchmark/preflight lanes, cross-tier fallback chain & failover/error logging, multi-model head-to-head `model-compare` mode, Light/Medium/Smart `ab-compare`, per-band median latency & cost, theoretical/oracle router cost, classifier timeout cooldowns, pricing provenance, full-width wrapping TUI details/report modals, and unified bounded retries)
 
 ## Current state
 - **Report & Diagnostic Exporting (`src/utils/report-export.ts`, `src/tui/app.ts`, `src/server.ts`, `src/dashboard/ui.ts`, `src/cli.ts`)**:

@@ -13,6 +13,7 @@ import { loadConfig } from "../src/config/loader.js";
 import { RouterConfigSchema } from "../src/config/schema.js";
 import {
   buildEffectiveEnv,
+  collectCandidateOptions,
   createInitialTuiState,
   renderTuiFrame,
   type BackgroundJobState,
@@ -1088,5 +1089,45 @@ describe("Non-blocking Background Calibration/Benchmark UI & Custom API Helpers"
       expect(t).toContain("[FALLBACK x1");
       expect(t).toContain("ERR 503");
     }
+  });
+
+  it("collectCandidateOptions only appends @LOW to ACP providers that support thinking suffixes", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dr-cand-opts-"));
+    tempDirs.push(dir);
+    const cfgPath = path.join(dir, "config.yaml");
+    const state = createInitialTuiState(cfgPath);
+    state.rawConfig = {
+      providers: {
+        agy: {
+          type: "acp",
+          acpProfiles: ["agy"],
+          models: { "gemini-4-hydrogen": {} },
+        },
+        qwenpaw: {
+          type: "acp",
+          acpCommand: "qwenpaw",
+          acpThinkingSuffix: false,
+          models: { "qwenpaw:Qwen3.8": {} },
+        },
+        kimi: {
+          type: "acp",
+          acpCommand: "kimi",
+          models: { "kimi-k2": {} },
+        },
+        explicitThink: {
+          type: "acp",
+          acpCommand: "custom-acp",
+          acpThinkingSuffix: true,
+          models: { "reasoner-x": {} },
+        },
+      },
+    };
+    const values = collectCandidateOptions(state).map((o) => o.value);
+    expect(values).toContain("agy/gemini-4-hydrogen@LOW");
+    expect(values).toContain("qwenpaw/qwenpaw:Qwen3.8");
+    expect(values).not.toContain("qwenpaw/qwenpaw:Qwen3.8@LOW");
+    expect(values).toContain("kimi/kimi-k2");
+    expect(values).not.toContain("kimi/kimi-k2@LOW");
+    expect(values).toContain("explicitThink/reasoner-x@LOW");
   });
 });
