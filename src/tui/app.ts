@@ -42,6 +42,10 @@ import {
 } from "../router/calibration-suite.js";
 import { DecisionEngine } from "../router/engine.js";
 import {
+  runCandidatePreflight,
+  type PreflightProbeResult,
+} from "../router/preflight.js";
+import {
   buildDiagnosticBundle,
   exportDiagnosticBundleToFiles,
   exportReportToFiles,
@@ -287,6 +291,7 @@ export interface TuiState {
   activeProfileName: string;
   modelsSubView: "tiers" | "providers";
   modelsIndex: number;
+  modelTestResults: Record<string, PreflightProbeResult>;
   keysIndex: number;
   logsView: "daemon" | "decisions";
   logsScroll: number;
@@ -807,6 +812,7 @@ export function createInitialTuiState(opts?: {
     activeProfileName,
     modelsSubView: "tiers",
     modelsIndex: 0,
+    modelTestResults: {},
     keysIndex: 0,
     logsView: "daemon",
     logsScroll: 0,
@@ -1205,7 +1211,16 @@ function renderModelsBody(
         const cands = getTierCandidateList(state.rawConfig, slot.key);
         const chain =
           cands.length > 0
-            ? cands.map(formatCandidateKey).join(" -> ")
+            ? cands
+                .map((c) => {
+                  const key = formatCandidateKey(c);
+                  const badge = formatModelTestBadge(
+                    state.modelTestResults[key],
+                    state.unicode,
+                  );
+                  return badge ? `${key} ${badge}` : key;
+                })
+                .join(" -> ")
             : `${ANSI.dim}(none)${ANSI.reset}`;
         const pointer = selected
           ? `${ANSI.cyan}${state.unicode ? "❯" : ">"}${ANSI.reset}`
@@ -1217,7 +1232,7 @@ function renderModelsBody(
       },
     );
     boxLines = renderBox(
-      "Tier Ladder (Enter: primary | a: add fallback | t: thinkingLevel | x: pop/clear)",
+      "Tier Ladder (Enter: primary | a: fallback | p: test | T: test all | t: effort | x: pop)",
       listLines,
       cols,
       state.unicode,
@@ -1245,12 +1260,37 @@ function renderModelsBody(
         const keyBadge = p.configured
           ? `${ANSI.green}key✓${ANSI.reset}`
           : `${ANSI.dim}key✗${ANSI.reset}`;
+        const provModels = Object.keys(
+          asObj(asObj(asObj(state.rawConfig.providers)[p.id]).models),
+        );
+        let testBadge = "";
+        if (p.enabled && provModels.length > 0) {
+          const results = provModels
+            .map((m) => state.modelTestResults[`${p.id}/${m}`])
+            .filter((r): r is PreflightProbeResult => Boolean(r));
+          if (results.length > 0) {
+            const okCount = results.filter((r) => r.ok).length;
+            const color =
+              okCount === results.length
+                ? ANSI.green
+                : okCount > 0
+                  ? ANSI.yellow
+                  : ANSI.red;
+            const mark =
+              okCount === results.length
+                ? state.unicode
+                  ? "✓"
+                  : "+"
+                : "!";
+            testBadge = ` ${color}${mark}${okCount}/${results.length}${ANSI.reset}`;
+          }
+        }
         const name = selected ? `${ANSI.bold}${ANSI.cyan}${p.id}${ANSI.reset}` : p.id;
-        return `${pointer} ${status} ${padAnsi(name, 14)} ${padAnsi(p.type, 10)} ${keyBadge}  ${p.label}`;
+        return `${pointer} ${status} ${padAnsi(name, 14)} ${padAnsi(p.type, 10)} ${keyBadge}${testBadge}  ${p.label}`;
       },
     );
     boxLines = renderBox(
-      "Providers (Enter: add/toggle/edit | a: custom API | h: auth/hdrs | p: probe | x: del)",
+      "Providers (Enter: toggle/edit | t: test model | T: test all | h: hdrs | p: probe | x: del)",
       listLines,
       cols,
       state.unicode,
@@ -1620,7 +1660,7 @@ export function renderTuiFrame(
       ? "↑↓/jk Move | Enter Action | b/Esc Back | n Next | ? Help | q Quit"
       : "1-6 Tabs | ↑↓/jk Move | Enter Action | b/Esc Back | n Next | ? Help | q Quit",
     settings: "1-6 Tabs | ↑↓/jk Select | Enter Edit/Toggle | S Save | R Save+Restart | u Revert | q Quit",
-    models: "1-6 Tabs | ←/→ Tiers/Providers | Enter Edit/Toggle | a Add | S Save | R Save+Restart | q Quit",
+    models: "1-6 Tabs | ←/→ Tiers/Providers | Enter Edit | p/t Test | T Test All | S Save | q Quit",
     keys: "1-6 Tabs | ↑↓/jk Select | Enter Set/Add | a Add Var | x Clear | p Probe | q Quit",
     logs: "1-6 Tabs | v Switch Server/Decisions | ↑↓/jk Scroll | e Export | f Refresh | q Quit",
   };
@@ -1691,6 +1731,84 @@ export function collectCandidateOptions(state: TuiState): Array<{
     value: "__custom__",
   });
   return out;
+}
+
+export function collectTierTestCandidates(
+  rawConfig: Record<string, unknown>,
+  tierKey?: TierKey,
+): CandidateRef[] {
+  if (tierKey) {
+    return getTierCandidateList(rawConfig, tierKey);
+  }
+  const seen = new Set<string>();
+  const out: CandidateRef[] = [];
+  for (const slot of TIER_SLOTS) {
+    for (const c of getTierCandidateList(rawConfig, slot.key)) {
+      const key = formatCandidateKey(c);
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(c);
+      }
+    }
+  }
+  return out;
+}
+
+export function collectProviderTestCandidates(
+  rawConfig: Record<string, unknown>,
+  providerId?: string,
+): CandidateRef[] {
+  const providersMap = asObj(rawConfig.providers);
+  const pids = providerId ? [providerId] : Object.keys(providersMap);
+  const seen = new Set<string>();
+  const out: CandidateRef[] = [];
+  for (const pid of pids) {
+    const pObj = asObj(providersMap[pid]);
+    for (const model of Object.keys(asObj(pObj.models))) {
+      const ref: CandidateRef = { provider: pid, model };
+      const key = formatCandidateKey(ref);
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(ref);
+      }
+    }
+  }
+  return out;
+}
+
+export function formatModelTestBadge(
+  res: PreflightProbeResult | undefined,
+  unicode: boolean,
+): string {
+  if (!res) return "";
+  if (res.ok) {
+    const okMark = unicode ? "✓" : "+";
+    return `${ANSI.green}${okMark} ${Math.round(res.latencyMs)}ms${ANSI.reset}`;
+  }
+  const failMark = unicode ? "✗" : "!";
+  return `${ANSI.red}${failMark} FAIL${ANSI.reset}`;
+}
+
+export function formatModelTestReportLines(
+  title: string,
+  results: PreflightProbeResult[],
+): string[] {
+  const okCount = results.filter((r) => r.ok).length;
+  const lines: string[] = [
+    `${title} — ${okCount}/${results.length} OK`,
+    "",
+  ];
+  for (const r of results) {
+    const mark = r.ok ? "✓ OK  " : "✗ FAIL";
+    const att = (r.attempts ?? 1) > 1 ? ` (${r.attempts} attempts)` : "";
+    const err = r.error
+      ? ` | ${r.error.replace(/\s+/g, " ").trim().slice(0, 200)}`
+      : "";
+    lines.push(
+      `  ${mark} ${r.candidateKey} (${Math.round(r.latencyMs)}ms)${att}${err}`,
+    );
+  }
+  return lines;
 }
 
 function parseAuthHeaderFormFields(vals: Record<string, string>): {
@@ -2021,6 +2139,7 @@ export async function runControlCenterTui(opts?: {
             "  v / K / X    : View live job or report / Cancel running job / Dismiss job",
             "  Enter / Space: Activate or toggle selected item",
             "  h / p        : Models Providers: Edit Auth+Headers / Probe /models",
+            "  p / t / T    : Models: Test model(s) on Tier [p], Provider [t], or All [T]",
             "  S / R / u    : Save config / Save+Restart / Revert unsaved",
           ];
     state.modal = {
@@ -2872,6 +2991,97 @@ export async function runControlCenterTui(opts?: {
       focusIndex: 0,
       buttonIndex: 0,
       meta: { providerId },
+    };
+    draw();
+  };
+
+  const runModelTests = async (title: string, candidates: CandidateRef[]) => {
+    if (candidates.length === 0) {
+      setToast("warn", "No models configured to test.");
+      draw();
+      return;
+    }
+    let cfg: RouterConfig;
+    try {
+      cfg = validateRawConfig(state.rawConfig, buildEffectiveEnv(state));
+    } catch (err) {
+      setToast("error", err instanceof Error ? err.message : String(err), 6500);
+      draw();
+      return;
+    }
+
+    await runAsyncAction(
+      `Testing ${candidates.length} model(s)...`,
+      async (signal, setBusy) => {
+        const summary = await runCandidatePreflight({
+          config: cfg,
+          candidates,
+          concurrency: 4,
+          signal,
+          onProgress: (ev) => {
+            state.modelTestResults[ev.result.candidateKey] = ev.result;
+            setBusy(
+              `Testing models (${ev.completed}/${ev.total}): ${ev.result.candidateKey} ${ev.result.ok ? "OK" : "FAIL"}`,
+            );
+            draw();
+          },
+        });
+        for (const r of summary.results) {
+          state.modelTestResults[r.candidateKey] = r;
+        }
+        if (signal.aborted) {
+          setToast("info", "Cancelled model test.");
+          return;
+        }
+        setToast(
+          summary.reachable === summary.checked ? "success" : "warn",
+          `Model test: ${summary.reachable}/${summary.checked} OK`,
+        );
+        state.modal = {
+          kind: "info",
+          id: "models-test-report",
+          title,
+          lines: formatModelTestReportLines(title, summary.results),
+          scroll: 0,
+          exportSlug: "model-test",
+          exportData: summary,
+        };
+      },
+      { cancellable: true },
+    );
+  };
+
+  const openModelTestPicker = async (
+    title: string,
+    candidates: CandidateRef[],
+  ) => {
+    if (candidates.length <= 1) {
+      await runModelTests(title, candidates);
+      return;
+    }
+    state.modal = {
+      kind: "select",
+      id: "models-test-select",
+      title,
+      options: [
+        {
+          label: `Test All (${candidates.length} models)`,
+          hint: "parallel / ACP-safe",
+          value: "__all__",
+        },
+        ...candidates.map((c) => {
+          const key = formatCandidateKey(c);
+          const prev = state.modelTestResults[key];
+          const hint = prev
+            ? prev.ok
+              ? `last OK ${Math.round(prev.latencyMs)}ms`
+              : "last FAIL"
+            : c.provider;
+          return { label: key, hint, value: key };
+        }),
+      ],
+      selectedIndex: 0,
+      meta: { title, candidatesJson: JSON.stringify(candidates) },
     };
     draw();
   };
@@ -4814,6 +5024,21 @@ export async function runControlCenterTui(opts?: {
       setToast("info", `Updated ${tierKey} (press [S] to save)`);
       draw();
     }
+
+    if (modal.id === "models-test-select" && chosenValue) {
+      const title = modal.meta?.title ?? "Model Test";
+      let candidates: CandidateRef[] = [];
+      try {
+        candidates = JSON.parse(modal.meta?.candidatesJson ?? "[]") as CandidateRef[];
+      } catch {
+        candidates = [];
+      }
+      const selected =
+        chosenValue === "__all__"
+          ? candidates
+          : candidates.filter((c) => formatCandidateKey(c) === chosenValue);
+      await runModelTests(title, selected);
+    }
   };
 
   const handleKey = async (key: NormalizedKey) => {
@@ -6206,6 +6431,26 @@ export async function runControlCenterTui(opts?: {
           }
           return;
         }
+        if (key.char === "p") {
+          const cands = collectTierTestCandidates(state.rawConfig, slot.key);
+          if (cands.length === 0) {
+            setToast("warn", `No models configured in ${slot.label}.`);
+            draw();
+          } else {
+            await openModelTestPicker(`Test ${slot.label}`, cands);
+          }
+          return;
+        }
+        if (key.char === "T") {
+          const cands = collectTierTestCandidates(state.rawConfig);
+          if (cands.length === 0) {
+            setToast("warn", "No tier models configured.");
+            draw();
+          } else {
+            await runModelTests("Test All Tier Models", cands);
+          }
+          return;
+        }
         if (key.char === "x" || key.name === "delete" || key.name === "backspace") {
           const cur = getTierCandidateList(state.rawConfig, slot.key);
           if (cur.length > 0) {
@@ -6233,6 +6478,16 @@ export async function runControlCenterTui(opts?: {
           openModelsCustomProviderForm();
           return;
         }
+        if (key.char === "T") {
+          const cands = collectProviderTestCandidates(state.rawConfig);
+          if (cands.length === 0) {
+            setToast("warn", "No provider models configured.");
+            draw();
+          } else {
+            await runModelTests("Test All Provider Models", cands);
+          }
+          return;
+        }
         const prov = providers[state.modelsIndex];
         if (!prov) return;
 
@@ -6245,6 +6500,22 @@ export async function runControlCenterTui(opts?: {
 
         if (key.char === "e" && prov.custom) {
           openModelsCustomProviderForm(prov.id);
+          return;
+        }
+
+        if (key.char === "t") {
+          if (!prov.enabled) {
+            setToast("warn", "Enable provider ([Space]) first before testing its models.");
+            draw();
+            return;
+          }
+          const cands = collectProviderTestCandidates(state.rawConfig, prov.id);
+          if (cands.length === 0) {
+            setToast("warn", `No models configured under '${prov.id}'. Use [p] to probe or [e] to add.`);
+            draw();
+          } else {
+            await openModelTestPicker(`Test ${prov.id} Models`, cands);
+          }
           return;
         }
 

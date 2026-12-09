@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- **Live Per-Model & Batch Testing on `[4] Models` Page (`src/tui/app.ts`)**:
+  - Added `[p]` (test selected tier's model or pick from chain) and `[T]` (test all unique tier models) in `[4] Models -> Tier Ladder`, plus `[t]` (test selected provider's models) and `[T]` (test all provider models) in `[4] Models -> Providers`.
+  - Runs `runCandidatePreflight` with `Esc` cancellation, renders live inline pass/fail latency badges (`✓ 312ms`, `✗ FAIL`, `!1/2`) directly on tier chains and provider rows, and opens an `[e]`-exportable results modal (`formatModelTestReportLines`).
 - **`hard` 16-Task Benchmark Preset (`src/router/benchmark-suite.ts`, `src/cli.ts`, `src/tui/app.ts`, `src/index.ts`)**:
   - Added `HARD_BENCHMARK_TASKS` (4 harder `complex` + 4 harder `frontier` tasks covering Python late-binding/mutable-default traps, SQL 3VL `LEFT JOIN` filtering, LFU/LRU eviction, CRT, restricted permutations, state-space shortest path with coupon, modular exponentiation, and Grundy subtraction games) selectable via `--preset hard` in CLI or `hard` in the TUI `[b]` Benchmark modal (`4` trivial + `4` standard + `4` hard complex + `4` hard frontier).
 
